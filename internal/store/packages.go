@@ -1,0 +1,315 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+)
+
+// Platform identifies the core that selects and launches plugin executables.
+const Platform = runtime.GOOS + "-" + runtime.GOARCH
+
+// Windows device names are reserved even with an extension or a space before it.
+var windowsDevice = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[1-9¹²³]) *(\.|$)`)
+
+func validWindowsName(name string) bool {
+	return !windowsDevice.MatchString(name) && !strings.HasSuffix(name, ".") && !strings.HasSuffix(name, " ") &&
+		!strings.ContainsAny(name, `<>:"/\|?*`) && strings.IndexFunc(name, func(r rune) bool { return r < 32 }) < 0
+}
+
+// Check every declared path, but only open the executable for the running core.
+func selectEntry(target string, entry, platform, entries json.RawMessage) (string, error) {
+	var paths map[string]string
+	if entries != nil {
+		if entry != nil || platform != nil {
+			return "", errors.New("entries 不能与 entry 或 platform 同时使用")
+		}
+		if json.Unmarshal(entries, &paths) != nil || len(paths) == 0 {
+			return "", errors.New("entries 必须是非空的平台到入口路径映射")
+		}
+	} else {
+		var name, key string
+		if json.Unmarshal(entry, &name) != nil || name == "" {
+			return "", errors.New("请指定非空的 entry 或 entries")
+		}
+		if platform == nil {
+			key = target // Legacy single-entry package.
+		} else if json.Unmarshal(platform, &key) != nil || key == "" {
+			return "", errors.New("platform 必须是非空的平台名称")
+		}
+		paths = map[string]string{key: name}
+	}
+	for key, name := range paths {
+		switch key {
+		case "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64":
+		default:
+			return "", fmt.Errorf("不支持的插件平台 %q", key)
+		}
+		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\:\x00") {
+			return "", fmt.Errorf("invalid entry for %s: %q", key, name)
+		}
+		if strings.HasPrefix(key, "windows-") {
+			for part := range strings.SplitSeq(name, "/") {
+				if !validWindowsName(part) {
+					return "", fmt.Errorf("Windows 入口包含无效或保留的文件名 %q", part)
+				}
+			}
+			if !strings.EqualFold(filepath.Ext(name), ".exe") {
+				return "", fmt.Errorf("%s 入口必须是 .exe 文件: %q", key, name)
+			}
+		}
+	}
+	if paths[target] == "" {
+		return "", fmt.Errorf("插件不支持当前内核平台 %s", target)
+	}
+	return paths[target], nil
+}
+
+func (s *Store) packageDir() (string, error) {
+	if err := directory(s.Root, false); err != nil {
+		return "", err
+	}
+	base := filepath.Join(s.Root, "Plugins")
+	return base, directory(base, false)
+}
+
+// Compare filesystem identities as well as walking real ancestors. A path on
+// macOS can name the same directory with different case or a /var alias.
+func rejectNested(path, other string) error {
+	target, err := os.Stat(other)
+	if err != nil {
+		return err
+	}
+	dir, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	for {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if os.SameFile(fi, target) {
+			return errors.New("插件包目录和 Plugins 目录不能互相包含")
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+func copyPackage(src, dst string) error {
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if runtime.GOOS == "windows" && name != "." && !validWindowsName(d.Name()) {
+			return fmt.Errorf("Windows 插件包包含无效或保留的文件名 %q", name)
+		}
+		local, err := filepath.Localize(name)
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(dst, local)
+		if d.IsDir() {
+			return os.Mkdir(path, 0700)
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("插件包中不允许链接或特殊文件 %q", name)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		in, err := root.Open(local)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		mode := fs.FileMode(0600)
+		if info.Mode()&0111 != 0 {
+			mode = 0700
+		}
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(out, in)
+		return errors.Join(err, out.Close())
+	})
+}
+
+// Install copies a directory from the core's host and leaves it disabled.
+func (s *Store) Install(path string) error { return s.putPackage("", path) }
+
+func (s *Store) Update(id, path string) error {
+	if !externalID(id) {
+		return fmt.Errorf("invalid plugin ID: %q", id)
+	}
+	return s.putPackage(id, path)
+}
+
+func (s *Store) putPackage(id, path string) error {
+	if strings.HasPrefix(path, "~/") {
+		path = filepath.Join(filepath.Dir(s.Root), path[2:])
+	}
+	if !filepath.IsAbs(path) {
+		return errors.New("请输入内核主机上的插件包绝对路径")
+	}
+	src := filepath.Clean(path)
+	base, err := s.packageDir()
+	if err != nil {
+		return err
+	}
+	p, err := readPackage(src, id)
+	if err != nil {
+		return err
+	}
+	if err = rejectNested(src, base); err != nil {
+		return err
+	}
+	if err = rejectNested(base, src); err != nil {
+		return err
+	}
+
+	// Only publish a fully copied and revalidated package. Discovery skips the
+	// private staging directory, including when another core scans concurrently.
+	work, err := os.MkdirTemp(base, ".package-*")
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.RemoveAll(work)
+		}
+	}()
+	next := filepath.Join(work, "new")
+	if err = copyPackage(src, next); err != nil {
+		return err
+	}
+	if _, err = readPackage(next, p.ID); err != nil {
+		return err
+	}
+	// Stage without blocking other plugins. Recheck under the write lock and
+	// keep both locks across publication, including any rollback.
+	registry, enabled, err := s.registry(true)
+	if err != nil {
+		return err
+	}
+	defer registry.Close()
+	dest := filepath.Join(base, p.ID)
+	if id == "" {
+		if _, err = os.Lstat(dest); err == nil {
+			return fmt.Errorf("%s: %w", p.ID, fs.ErrExist)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		// A previously hand-removed package may have left an opt-in behind.
+		pin, err := s.lock(".run-"+p.ID, true, true)
+		if err != nil {
+			return err
+		}
+		defer pin.Close()
+		if enabled[p.ID] {
+			delete(enabled, p.ID)
+			if err = s.writeEnabled(enabled); err != nil {
+				return err
+			}
+		}
+		return os.Rename(next, dest)
+	}
+	pin, err := s.lockInactive(dest, id, enabled)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	cleanup, err = replacePackage(dest, next, filepath.Join(work, "old"))
+	return err
+}
+
+// Keep the staging directory if it holds the only copy of the old package.
+func replacePackage(dest, next, old string) (cleanup bool, err error) {
+	if err = os.Rename(dest, old); err != nil {
+		return true, err
+	}
+	if err = os.Rename(next, dest); err != nil {
+		if restore := os.Rename(old, dest); restore != nil {
+			return false, fmt.Errorf("恢复失败，原插件保留在 %s: %w", old, errors.Join(err, restore))
+		}
+		return true, err
+	}
+	return true, nil
+}
+
+func (s *Store) lockInactive(dir, id string, enabled map[string]bool) (*os.File, error) {
+	if enabled[id] {
+		return nil, errors.New("请先停用插件")
+	}
+	if _, err := readPackage(dir, id); err != nil {
+		return nil, err
+	}
+	return s.lock(".run-"+id, true, true)
+}
+
+// CheckUpdate is only a preflight. Update repeats the checks after download.
+func (s *Store) CheckUpdate(id string) error {
+	if !externalID(id) {
+		return fmt.Errorf("invalid plugin ID: %q", id)
+	}
+	registry, enabled, err := s.registry(false)
+	if err != nil {
+		return err
+	}
+	defer registry.Close()
+	base, err := s.packageDir()
+	if err != nil {
+		return err
+	}
+	pin, err := s.lockInactive(filepath.Join(base, id), id, enabled)
+	if err != nil {
+		return err
+	}
+	return pin.Close()
+}
+
+// Uninstall removes only the validated package. Data and logs are independent.
+func (s *Store) Uninstall(id string) error {
+	if !externalID(id) {
+		return fmt.Errorf("invalid plugin ID: %q", id)
+	}
+	registry, enabled, err := s.registry(true)
+	if err != nil {
+		return err
+	}
+	defer registry.Close()
+	base, err := s.packageDir()
+	if err != nil {
+		return err
+	}
+	pin, err := s.lockInactive(filepath.Join(base, id), id, enabled)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.RemoveAll(id)
+}

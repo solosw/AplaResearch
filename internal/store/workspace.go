@@ -1,0 +1,262 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"aplaresearch/internal/state"
+)
+
+const workspaceHistoryLimit = 20
+
+type workspaceState struct {
+	Current string   `json:"current"`
+	Recent  []string `json:"recent"`
+	Opened  []string `json:"opened"`
+}
+
+func (s *Store) workspaceLock(write bool) (*os.File, error) {
+	for _, d := range []string{"", "Config"} {
+		if err := directory(filepath.Join(s.Root, d), false); err != nil {
+			return nil, err
+		}
+	}
+	return s.lock(".workspaces.lock", write, false)
+}
+
+func (s *Store) readWorkspaces() (workspaceState, error) {
+	var ws *workspaceState
+	err := state.Read(filepath.Join(s.Root, "Config"), "workspaces", &ws)
+	if errors.Is(err, os.ErrNotExist) {
+		ws = &workspaceState{Opened: []string{}}
+		if desktop := s.desktop(); desktop != "" {
+			ws.Current = desktop
+			ws.Opened = []string{desktop}
+			ws.Recent = []string{desktop}
+		}
+		return *ws, nil
+	}
+	if err != nil {
+		return workspaceState{}, fmt.Errorf("读取工作区记录失败: %w", err)
+	}
+	if ws == nil {
+		return workspaceState{}, errors.New("工作区记录应为对象")
+	}
+	// Older configurations only tracked the current directory and history.
+	if ws.Opened == nil && ws.Current != "" {
+		ws.Opened = []string{ws.Current}
+	}
+	ws.Current, _ = s.workspacePath(ws.Current)
+	ws.Opened = s.workspacePaths(ws.Opened, true)
+	ws.Recent = s.workspacePaths(ws.Recent, false)
+	return *ws, nil
+}
+
+func (s *Store) workspacePaths(paths []string, opened bool) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, raw := range paths {
+		path, err := s.workspacePath(raw)
+		if err != nil || seen[path] {
+			continue
+		}
+		seen[path] = true
+		// Unmounted directories stay in history for retry or removal.
+		if opened {
+			if info, err := os.Stat(path); err != nil || !info.IsDir() {
+				continue
+			}
+		}
+		out = append(out, path)
+		if !opened && len(out) == workspaceHistoryLimit {
+			break
+		}
+	}
+	return out
+}
+
+func (state *workspaceState) selectCurrent() {
+	if state.Current != "" && !slices.Contains(state.Opened, state.Current) {
+		state.Current = ""
+		if n := len(state.Opened); n > 0 {
+			state.Current = state.Opened[n-1]
+		}
+	}
+}
+
+func (s *Store) WorkspaceSnapshot() (current string, recent, opened []string, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	lock, err := s.workspaceLock(false)
+	if err != nil {
+		return "", nil, []string{}, err
+	}
+	defer lock.Close()
+	state, err := s.readWorkspaces()
+	if err != nil {
+		return "", nil, []string{}, err
+	}
+	state.selectCurrent()
+	return state.Current, state.Recent, state.Opened, nil
+}
+
+func (s *Store) Workspaces() (current string, recent []string, err error) {
+	current, recent, _, err = s.WorkspaceSnapshot()
+	return current, recent, err
+}
+
+// ResolveWorkspace never substitutes the active directory for an explicit path.
+func (s *Store) ResolveWorkspace(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	path, err := s.workspacePath(path)
+	if err != nil {
+		return "", err
+	}
+	_, _, opened, err := s.WorkspaceSnapshot()
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(opened, path) {
+		return "", fmt.Errorf("目录未打开或不可用: %s", path)
+	}
+	return path, nil
+}
+
+func (s *Store) desktop() string {
+	path := filepath.Join(filepath.Dir(s.Root), "Desktop")
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return path
+	}
+	return ""
+}
+
+func (s *Store) workspacePath(path string) (string, error) {
+	if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || len(path) > 32768 {
+		return "", errors.New("目录路径无效或过长")
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		path = filepath.Join(filepath.Dir(s.Root), strings.TrimPrefix(path, "~"))
+	}
+	if !filepath.IsAbs(path) {
+		return "", errors.New("请选择绝对目录路径或以 ~/ 开头的路径")
+	}
+	return filepath.Clean(path), nil
+}
+
+// Browse lists one level on the core host without changing the workspace.
+func (s *Store) Browse(path string) (string, []string, error) {
+	if path == "" {
+		path = s.desktop()
+		if path == "" {
+			path = filepath.Dir(s.Root)
+		}
+	}
+	path, err := s.workspacePath(path)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", nil, err
+	}
+	if !info.IsDir() {
+		return "", nil, fmt.Errorf("%s 不是目录", path)
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return "", nil, err
+	}
+	defer dir.Close()
+	var folders []string
+	// Bound the result even if JSON escaping expands path bytes sixfold.
+	remaining := 512 << 10
+	for {
+		entries, err := dir.ReadDir(128)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		for _, entry := range entries {
+			if !utf8.ValidString(entry.Name()) {
+				continue
+			}
+			child := filepath.Join(path, entry.Name())
+			if entry.Type()&os.ModeSymlink != 0 {
+				if target, err := os.Stat(child); err != nil || !target.IsDir() {
+					continue
+				}
+			} else if !entry.IsDir() {
+				continue
+			}
+			remaining -= len(child)
+			if len(folders) >= 4096 || remaining < 0 {
+				return "", nil, errors.New("子目录过多或路径过长，无法列出此目录")
+			}
+			folders = append(folders, child)
+		}
+	}
+	slices.Sort(folders)
+	return path, folders, nil
+}
+
+func (s *Store) Workspace(op, path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lock, err := s.workspaceLock(true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	ws, err := s.readWorkspaces()
+	if err != nil {
+		return err
+	}
+	switch op {
+	case "workspace.open", "workspace.forget":
+		path, err = s.workspacePath(path)
+		if err != nil {
+			return err
+		}
+		ws.Recent = slices.DeleteFunc(ws.Recent, func(p string) bool { return p == path })
+		if op == "workspace.open" {
+			info, err := os.Stat(path)
+			if err != nil {
+				return fmt.Errorf("无法打开目录: %w", err)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("%s 不是目录", path)
+			}
+			if !slices.Contains(ws.Opened, path) {
+				ws.Opened = append(ws.Opened, path)
+			}
+			ws.Current = path
+			ws.Recent = append([]string{path}, ws.Recent...)
+			ws.Recent = ws.Recent[:min(len(ws.Recent), workspaceHistoryLimit)]
+		}
+	case "workspace.close":
+		if path == "" {
+			// Legacy callers close the current directory without activating another.
+			path, ws.Current = ws.Current, ""
+		} else {
+			path, err = s.workspacePath(path)
+			if err != nil {
+				return err
+			}
+		}
+		ws.Opened = slices.DeleteFunc(ws.Opened, func(p string) bool { return p == path })
+	default:
+		return fmt.Errorf("未知工作区操作 %q", op)
+	}
+	ws.selectCurrent()
+	return state.Write(filepath.Join(s.Root, "Config"), "workspaces", ws)
+}
