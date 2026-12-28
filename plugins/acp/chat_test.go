@@ -65,6 +65,31 @@ func TestChatPeer(t *testing.T) {
 	TestACPStdioPeer(t)
 }
 
+func TestCancelBoundToActiveTurn(t *testing.T) {
+	s := &session{thread: "chat", revision: 2, busy: true, log: &turnLog{}, actions: make(chan agentAction, 2)}
+	c := chat{running: s}
+	for _, stale := range []params{{}, {Thread: "chat", Revision: 1}, {Thread: "another", Revision: 2}} {
+		if _, err := c.call(t.Context(), "chat.cancel", stale); err == nil {
+			t.Fatal("accepted stale cancellation", stale)
+		}
+	}
+	turn := params{Thread: "chat", Revision: 2}
+	for range 3 {
+		if _, err := c.call(t.Context(), "chat.cancel", turn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !s.busy || !s.stopping || len(s.actions) != 1 || (<-s.actions).Kind != "cancel" {
+		t.Fatal("cancel must be delivered once and keep the turn active")
+	}
+	if _, err := c.call(t.Context(), "chat.permission", turn); err == nil {
+		t.Fatal("accepted permission while cancelling")
+	}
+	if _, err := c.submit(params{Text: "next"}); err == nil {
+		t.Fatal("accepted overlapping turn")
+	}
+}
+
 func TestWindowIsolation(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -129,7 +154,10 @@ func TestWindowIsolation(t *testing.T) {
 	if _, err := a.submit(params{Text: "overlap", Agent: profile{Name: "Alpha"}}); err == nil {
 		t.Fatal("overlapping prompt")
 	}
-	if _, err := a.call(ctx, "chat.cancel", params{}); err != nil {
+	a.mu.Lock()
+	turn := params{Thread: a.running.thread, Revision: a.running.revision}
+	a.mu.Unlock()
+	if _, err := a.call(ctx, "chat.cancel", turn); err != nil {
 		t.Fatal(err)
 	}
 	if msg := receive(b, "done"); !strings.Contains(msg, "text:你好;done:end_turn;") {
@@ -322,6 +350,87 @@ func TestHistoryConnect(t *testing.T) {
 	var used int64
 	if err = db.QueryRow("SELECT used FROM chat_usage WHERE id=?", p.Thread).Scan(&used); err != nil || used != 800 {
 		t.Fatal("stale session replaced usage", used, err)
+	}
+}
+
+func TestDeadWorkerLease(t *testing.T) {
+	s := &session{changed: make(chan struct{})}
+	c := chat{running: s}
+	ping := func(want bool) {
+		t.Helper()
+		if alive, err := c.call(t.Context(), "chat.ping", params{}); err != nil || alive != want {
+			t.Fatalf("alive=%v, want %v, err=%v", alive, want, err)
+		}
+	}
+	ping(true)
+	s.add(event{Kind: "error", Text: "interrupted"})
+	s.dead, s.ended = true, time.Now()
+	ping(true)
+	if _, err := c.poll(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	ping(false)
+	s.delivered = 0
+	s.ended = time.Now().Add(-workerIdle)
+	ping(false)
+}
+
+func TestSuspendedWorker(t *testing.T) {
+	t.Chdir(t.TempDir())
+	c := chat{running: &session{busy: true}}
+	if workerIdle < 6*time.Minute || !c.busy() || workerLifetimeWithoutCalls != 8*time.Hour {
+		t.Fatal("busy worker lost its background grace or cannot be reaped")
+	}
+	c.running.busy = false
+	if c.busy() {
+		t.Fatal("abandoned idle worker survived")
+	}
+	result, err := relay(t.TempDir(), "chat.poll", params{Window: "acp-workbench-chat-right", Instance: strings.Repeat("b", 32)})
+	var reply struct{ Expired, Dead bool }
+	if err != nil || json.Unmarshal(result.(json.RawMessage), &reply) != nil || !reply.Expired || !reply.Dead {
+		t.Fatal("missing worker must be distinguishable from a transient RPC failure", result, err)
+	}
+}
+
+func TestSuspendedReplyBacklog(t *testing.T) {
+	t.Chdir(t.TempDir())
+	workspace := t.TempDir()
+	log, _, err := beginTurn(workspace, params{Text: "question", Agent: profile{Name: "Test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &session{changed: make(chan struct{}), log: log, busy: true, cancel: func() { t.Fatal("burst cancelled worker") }}
+	c := chat{running: s}
+	s.add(event{Kind: "text", Text: "start"})
+	if _, err := c.poll(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	s.add(event{Kind: "text", Text: "middle"})
+	s.add(event{Kind: "permission", ID: "opaque"})
+	for range 45 {
+		s.add(event{Kind: "thought", Text: strings.Repeat("x", 100000)})
+	}
+	if s.dead || !s.busy || s.bytes > 4<<20 {
+		t.Fatal("invalid backlog state", s.bytes)
+	}
+	// Retry the original poll as though the response was lost while hidden.
+	r, err := c.poll(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := r.(map[string]any)["events"].([]event)
+	if len(batch) < 3 || batch[0].Text != "start" || batch[1].Kind != "notice" || batch[2].ID != "opaque" {
+		t.Fatal("rewrote offered events or lost permission")
+	}
+	s.add(event{Kind: "text", Text: "end"})
+	s.add(event{Kind: "done", Text: "end_turn"})
+	got, err := readChat(workspace, log.id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := got.(map[string]any)["messages"].([]event)
+	if len(messages) != 2 || messages[1].Text != "startmiddleend" || s.busy || s.dead {
+		t.Fatal("background transcript was lost", len(messages))
 	}
 }
 

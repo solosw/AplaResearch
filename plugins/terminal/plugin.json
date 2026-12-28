@@ -1,0 +1,18 @@
+{
+  "id": "terminal",
+  "name": "终端",
+  "version": "1.3.0",
+  "icon": "icon.png",
+  "persistent": true,
+  "description": "在工作区中间的「终端」页打开多个独立 Shell，支持本地和 SSH 工作区。",
+  "usage": "打开工作区文件夹，选择中间的「终端」，点击 Shell 标签旁的「＋」可新建独立终端。切换工作区后，切回可继续原会话。\n右键单击终端或按 Shift+F10 可查看主机名、清屏或结束 Shell。按 Ctrl+C 中断前台命令，输入 exit 退出。\n关闭运行中的标签会将会话移至该工作区的「后台任务」，可在那里恢复或结束。\nSSH 工作区的命令在远端主机执行。终端以当前内核账户的权限运行，可访问工作区以外的文件。",
+  "usageEn": "Open a workspace folder and select Terminal in the center. Click + beside the shell tabs to start another shell. Switch back to a workspace to resume its sessions.\nRight-click in the terminal or press Shift+F10 to see the hostname, clear the screen or end the shell. Press Ctrl+C to interrupt a command or type exit to quit.\nClosing a running tab moves it to Background tasks under its workspace. Reopen or end the shell there.\nIn SSH workspaces commands run on the remote host. The shell runs as the core user and can access files outside the workspace.",
+  "entries": {
+    "darwin-amd64": "bin/darwin-amd64/terminal",
+    "darwin-arm64": "bin/darwin-arm64/terminal",
+    "linux-amd64": "bin/linux-amd64/terminal",
+    "linux-arm64": "bin/linux-arm64/terminal",
+    "windows-amd64": "bin/windows-amd64/terminal.exe",
+    "windows-arm64": "bin/windows-arm64/terminal.exe"
+  }
+}

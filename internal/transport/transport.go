@@ -58,7 +58,7 @@ func start(parent context.Context, name string, args ...string) (io.ReadWriteClo
 	s := &stream{in: in, out: out, cancel: cancel, done: make(chan struct{})}
 	// Give the core a chance to handle EOF before enforcing shutdown.
 	cmd.Cancel = s.Close
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = 3 * time.Second
 	if err := cmd.Start(); err != nil {
 		s.Close()
 		return nil, err

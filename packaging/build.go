@@ -30,7 +30,7 @@ func run(args []string) error {
 		switch args[0] {
 		case "plugins":
 			return packagePlugins()
-		case "files", "acp":
+		case "files", "acp", "terminal":
 			_, err := packagePlugin(args[0])
 			return err
 		case "servers":
@@ -38,7 +38,7 @@ func run(args []string) error {
 		}
 	}
 	if len(args) == 0 || (args[0] != "app" && args[0] != "core" && args[0] != "desktop") {
-		return fmt.Errorf("usage: go run ./packaging {app|core|desktop} [-goos OS] [-goarch ARCH] or go run ./packaging {plugins|files|acp|servers}")
+		return fmt.Errorf("usage: go run ./packaging {app|core|desktop} [-goos OS] [-goarch ARCH] or go run ./packaging {plugins|files|acp|terminal|servers}")
 	}
 	var t target
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
@@ -104,6 +104,13 @@ func (t target) build(pkg, output string) error {
 			args = append(args, "-ldflags=-H=windowsgui")
 		case "darwin":
 			cgo = "1"
+		}
+	case "./plugins/terminal":
+		if t.goos == "windows" {
+			// The visible console is ConPTY. Do not flash a window for every RPC.
+			args = append(args, "-ldflags=-s -w -H=windowsgui")
+		} else {
+			args = append(args, "-ldflags=-s -w")
 		}
 	case "./plugins/acp":
 		args = append(args, "-ldflags=-s -w")

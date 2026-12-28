@@ -40,12 +40,51 @@ func NewTheme(kind string, colors map[string]string) Theme {
 	// Values go directly into an inline stylesheet, so accept only color
 	// literals and identifier characters even when a remote core supplied them.
 	for _, key := range slices.Sorted(maps.Keys(colors)) {
+		name := strings.ReplaceAll(key, ".", "-")
+		switch name {
+		case "font-family", "font-size", "font-weight", "editor-font-family", "editor-font-size", "editor-font-weight":
+			continue
+		}
 		if colorID.MatchString(key) && hexColor.MatchString(colors[key]) {
-			css.WriteString("--vscode-" + strings.ReplaceAll(key, ".", "-") + ":" + colors[key] + ";")
+			css.WriteString("--vscode-" + name + ":" + colors[key] + ";")
 		}
 	}
 	css.WriteByte('}')
 	return Theme{class, css.String()}
+}
+
+// Font contains only the text preferences needed by a plugin window.
+type Font struct {
+	Family string `json:"family"`
+	Size   int    `json:"size"`
+	Style  string `json:"style"`
+}
+
+var fontName = regexp.MustCompile(`^[\p{L}\p{M}\p{N} ._()-]{1,128}$`)
+
+// WithFont accepts snapshots from detached windows as well as desktop settings.
+// Only validated names and fixed CSS values may enter the inline stylesheet.
+func (t Theme) WithFont(f Font) Theme {
+	if f.Size < 12 || f.Size > 22 {
+		f.Size = 14
+	}
+	var css strings.Builder
+	fmt.Fprintf(&css, "--vscode-font-size:%dpx;", f.Size)
+	if fontName.MatchString(f.Family) {
+		fmt.Fprintf(&css, `--apla-family:"%s";`, f.Family)
+		switch f.Family {
+		case "Go Mono", "Menlo", "Consolas":
+			css.WriteString("--vscode-editor-font-family:var(--apla-family), Menlo, Consolas, monospace;")
+		}
+	}
+	if f.Style == "bold" || f.Style == "bold-italic" {
+		css.WriteString("--vscode-font-weight:700;")
+	}
+	if f.Style == "italic" || f.Style == "bold-italic" {
+		css.WriteString("--apla-font-style:italic;")
+	}
+	t.css = strings.TrimSuffix(t.css, "}") + css.String() + "}"
+	return t
 }
 
 // Windows opened outside the desktop have no live theme provider.
@@ -76,24 +115,34 @@ func (f *themeFeed) snapshot() (Theme, <-chan struct{}) {
 	return f.current, f.changed
 }
 
-func (f *themeFeed) stream(w http.ResponseWriter, r *http.Request) {
+func (f *themeFeed) stream(w http.ResponseWriter, r *http.Request, events <-chan []byte) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	ctrl := http.NewResponseController(w)
+	write := func(prefix string, data []byte) bool {
+		if ctrl.SetWriteDeadline(time.Now().Add(5*time.Second)) != nil {
+			return false
+		}
+		_, err := fmt.Fprintf(w, "%sdata: %s\n\n", prefix, data)
+		return err == nil && ctrl.Flush() == nil
+	}
 	for {
 		theme, changed := f.snapshot()
-		// Refresh the server's ordinary write deadline for each event. No
-		// heartbeat is needed on a direct loopback connection.
-		if ctrl.SetWriteDeadline(time.Now().Add(5*time.Second)) != nil {
-			return
-		}
 		data, _ := json.Marshal(map[string]string{"kind": theme.kind, "css": theme.css})
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil || ctrl.Flush() != nil {
+		if !write("", data) {
 			return
 		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-changed:
+	stream:
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-changed:
+				break stream
+			case event := <-events:
+				if !write("event: drag\n", event) {
+					return
+				}
+			}
 		}
 	}
 }

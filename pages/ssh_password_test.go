@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"aplaresearch/internal/core"
+	"aplaresearch/internal/store"
 	"aplaresearch/internal/vault"
 	"gioui.org/io/input"
 	"golang.org/x/crypto/ssh"
@@ -57,6 +59,7 @@ func passwordDesktop(t *testing.T, p sshProfile) (*Desktop, *memoryPasswords, fu
 	t.Cleanup(d.Close)
 	m := &memoryPasswords{items: make(map[string]string)}
 	d.passwords.store = &sshVault{true, m.get, m.prepareWrite, m.remove}
+	d.passwords.device = &sshVault{}
 	d.prefs.Servers = []sshProfile{p}
 	if !d.savePrefs() {
 		t.Fatal("could not save fixture profile")
@@ -103,6 +106,7 @@ func TestSSHDatabaseCredential(t *testing.T) {
 			newWindow := func() (*Desktop, func(string)) {
 				d := newDesktop(t.Context(), func() {})
 				d.sshCoreDir = fixtureCoreDir(t)
+				d.passwords.device = &sshVault{}
 				t.Cleanup(d.Close)
 				d.show("apla.connection")
 				return d, connectionUI(t, d, new(input.Router))
@@ -209,12 +213,18 @@ func TestSSHDatabaseCredential(t *testing.T) {
 				t.Fatal("database login failed", other.connectionError)
 			}
 			press("0.connect")
-			press("confirm")
+			if kind == "key" {
+				press("confirm")
+			}
 			completeOperation(t, other)
 			if other.connectionError != "" {
 				t.Fatal("unlocked window failed to reconnect", other.connectionError)
 			}
-			press("0.connect")
+			if kind == "key" {
+				press("0.connect")
+			} else {
+				press("0.credential")
+			}
 			press("forget")
 			finishPasswordDeletion(t, other, p)
 			if _, err := other.passwords.store.get(p.passwordAccount()); !errors.Is(err, vault.ErrNotFound) {
@@ -222,6 +232,340 @@ func TestSSHDatabaseCredential(t *testing.T) {
 			}
 		})
 	}
+}
+
+func deviceWindow(t *testing.T, m *memoryPasswords) (*Desktop, func(string)) {
+	t.Helper()
+	d := newDesktop(t.Context(), func() {})
+	d.sshCoreDir = fixtureCoreDir(t)
+	d.passwords.device = &sshVault{true, m.get, m.prepareWrite, m.remove}
+	t.Cleanup(d.Close)
+	return d, connectionUI(t, d, new(input.Router))
+}
+
+func TestSSHDevicePassword(t *testing.T) {
+	connectionHome(t)
+	remote, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := connectionServerWithCore(t, func(int) string { return "" }, func(ch ssh.Channel, _ string) {
+		defer ch.Close()
+		_ = core.Serve(ch, remote)
+	})
+	home := connectionHome(t)
+	m := &memoryPasswords{items: make(map[string]string)}
+	d, click := deviceWindow(t, m)
+	d.show("apla.connection")
+	// An old profile with neither a saved password nor an explicit opt-out.
+	d.prefs.Servers = []sshProfile{p}
+	if !d.savePrefs() {
+		t.Fatal("saving old profile")
+	}
+	d.loadPrefs()
+	click("0.connect")
+	if d.busy || !d.ssh.remember.Value || d.ssh.createVault || m.reads != 0 {
+		t.Fatal("first login should prompt only for the SSH password")
+	}
+	d.ssh.secret.Insert("invalid")
+	click("confirm")
+	completeOperation(t, d)
+	if m.writes != 0 || d.prefs.Servers[0].Remember || !d.ssh.manual {
+		t.Fatal("stored a rejected login")
+	}
+	d.ssh.secret.Insert(fixturePassword)
+	click("confirm")
+	completeOperation(t, d)
+	saved := d.prefs.Servers[0]
+	if d.client == nil || !saved.Remember || saved.DeviceID == "" || m.items[saved.passwordAccount()] != fixturePassword || m.writes != 1 || d.passwords.store != nil {
+		t.Fatal("first login did not persist one system credential")
+	}
+	checkPasswordPrivacy(t, d)
+	d.Close()
+	next, press := deviceWindow(t, m)
+	next.show("apla.connection")
+	press("0.connect")
+	if !next.connecting {
+		t.Fatal("saved password required interaction in a new window")
+	}
+	completeOperation(t, next)
+	previous := next.client
+	if previous == nil || m.reads != 1 || m.writes != 1 {
+		t.Fatal("automatic sign-in failed")
+	}
+	next.active.rpcProgress = "running"
+	press("0.connect")
+	if next.ssh.mode != "reconnect" || next.busy || m.reads != 1 {
+		t.Fatal("automatic sign-in skipped task confirmation")
+	}
+	press("confirm")
+	completeOperation(t, next)
+	if next.client == previous || m.reads != 2 || m.writes != 1 {
+		t.Fatal("confirmed reconnect required another password")
+	}
+	next.Close()
+	browser, _ := deviceWindow(t, m)
+	endpoint := sshPrefix + p.address()
+	browser.chooseWorkspaceTarget()
+	browser.selectWorkspaceTarget(endpoint, 0)
+	if !browser.connecting {
+		t.Fatal("opening SSH folder required another password")
+	}
+	completeOperation(t, browser)
+	if browser.client == nil || browser.picker.client != browser.client || browser.intent.endpoint != "" || m.reads != 3 || m.writes != 1 {
+		t.Fatal("automatic sign-in lost the folder request")
+	}
+	select {
+	case result := <-browser.picker.pending:
+		if result.err != nil || result.dir.Path == "" {
+			t.Fatal("failed to browse the remote folder")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("folder browser did not finish")
+	}
+	browser.clearPicker()
+	browser.chooseWorkspaceTarget()
+	browser.selectWorkspaceTarget(endpoint, 0)
+	if browser.busy || browser.picker.client != browser.client || m.reads != 3 {
+		t.Fatal("live workspace dialed again")
+	}
+	browser.clearPicker()
+	checkPasswordPrivacy(t, browser)
+	data, err := os.ReadFile(filepath.Join(home, "AplaResearch", "Config", "state.vscdb"))
+	if err != nil || bytes.Contains(data, []byte(fixturePassword)) {
+		t.Fatal("database privacy check failed")
+	}
+}
+
+func TestSSHDevicePasswordReplacement(t *testing.T) {
+	connectionHome(t)
+	p := connectionServer(t, func(int) string { return "" })
+	p.Remember, p.DeviceID = true, "old"
+	account := p.passwordAccount()
+	m := &memoryPasswords{items: map[string]string{account: "expired"}}
+	d, click := deviceWindow(t, m)
+	d.prefs.Servers = []sshProfile{p}
+	if !d.savePrefs() {
+		t.Fatal("saving device profile")
+	}
+	d.show("apla.connection")
+	click("0.connect")
+	completeOperation(t, d)
+	if d.client != nil || d.ssh.mode != "auth" || !d.ssh.manual || m.reads != 1 || m.writes != 0 || d.ssh.secret.Text() != "" {
+		t.Fatal("expired password was retried or exposed")
+	}
+	m.writeErr = errors.New(replacementPassword)
+	d.ssh.secret.Insert(replacementPassword)
+	click("confirm")
+	completeOperation(t, d)
+	if d.client == nil || d.prefs.Servers[0] != p || len(m.items) != 1 || !strings.Contains(d.notices.history[len(d.notices.history)-1].message, "系统凭据库") {
+		t.Fatal("storage failure lost login, old reference or warning")
+	}
+	checkPasswordPrivacy(t, d)
+	m.writeErr = nil
+	for _, err := range []error{vault.ErrNotFound, errors.New(fixturePassword)} {
+		m.readErr = err
+		click("0.connect")
+		completeOperation(t, d)
+		if !d.ssh.manual || d.ssh.mode != "auth" || !strings.Contains(d.connectionError, "手动输入") {
+			t.Fatal("failed read did not allow manual entry")
+		}
+		checkPasswordPrivacy(t, d)
+		click("cancel")
+	}
+	m.readErr = nil
+	click("0.credential")
+	click("replace")
+	d.ssh.secret.Insert(replacementPassword)
+	click("confirm")
+	completeOperation(t, d)
+	finishPasswordDeletion(t, d, p)
+	saved := d.prefs.Servers[0]
+	if saved.DeviceID == p.DeviceID || m.items[saved.passwordAccount()] != replacementPassword || len(m.items) != 1 {
+		t.Fatal("replacement did not retire the old device password")
+	}
+	stale, press := deviceWindow(t, m)
+	stale.show("apla.connection")
+	click("0.credential")
+	click("forget")
+	finishPasswordDeletion(t, d, saved)
+	if d.prefs.Servers[0].Remember || d.prefs.Servers[0].DeviceID != "" || len(m.items) != 0 {
+		t.Fatal("forget did not remove device reference and credential")
+	}
+	press("0.connect")
+	completeOperation(t, stale)
+	if m.reads != 3 || !stale.ssh.manual {
+		t.Fatal("stale window read a forgotten password")
+	}
+	click("cancel")
+	d.loadPrefs()
+	click("0.connect")
+	if d.busy || d.ssh.remember.Value {
+		t.Fatal("explicit opt-out did not persist")
+	}
+	d.ssh.secret.Insert(fixturePassword)
+	click("confirm")
+	completeOperation(t, d)
+	if len(m.items) != 0 || m.writes != 2 {
+		t.Fatal("forgotten password was saved without consent")
+	}
+	checkPasswordPrivacy(t, d)
+}
+
+func TestSSHDevicePasswordMigrationRequiresUnlockAndConsent(t *testing.T) {
+	connectionHome(t)
+	const master = "test vault master"
+	p := connectionServer(t, func(int) string { return "" })
+	p.Remember = true
+	db, err := vault.Unlock(master, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write, err := db.PrepareWrite(p.passwordAccount())
+	if err != nil || write([]byte(fixturePassword)) != nil {
+		t.Fatal("prepare password in locked database")
+	}
+	m := &memoryPasswords{items: make(map[string]string)}
+	d, click := deviceWindow(t, m)
+	d.prefs.Servers = []sshProfile{p}
+	if !d.savePrefs() {
+		t.Fatal("saving encrypted profile")
+	}
+	d.show("apla.connection")
+	click("0.connect")
+	if d.busy || d.ssh.movePassword.Value || d.passwords.store != nil {
+		t.Fatal("bypassed the master password or implicitly selected migration")
+	}
+	d.ssh.master.Insert(master)
+	click("confirm")
+	completeOperation(t, d)
+	if d.client == nil || m.reads+m.writes != 0 || d.prefs.Servers[0] != p {
+		t.Fatal("database login silently migrated the password")
+	}
+	another, press := deviceWindow(t, m)
+	another.show("apla.connection")
+	press("0.connect")
+	another.ssh.movePassword.Value = true
+	another.ssh.master.Insert("incorrect")
+	press("confirm")
+	completeOperation(t, another)
+	if another.client != nil || m.writes != 0 || another.passwords.store != nil {
+		t.Fatal("migrated a locked password")
+	}
+	another.ssh.master.Insert(master)
+	press("confirm")
+	completeOperation(t, another)
+	finishPasswordDeletion(t, another, p)
+	saved := another.prefs.Servers[0]
+	if another.client == nil || saved.DeviceID == "" || m.items[saved.passwordAccount()] != fixturePassword || m.writes != 1 {
+		t.Fatal("failed to migrate after unlock")
+	}
+	if _, err := db.Get(p.passwordAccount()); !errors.Is(err, vault.ErrNotFound) {
+		t.Fatal("old database record not removed")
+	}
+	checkPasswordPrivacy(t, another)
+}
+
+func TestSSHDevicePasswordConflict(t *testing.T) {
+	connectionHome(t)
+	p := connectionServer(t, func(int) string { return "" })
+	p.Remember, p.DeviceID = true, "existing"
+	m := &memoryPasswords{items: map[string]string{p.passwordAccount(): fixturePassword}}
+	d, click := deviceWindow(t, m)
+	d.prefs.Servers = []sshProfile{p}
+	if !d.savePrefs() {
+		t.Fatal("saving device profile")
+	}
+	other, _ := deviceWindow(t, m)
+	d.show("apla.connection")
+	click("0.credential")
+	click("replace")
+	d.ssh.secret.Insert(replacementPassword)
+	click("confirm")
+	select {
+	case r := <-d.done:
+		pending := d.passwords.saving
+		if r.err != nil || len(m.items) != 2 || pending.DeviceID == p.DeviceID {
+			t.Fatal("premature overwrite before profile commit")
+		}
+		if !other.setRemember(0, false) {
+			t.Fatal("forget in second window")
+		}
+		finishPasswordDeletion(t, other, p)
+		d.complete(r)
+		finishPasswordDeletion(t, d, pending)
+		if len(m.items) != 0 || d.prefs.Servers[0].Remember || d.client == nil {
+			t.Fatal("concurrent replacement restored forgotten password")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("password replacement timed out")
+	}
+	checkPasswordPrivacy(t, d)
+}
+
+func TestSSHDeviceForgetDuringRead(t *testing.T) {
+	connectionHome(t)
+	p := connectionServer(t, func(int) string { return "" })
+	p.Remember, p.DeviceID = true, "existing"
+	m := &memoryPasswords{items: map[string]string{p.passwordAccount(): fixturePassword}}
+	d, click := deviceWindow(t, m)
+	d.prefs.Servers = []sshProfile{p}
+	if !d.savePrefs() {
+		t.Fatal("saving device profile")
+	}
+	other, _ := deviceWindow(t, m)
+	started, proceed := make(chan struct{}), make(chan struct{})
+	d.passwords.device.get = func(account string) ([]byte, error) {
+		value, err := m.get(account)
+		close(started)
+		select {
+		case <-proceed:
+			return value, err
+		case <-t.Context().Done():
+			return nil, t.Context().Err()
+		}
+	}
+	d.show("apla.connection")
+	click("0.connect")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("device prompt did not open")
+	}
+	if !other.setRemember(0, false) {
+		t.Fatal("forget in second window")
+	}
+	finishPasswordDeletion(t, other, p)
+	close(proceed)
+	completeOperation(t, d)
+	if d.client != nil || !d.ssh.manual || !strings.Contains(d.connectionError, "授权已变化") {
+		t.Fatal("used a password forgotten during the device prompt")
+	}
+	checkPasswordPrivacy(t, d)
+}
+
+func TestSSHDevicePasswordHostKey(t *testing.T) {
+	connectionHome(t)
+	p := connectionServer(t, func(int) string { return "" })
+	p.Remember, p.DeviceID = true, "saved"
+	original := p.passwordAccount()
+	p.Fingerprint = "SHA256:other"
+	if p.passwordAccount() == original {
+		t.Fatal("credential not bound to host key")
+	}
+	m := &memoryPasswords{items: map[string]string{p.passwordAccount(): fixturePassword}}
+	d, click := deviceWindow(t, m)
+	d.prefs.Servers = []sshProfile{p}
+	if !d.savePrefs() {
+		t.Fatal("save profile")
+	}
+	d.show("apla.connection")
+	click("0.connect")
+	completeOperation(t, d)
+	if d.ssh.mode != "blocked" || d.client != nil || m.writes != 0 || d.prefs.Servers[0] != p {
+		t.Fatal("saved credential bypassed a changed host key")
+	}
+	checkPasswordPrivacy(t, d)
 }
 
 func TestSSHCredentialWindowClose(t *testing.T) {
@@ -275,10 +619,9 @@ func TestSSHRememberPassword(t *testing.T) {
 		t.Fatal("unverified host touched vault")
 	}
 	click("confirm")
-	if d.ssh.remember.Value || d.prefs.Servers[0].Remember || m.reads+m.writes != 0 {
-		t.Fatal("remember must be opt-in")
+	if !d.ssh.remember.Value || d.prefs.Servers[0].Remember || m.reads+m.writes != 0 {
+		t.Fatal("default saving should wait for a successful connection")
 	}
-	d.ssh.remember.Value = true
 	d.ssh.secret.Insert(fixturePassword)
 	old := d.ssh.secret
 	click("confirm")
@@ -298,7 +641,7 @@ func TestSSHRememberPassword(t *testing.T) {
 	if m.reads != 1 || m.writes != 1 || d.connectionError != "" {
 		t.Fatal("saved login failed or rewrote stored password")
 	}
-	click("0.connect")
+	click("0.credential")
 	click("replace")
 	for _, value := range []string{"rejected", replacementPassword} {
 		d.ssh.secret.Insert(value)
@@ -315,7 +658,7 @@ func TestSSHRememberPassword(t *testing.T) {
 	if m.items[account] != replacementPassword || m.writes != 2 || m.reads != 1 {
 		t.Fatal("replacement did not save after successful list")
 	}
-	click("0.connect")
+	click("0.credential")
 	click("replace")
 	d.ssh.remember.Value = false
 	d.ssh.secret.Insert(fixturePassword)
@@ -333,7 +676,7 @@ func TestSSHPasswordErrors(t *testing.T) {
 	p.Remember = true
 	d, m, click := passwordDesktop(t, p)
 	m.items[p.passwordAccount()] = fixturePassword
-	click("0.connect")
+	click("0.credential")
 	for _, err := range []error{vault.ErrNotFound, errors.New(fixturePassword)} {
 		m.readErr = err
 		click("confirm")
@@ -353,7 +696,7 @@ func TestSSHPasswordErrors(t *testing.T) {
 		t.Fatal("failed database write lost client, previous password, or warning")
 	}
 	m.removeErr = errors.New(fixturePassword)
-	click("0.connect")
+	click("0.credential")
 	click("forget")
 	finishPasswordDeletion(t, d, p)
 	if d.prefs.Servers[0].Remember || d.ssh.remember.Value || !strings.Contains(d.notices.history[len(d.notices.history)-1].message, "删除") {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"aplaresearch/internal/pluginworker"
 )
 
 type profile struct {
@@ -151,6 +153,7 @@ func command(ctx context.Context, workspace string, p profile) (*exec.Cmd, error
 // One chat owns one active session. The cursor acknowledges events only after
 // the page received them, so retrying a failed poll never loses a chunk.
 type chat struct {
+	worker    *pluginworker.Worker
 	workspace string
 	mu        sync.Mutex
 	running   *session
@@ -159,6 +162,7 @@ type session struct {
 	thread       string
 	agentID      string
 	changes      *changeSnapshot
+	stopTracking func()
 	revision     int
 	log          *turnLog
 	negotiating  *turnLog
@@ -171,7 +175,10 @@ type session struct {
 	exited       chan struct{}
 	events       []event
 	base, bytes  int
+	delivered    int
 	busy, dead   bool
+	ended        time.Time
+	stopping     bool
 	changed      chan struct{}
 }
 
@@ -193,11 +200,54 @@ func (s *session) endNegotiation() {
 	}
 }
 
+// A suspended document cannot acknowledge events. Never rewrite a batch
+// already offered to it: the response may still be in flight or retried.
+// History is independent of this bounded live preview. Keep permissions,
+// handshake, configuration and completion events intact.
+func (s *session) compact() {
+	start := s.delivered - s.base
+	// Usage, configuration and slash commands are snapshots. Retain only
+	// the latest unoffered snapshot of each type.
+	latest := map[string]int{}
+	for i := start; i < len(s.events); i++ {
+		switch kind := s.events[i].Kind; kind {
+		case "usage", "config", "commands":
+			latest[kind] = i
+		}
+	}
+	kept := s.events[:start]
+	omitted := false
+	for i := start; i < len(s.events); i++ {
+		e := s.events[i]
+		if latest[e.Kind] > i {
+			continue
+		}
+		switch e.Kind {
+		case "text", "thought", "tool", "plan", "subagent":
+			if !omitted {
+				kept = append(kept, event{Kind: "notice", Text: "后台输出过多，部分实时内容已省略。回复结束后可从历史记录查看已保存的消息。"})
+				omitted = true
+			}
+		default:
+			kept = append(kept, e)
+		}
+	}
+	clear(s.events[len(kept):])
+	s.events = kept
+	s.bytes = 0
+	for _, e := range kept {
+		s.bytes += eventSize(e)
+	}
+}
+
 func (s *session) add(e event) {
 	if s.dead {
 		return
 	}
 	size := eventSize(e)
+	if s.bytes+size > 4<<20 || len(s.events) >= 32768 {
+		s.compact()
+	}
 	if size > 128<<10 || s.bytes+size > 4<<20 || len(s.events) >= 32768 {
 		e = event{Kind: "error", Text: "Agent 输出过大，已断开连接，请新建对话。"}
 		s.dead = true
@@ -214,6 +264,7 @@ func (s *session) add(e event) {
 		}
 		if e.Kind == "done" || e.Kind == "error" {
 			if s.changes != nil {
+				s.stopTracking()
 				if err := s.changes.finish(); err != nil {
 					warning := event{Kind: "config_error", Text: "本轮文件变更对比失败。"}
 					s.events = append(s.events, warning)
@@ -227,7 +278,17 @@ func (s *session) add(e event) {
 	}
 	if e.Kind == "done" || e.Kind == "error" || s.log == nil && (e.Kind == "ready" || e.configured) {
 		s.endNegotiation()
-		s.busy = false
+		s.busy, s.stopping = false, false
+	}
+	// Avoid spending the event budget on individual streamed tokens while
+	// the page is asleep. Do not change events already seen by a poll.
+	n := len(s.events)
+	if (e.Kind == "text" || e.Kind == "thought") && s.base+n > s.delivered && s.events[n-1].Kind == e.Kind && len(s.events[n-1].Text)+len(e.Text) <= 1024 {
+		last := &s.events[n-1]
+		s.bytes -= eventSize(*last)
+		last.Text += e.Text
+		s.bytes += eventSize(*last)
+		return
 	}
 	s.events = append(s.events, e)
 	s.bytes += eventSize(e)
@@ -256,7 +317,6 @@ func (c *chat) start(p params, connect bool) (any, error) {
 	var ctx context.Context
 	var cfg extensionConfig
 	if s == nil {
-		p.AutoApprove = false
 		list, err := profiles()
 		if err != nil {
 			return nil, err
@@ -316,6 +376,8 @@ func (c *chat) start(p params, connect bool) (any, error) {
 		s.changes, err = beginChanges(c.workspace, log.id, log.revision)
 		if err != nil {
 			s.add(event{Kind: "config_error", Text: "本轮无法建立文件快照，变更列表将不可用。"})
+		} else {
+			s.stopTracking = trackChanges(s.changes, 3*time.Second)
 		}
 		if cmd == nil && s.agentID != prior.SessionID {
 			s.saveSession(s.agentID)
@@ -407,6 +469,10 @@ func (c *chat) run(ctx context.Context, s *session, cmd *exec.Cmd, resume *agent
 		}
 		s.pendingUsage = contextUsage{}
 	}
+	if c.worker != nil {
+		resume.OnProcess = c.worker.SetChild
+		resume.OnExit = c.worker.ChildDone
+	}
 	err := runAgent(ctx, cmd, s.actions, func(e event) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -448,6 +514,7 @@ func (c *chat) run(ctx context.Context, s *session, cmd *exec.Cmd, resume *agent
 		s.usageTimer.Stop()
 	}
 	flushUsage()
+	s.ended = time.Now()
 	s.dead = true
 }
 
@@ -465,6 +532,7 @@ func (c *chat) poll(ctx context.Context, after int) (any, error) {
 	clear(s.events[:n])
 	s.events = s.events[n:]
 	s.base = after
+	s.delivered = max(s.delivered, after)
 	if len(s.events) == 0 && s.busy {
 		changed := s.changed
 		c.mu.Unlock()
@@ -487,7 +555,8 @@ func (c *chat) poll(ctx context.Context, after int) (any, error) {
 		}
 		n++
 	}
-	return map[string]any{"events": append([]event{}, s.events[:n]...), "after": after + n, "busy": s.busy || n < len(s.events), "dead": s.dead}, nil
+	s.delivered = max(s.delivered, after+n)
+	return map[string]any{"events": append([]event{}, s.events[:n]...), "after": after + n, "busy": s.busy || n < len(s.events), "stopping": s.stopping, "dead": s.dead}, nil
 }
 
 func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
@@ -499,6 +568,9 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 	case "chat.reviewChange":
 		return reviewChange(c.workspace, p)
 	case "chat.changes":
+		if p.Kind == "conversation" {
+			return conversationChanges(c.workspace, p)
+		}
 		return readChanges(c.workspace, p)
 	case "chat.info", "chat.save":
 		if method == "chat.save" {
@@ -534,6 +606,13 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 		return listChats(c.workspace, p.Offset, 21, p.Archived)
 	case "chat.read":
 		return readChat(c.workspace, p.Thread, p.Before)
+	case "chat.ping":
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		s := c.running
+		// Offer the last batch before dropping the lease. A suspended page
+		// must not keep a dead worker alive indefinitely.
+		return s != nil && (!s.dead || s.delivered < s.base+len(s.events) && time.Since(s.ended) < workerIdle), nil
 	case "chat.poll":
 		return c.poll(ctx, p.After)
 	case "chat.reset":
@@ -543,11 +622,18 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		s := c.running
-		if s == nil || !s.busy || p.Thread != "" && (s.thread != p.Thread || s.revision != p.Revision) {
+		if s == nil || s.dead || !s.busy || s.log == nil || s.thread != p.Thread || s.revision != p.Revision {
 			return nil, errors.New("当前没有进行中的请求")
+		}
+		if s.stopping {
+			if method == "chat.cancel" {
+				return true, nil
+			}
+			return nil, errors.New("本轮正在取消")
 		}
 		select {
 		case s.actions <- agentAction{Kind: strings.TrimPrefix(method, "chat."), ID: p.ID, Text: p.Text}:
+			s.stopping = method == "chat.cancel"
 			return true, nil
 		default:
 			return nil, errors.New("请求繁忙，请稍后重试")

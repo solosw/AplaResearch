@@ -123,6 +123,20 @@ func TestACPStdioPeer(t *testing.T) {
 			raw, _ := json.Marshal(msg["id"])
 			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"retry"}}`+"\n", raw)
 			continue
+		case "slow-cancel", "exit-on-cancel":
+			fmt.Println(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}`)
+			read("session/cancel")
+			if block["text"] == "exit-on-cancel" {
+				os.Exit(7)
+			}
+			// Some agents finish a tool before returning the prompt result.
+			time.Sleep(3300 * time.Millisecond)
+			fmt.Println(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"finished tool"}}}}`)
+			fmt.Println(`{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"chat","options":[{"optionId":"yes","kind":"allow_once"}]}}`)
+			answer := read("")
+			check(answer["id"] == float64(8) && reflect.DeepEqual(answer["result"], map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}), answer)
+			respond(msg["id"], `{"stopReason":"cancelled"}`)
+			continue
 		case "permission", "cancel":
 			fmt.Println(`{"jsonrpc":"2.0","id":3,"method":"session/request_permission","params":{"sessionId":"chat","toolCall":{"toolCallId":"tool2","title":"Write"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}`)
 			if block["text"] == "cancel" {
@@ -341,7 +355,34 @@ func TestAgentPermissionAndCancel(t *testing.T) {
 	c.expect(t, event{Kind: "done", Text: "end_turn"})
 }
 
-func TestAgentCancelTimeout(t *testing.T) {
+func TestAgentDelayedCancel(t *testing.T) {
+	c := startACPTest(t, "chat", "slow-cancel", nil)
+	c.expect(t, event{Kind: "ready", Text: "test peer"})
+	c.expect(t, event{Kind: "text", Text: "working"})
+	c.actions <- agentAction{Kind: "cancel"}
+	c.actions <- agentAction{Kind: "cancel"}
+	c.expect(t, event{Kind: "text", Text: "finished tool"})
+	c.expect(t, event{Kind: "done", Text: "cancelled"})
+	c.actions <- agentAction{Kind: "prompt", Text: "again"}
+	c.expect(t, event{Kind: "done", Text: "end_turn"})
+}
+
+func TestAgentExitDuringCancel(t *testing.T) {
+	c := startACPTest(t, "chat", "exit-on-cancel", nil)
+	c.expect(t, event{Kind: "ready", Text: "test peer"})
+	c.expect(t, event{Kind: "text", Text: "working"})
+	c.actions <- agentAction{Kind: "cancel"}
+	select {
+	case <-c.done:
+		if c.err == nil || !strings.Contains(c.err.Error(), "exit status 7") {
+			t.Fatalf("expected agent failure, got %v", c.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing agent exit")
+	}
+}
+
+func TestAgentCloseDuringCancel(t *testing.T) {
 	for _, mode := range []string{"stalled", "blocked"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -355,11 +396,17 @@ func TestAgentCancelTimeout(t *testing.T) {
 			}
 			select {
 			case <-c.done:
-				if c.err == nil || !strings.Contains(c.err.Error(), "超时") {
-					t.Fatalf("expected timeout, got %v", c.err)
+				t.Fatalf("cancel closed the agent: %v", c.err)
+			case <-time.After(3300 * time.Millisecond):
+			}
+			c.cancel()
+			select {
+			case <-c.done:
+				if !errors.Is(c.err, context.Canceled) {
+					t.Fatalf("expected shutdown, got %v", c.err)
 				}
-			case <-time.After(agentCancelTimeout + 3*time.Second):
-				t.Fatal("cancel timed out without reaping agent")
+			case <-time.After(4 * time.Second):
+				t.Fatal("shutdown did not reap agent")
 			}
 		})
 	}

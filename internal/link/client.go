@@ -63,13 +63,6 @@ type channel struct {
 
 func (s *channel) Close() error { s.stop(); s.SetDeadline(time.Now()); return s.Conn.Close() }
 
-func requestTimeout(req Request) time.Duration {
-	if IsRepository(req) {
-		return 2 * time.Minute
-	}
-	return 15 * time.Second
-}
-
 func (c *Client) exchange(ctx context.Context, req Request) (Reply, net.Conn, error) {
 	var rep Reply
 	if err := ctx.Err(); err != nil {
@@ -79,7 +72,7 @@ func (c *Client) exchange(ctx context.Context, req Request) (Reply, net.Conn, er
 	if err != nil {
 		return rep, nil, err
 	}
-	deadline := time.Now().Add(requestTimeout(req))
+	deadline := time.Now().Add(15 * time.Second)
 	stream.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { stream.SetDeadline(time.Now()); stream.Close() })
 	ch := &channel{stream, stop}
@@ -87,7 +80,7 @@ func (c *Client) exchange(ctx context.Context, req Request) (Reply, net.Conn, er
 	handler := c.handler
 	c.mu.Unlock()
 	req.Version = Version
-	if req.Op == "call" || req.Op == "stream" {
+	if req.Op == "call" || req.Op == "stream" || req.Op == "pin" {
 		if path, ok := WorkspaceFromContext(ctx); ok {
 			req.Workspace = &path
 		}
@@ -122,7 +115,7 @@ func (c *Client) exchange(ctx context.Context, req Request) (Reply, net.Conn, er
 	if err == nil && rep.Error != "" {
 		err = errors.New(rep.Error)
 	}
-	if err == nil && req.Op == "stream" {
+	if err == nil && (req.Op == "stream" || req.Op == "pin") {
 		ch.SetDeadline(time.Time{})
 		if ctx.Err() == nil {
 			return rep, ch, nil
@@ -166,8 +159,11 @@ func (c *Client) hostCall(parent context.Context, deadline time.Time, handler ho
 }
 
 func (c *Client) Update(ctx context.Context, req Request) (*Snapshot, error) {
-	if req.ArchiveVersion != "" || req.ArchiveSize != 0 || req.Op == ArchiveOp {
+	if req.ArchiveVersion != "" || req.ArchiveSize != 0 || req.Op == ArchiveOp || req.Op == "install" || req.Op == "update" {
 		return nil, errors.New("请通过 UpdateArchive 上传 ZIP 插件包")
+	}
+	if req.Op == "stream" || req.Op == "pin" {
+		return nil, errors.New("长连接操作不能通过 Update 请求")
 	}
 	rep, _, err := c.exchange(ctx, req)
 	if err == nil && rep.Snapshot == nil {
@@ -176,6 +172,11 @@ func (c *Client) Update(ctx context.Context, req Request) (*Snapshot, error) {
 	return rep.Snapshot, err
 }
 func (c *Client) Call(ctx context.Context, id, method string, params, result any) error {
+	return c.CallVersion(ctx, id, "", method, params, result)
+}
+
+// CallVersion prevents a mounted page from calling a replacement installation.
+func (c *Client) CallVersion(ctx context.Context, id, version, method string, params, result any) error {
 	var raw json.RawMessage
 	if params != nil {
 		data, err := json.Marshal(params)
@@ -184,11 +185,17 @@ func (c *Client) Call(ctx context.Context, id, method string, params, result any
 		}
 		raw = data
 	}
-	rep, _, err := c.exchange(ctx, Request{Op: "call", ID: id, Method: method, Params: raw})
+	rep, _, err := c.exchange(ctx, Request{Op: "call", ID: id, PluginVersion: version, Method: method, Params: raw})
 	if err != nil || result == nil {
 		return err
 	}
 	return json.Unmarshal(rep.Result, result)
+}
+
+// PinPlugin holds the installed version between short-lived worker RPCs.
+func (c *Client) PinPlugin(ctx context.Context, id, version string) (io.Closer, error) {
+	_, conn, err := c.exchange(ctx, Request{Op: "pin", ID: id, Path: version})
+	return conn, err
 }
 
 // OpenStream yields the plugin's raw stdin/stdout until ctx ends or the caller closes it.

@@ -608,6 +608,10 @@ func serveConnectionFixture(raw net.Conn, server *ssh.ServerConfig, failure stri
 				return
 			}
 		case "start":
+			// The deadline guards setup only. Live plugin sessions outlast the handshake.
+			if err := raw.SetDeadline(time.Time{}); err != nil {
+				return
+			}
 			serve(stream, failure)
 			return
 		}

@@ -63,7 +63,9 @@ func (p *codePage) tabBar(g C) D {
 		g.Constraints.Max.X = min(width, g.Dp(260))
 		tab := row(0, fixed(func(g C) D {
 			g.Constraints.Max.X = max(0, g.Constraints.Max.X-g.Dp(22))
-			return label(g)
+			dims := label(g)
+			d.fileDragSource(g, &doc.name, dims.Size, p, doc.name)
+			return dims
 		}), fixed(func(g C) D {
 			if p.busy {
 				g = g.Disabled()

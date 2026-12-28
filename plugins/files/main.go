@@ -5,7 +5,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,41 +16,13 @@ import (
 
 const maxMessage = 1 << 20
 
-var methods = []string{"sidebar.activate", "files.list", "files.read", "files.write", "files.create", "files.copy", "files.rename", "files.delete", "files.search"}
-
-func registerPage(in *bufio.Scanner, out io.Writer) error {
-	const id = "files-page"
-	err := json.NewEncoder(out).Encode(map[string]any{
-		"jsonrpc": "2.0", "id": id, "method": "apla.layout.registerPage",
-		"params": map[string]any{"id": "files", "title": "文件", "kind": "editor", "open": true},
-	})
-	if err != nil || !in.Scan() {
-		return errors.New("注册文件页时与宿主的连接中断")
-	}
-	var reply struct {
-		Version                string `json:"jsonrpc"`
-		ID                     string
-		Method, Params, Result json.RawMessage
-		Error                  *struct{ Message string }
-	}
-	var result struct{ OK bool }
-	if json.Unmarshal(in.Bytes(), &reply) == nil && reply.Version == "2.0" && reply.ID == id && reply.Method == nil && reply.Params == nil {
-		if reply.Error != nil && reply.Result == nil {
-			return fmt.Errorf("注册文件页失败：%s", reply.Error.Message)
-		}
-		if reply.Error == nil && json.Unmarshal(reply.Result, &result) == nil && result.OK {
-			return nil
-		}
-	}
-	return errors.New("宿主未确认文件页注册成功")
-}
+var methods = []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.rename", "files.delete", "files.search"}
 
 type params struct {
 	Path, To, Revision, Query string
+	Paths                     []string
 	Text                      *string
 	Dir                       *bool
-	ID, Kind                  string
-	Folder                    *string
 }
 
 // encoding/json replaces unpaired UTF-16 surrogates with U+FFFD. Reject
@@ -86,7 +57,7 @@ func validJSONText(line []byte) bool {
 	}
 }
 
-func handle(line []byte, in *bufio.Scanner, out io.Writer) []byte {
+func handle(workspace string, line []byte) []byte {
 	var req struct {
 		Version string `json:"jsonrpc"`
 		ID      json.RawMessage
@@ -124,19 +95,9 @@ func handle(line []byte, in *bufio.Scanner, out io.Writer) []byte {
 	if req.Params != nil && (req.Params[0] != '{' || json.Unmarshal(req.Params, &p) != nil) {
 		return fail(-32602, "参数格式错误")
 	}
-	workspace := os.Getenv("APLA_WORKSPACE")
-	switch req.Method {
-	case "plugin.initialize":
+	if req.Method == "plugin.initialize" {
 		reply["result"] = map[string]any{"methods": methods}
-	case "sidebar.activate":
-		if p.ID != "files" || p.Kind != "button" || p.Folder == nil || *p.Folder != workspace {
-			return fail(-32602, "无效的文件按钮或工作区")
-		}
-		if err := registerPage(in, out); err != nil {
-			return fail(-32000, err.Error())
-		}
-		reply["result"] = map[string]string{"title": "文件", "text": "已打开文件编辑器。"}
-	default:
+	} else {
 		if !filepath.IsAbs(workspace) {
 			return fail(-32000, "请先打开工作目录，再使用文件功能。")
 		}
@@ -159,11 +120,14 @@ func handle(line []byte, in *bufio.Scanner, out io.Writer) []byte {
 }
 
 func serve(in io.Reader, out io.Writer) error {
+	// The process belongs to one workspace. Open its root afresh in each
+	// handler so replacing the directory cannot leave a stale handle.
+	workspace := os.Getenv("APLA_WORKSPACE")
 	scanner := bufio.NewScanner(in)
 	// Incoming text may expand sixfold during JSON escaping in the host.
 	scanner.Buffer(nil, 4<<20)
 	for scanner.Scan() {
-		if reply := handle(scanner.Bytes(), scanner, out); reply != nil {
+		if reply := handle(workspace, scanner.Bytes()); reply != nil {
 			if _, err := out.Write(append(reply, '\n')); err != nil {
 				return err
 			}

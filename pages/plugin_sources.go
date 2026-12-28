@@ -3,12 +3,10 @@ package pages
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"aplaresearch/internal/link"
 	"aplaresearch/internal/releases"
-	"aplaresearch/internal/repository"
 	"gioui.org/layout"
 	"gioui.org/widget"
 )
@@ -26,7 +24,8 @@ func (m *pluginManager) leaveSource() {
 	if m.source == "official" {
 		m.catalog.stop()
 	}
-	m.zipPicker.stop()
+	m.pending = nil
+	m.preview = archivePreview{}
 	m.source = ""
 	m.selectedRelease = nil
 	m.problem = ""
@@ -39,7 +38,7 @@ func (m *pluginManager) selectSource(d *Desktop, source string) {
 	m.leaveSource()
 	m.source = source
 	if source != "official" {
-		m.focusPath = m.form.Op != "uninstall"
+		m.focusPath = source == "remote" && m.form.Op != "uninstall"
 		return
 	}
 	m.releaseList.Axis = layout.Vertical
@@ -55,7 +54,7 @@ func (m *pluginManager) selectSource(d *Desktop, source string) {
 func (m *pluginManager) sourceTabs(d *Desktop, ready bool) W {
 	var tabs []layout.FlexChild
 	for _, tab := range []struct{ key, title string }{
-		{"remote", d.tr("远程 ZIP", "ZIP URL")}, {"official", d.tr("官方插件", "Official")}, {"local", d.tr("本机 ZIP", "Local ZIP")}, {"directory", d.tr("目录 / Git", "Folder / Git")},
+		{"official", d.tr("官方插件", "Official")}, {"remote", d.tr("远程 ZIP", "ZIP URL")},
 	} {
 		tabs = append(tabs, grow(d.action("plugin.source:"+tab.key, tab.title, m.source == tab.key, ready, func() {
 			if tab.key != m.source {
@@ -66,41 +65,16 @@ func (m *pluginManager) sourceTabs(d *Desktop, ready bool) W {
 	return row(6, tabs...)
 }
 
-func (m *pluginManager) sourceInput(d *Desktop, ready bool) W {
-	versionHint := d.tr("同 ID 仅在版本更高时升级。请先停用已装插件并结束调用。", "Updates require a newer version with the same ID. Disable the plugin and end active calls first.")
+func (m *pluginManager) sourceInput(d *Desktop) W {
+	versionHint := d.tr("同 ID 仅在版本更高时升级。更新前请结束正在运行的任务。", "Updates require a newer version with the same ID. Finish active tasks first.")
 	if m.form.Op == "update" {
 		versionHint = d.tr("旧包未标明版本。请选择同 ID 且带有效版本号的新包。", "Installed version unknown. Choose a package with the same ID and a valid version.")
 		if version := installedPlugin(d.plugins, m.form.ID).Version; version != "" {
 			versionHint = fmt.Sprintf(d.tr("已装版本 %s。请选择同 ID、版本更高的插件包。", "Installed · %s. Choose a newer package with the same ID."), version)
 		}
 	}
-	var input W
-	var hint string
-	switch m.source {
-	case "remote":
-		input = d.field(&m.path, d.tr("输入 ZIP 文件的 HTTPS 下载地址", "HTTPS URL for the ZIP file"))
-		hint = d.tr("请使用无需登录的 HTTPS 直链，勿包含凭据。由桌面下载后传给当前内核。", "Use a public HTTPS link without credentials. The desktop downloads the ZIP and sends it to the current core.")
-	case "local":
-		browse := d.action("plugin.zip.browse", d.tr("浏览…", "Browse…"), false, ready && nativeZIP != nil && m.zipPicker.done == nil, func() { m.zipPicker.start(d) })
-		field := func(g C) D {
-			if m.zipPicker.done != nil {
-				g = g.Disabled()
-			}
-			return d.field(&m.path, d.tr("桌面本机 ZIP 文件的绝对路径", "Absolute path to a local ZIP file"))(g)
-		}
-		input = row(8, grow(field), fixed(browse))
-		hint = d.tr("选择桌面本机的 ZIP 文件，或输入绝对路径。连接 SSH 时也从本机读取并上传。", "Choose a local ZIP or enter its absolute path. Over SSH, the desktop uploads the file to the remote core.")
-	default:
-		directory := d.tr("本地目录", "local folder")
-		if d.endpoint != "本机" {
-			directory = d.tr("远端目录（Linux）", "remote Linux folder")
-		}
-		browse := d.pluginButton("plugin.browse", d.tr("选择目录", "Choose folder"), ready, box(d.colors.Panel, 7, inset(10, 9, glyph(folderIcon, 18, d.colors.Muted))), func() {
-			d.pickPackage(m.path.SetText)
-		})
-		input = row(8, grow(d.field(&m.path, d.tr(directoryHint(d.endpoint)+"，或 HTTPS Git 仓库地址", "Absolute path or HTTPS Git URL"))), fixed(browse))
-		hint = fmt.Sprintf(d.tr("选择%s，或输入可匿名访问的 HTTPS Git 仓库地址。Git 取默认分支，安装时不会构建。", "Choose a %s or enter a public HTTPS Git URL. Git uses the default branch. No build runs during install."), directory)
-	}
+	input := d.field(&m.path, d.tr("输入 ZIP 文件的 HTTPS 下载地址", "HTTPS URL for the ZIP file"))
+	hint := d.tr("请使用无需登录的 HTTPS 直链，勿包含凭据。由桌面下载后传给当前内核。", "Use a public HTTPS link without credentials. The desktop sends the ZIP to the current core.")
 	return col(8, fixed(input), fixed(d.sub(hint)),
 		fixed(d.sub(d.tr("预制包根目录须有带版本号的 plugin.json。主题只需这一个文件，其他插件还需匹配当前内核的可执行入口。", "Include a versioned plugin.json at the package root. Themes need only this file. Other plugins also need an executable for the current core."))),
 		fixed(d.sub(versionHint)))
@@ -108,7 +82,27 @@ func (m *pluginManager) sourceInput(d *Desktop, ready bool) W {
 
 func (m *pluginManager) submit(d *Desktop) {
 	req := m.form
-	m.problem = ""
+	if req.Op == "uninstall" {
+		m.submitted = req.Op
+		d.manage(req)
+		return
+	}
+	// Replacing an editor unregisters its views in every workspace on this core.
+	// A URL install has no known ID until the core opens the downloaded ZIP.
+	id := req.ID
+	if m.selectedRelease != nil {
+		id = m.selectedRelease.ID
+	} else if m.source == "drop" {
+		id = m.preview.plugin.ID
+	}
+	if id != "" {
+		for _, w := range d.sessions {
+			if w.client == d.client && w.hasPendingFiles(id) {
+				m.problem = d.tr("请先完成文件操作并保存修改：", "Finish file operations and save changes in ") + w.path
+				return
+			}
+		}
+	}
 	source := strings.TrimSpace(m.path.Text())
 	switch m.source {
 	case "official":
@@ -119,41 +113,29 @@ func (m *pluginManager) submit(d *Desktop) {
 		if installedPlugin(d.plugins, r.ID).ID != "" {
 			req.Op, req.ID = "update", r.ID
 		}
+		m.problem = ""
 		d.manageArchive(req, "", r)
-		m.submitted = req.Op
-		return
-	case "local":
-		if !filepath.IsAbs(source) || !strings.EqualFold(filepath.Ext(source), ".zip") {
-			m.problem = d.tr("请输入桌面本机 ZIP 文件的绝对路径。", "Enter the absolute path to a local ZIP file.")
-			m.focusPath = true
+	case "drop":
+		p := m.preview
+		if p.plugin.ID == "" || p.owner == nil || p.owner != d.active || d.busy || d.disconnected {
 			return
 		}
+		req.ID, req.ArchiveVersion = p.plugin.ID, p.plugin.Version
+		d.runManagement(p.owner, req.Op, false, func() (*link.Snapshot, error) {
+			return p.upload(req)
+		})
 	case "remote":
 		if err := releases.ValidateURL(source); err != nil {
 			m.problem = d.tr(err.Error(), "Use an HTTPS download URL without credentials or a fragment.")
+			// Clear credentials from the editor's undo history as well.
+			m.path = widget.Editor{SingleLine: true}
+			m.focusPath = true
+			return
 		}
-	case "directory":
-		req.Path = directoryInput(d.endpoint, m.path.Text())
-		if link.IsRepository(req) {
-			if err := repository.ValidateURL(req.Path); err != nil {
-				m.problem = d.tr(err.Error(), "Use an HTTPS Git URL without credentials, a query or a fragment.")
-			}
-		}
-	}
-	if m.problem != "" {
-		// Discard pasted credentials, including the editor's undo history.
-		m.path = widget.Editor{SingleLine: true}
-		m.form.Path = ""
-		m.focusPath = true
-		return
-	}
-	m.submitted = req.Op
-	if m.source == "directory" {
-		m.form = req
-		d.manage(req)
-	} else {
+		m.problem = ""
 		d.manageArchive(req, source, nil)
 	}
+	m.submitted = req.Op
 }
 
 // Each workspace owns a Plugins page. Only its draw loop consumes this channel.
@@ -258,7 +240,7 @@ func (c *releaseCatalog) summary(d *Desktop) W {
 		}
 		text = d.tr("已检查官方插件，暂无更新。", "Official plugins are up to date.")
 		if count > 0 {
-			text, fg = fmt.Sprintf(d.tr("有 %d 个插件可更新，请先停用再更新。", "Updates available · %d. Disable plugins before updating."), count), d.colors.Accent
+			text, fg = fmt.Sprintf(d.tr("有 %d 个插件可更新。", "Updates available · %d."), count), d.colors.Accent
 		}
 	}
 	return d.singleLine(text, fg)
@@ -287,7 +269,7 @@ func (m *pluginManager) canSelect(d *Desktop, r *releases.Plugin) bool {
 	if p.ID == "" {
 		return m.form.Op == "install"
 	}
-	return !p.Enabled && r.NewerThan(p.Version)
+	return r.NewerThan(p.Version)
 }
 
 func (m *pluginManager) officialSource(d *Desktop, ready bool) W {
@@ -335,8 +317,6 @@ func (m *pluginManager) officialSource(d *Desktop, ready bool) W {
 					switch {
 					case !r.NewerThan(p.Version):
 						status = d.tr("无更新 · 官方版本未高于已装版本 ", "No update · Installed ") + p.Version
-					case p.Enabled:
-						status = d.tr("有新版本 · 请先停用再更新", "Update available · Disable first")
 					default:
 						status = d.tr("可更新 · 已装 ", "Update available · Installed ") + p.Version
 					}
@@ -348,7 +328,7 @@ func (m *pluginManager) officialSource(d *Desktop, ready bool) W {
 				}
 				title := row(8, grow(d.singleLine(r.Name, d.colors.Text)), fixed(d.singleLine(r.ID+" · "+r.Version, d.colors.Muted)))
 				detail := col(3, fixed(title), fixed(d.singleLine(r.Description, d.colors.Muted)), fixed(d.singleLine(status, d.colors.Text)))
-				item := d.pluginButton("plugin.release:"+r.ID, r.ID+" "+r.Version+" "+status, ready && m.canSelect(d, r), inset(12, 8, detail), func() {
+				item := d.pluginButton("plugin.release:"+r.ID, r.ID+" "+r.Version+" "+status, ready && m.canSelect(d, r), inset(12, 8, row(10, fixed(d.pluginBadge(link.Plugin{ID: r.ID, Icon: r.Icon})), grow(detail))), func() {
 					m.selectedRelease, m.problem = r, ""
 				})
 				g.Constraints.Min.X = g.Constraints.Max.X

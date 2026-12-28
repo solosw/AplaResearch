@@ -3,6 +3,7 @@ package pages
 import (
 	"image"
 	"image/color"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -41,9 +42,18 @@ func TestAppearanceWorkflow(t *testing.T) {
 	click("appearance:import")
 	click("appearance:browse")
 	click("theme-picker:cancel")
-	path, err := filepath.Abs("../plugins/harbor")
-	if err != nil {
-		t.Fatal(err)
+	path := t.TempDir()
+	for name, data := range map[string]string{
+		"package.json": `{"publisher":"apla","name":"harbor","version":"1.0.0","contributes":{"themes":[
+			{"id":"harbor-dark","label":"港湾夜间","uiTheme":"vs-dark","path":"./dark.json"},
+			{"id":"harbor-light","label":"港湾白天","uiTheme":"vs","path":"./light.json"}
+		]}}`,
+		"dark.json":  `{"colors":{"editor.background":"#10212d","sideBar.background":"#0d1c28"}}`,
+		"light.json": `{"colors":{"editor.background":"#ffffff"}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(path, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	a := &d.appearance
 	a.source.SetText(path)

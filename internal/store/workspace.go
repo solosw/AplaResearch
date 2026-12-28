@@ -21,6 +21,13 @@ type workspaceState struct {
 	Opened  []string `json:"opened"`
 }
 
+// ForConnection restores the open directories once, on first use. The shared
+// database still records history and changes for the next window. Another
+// connection must never grant or revoke access in a running window.
+func (s *Store) ForConnection() *Store {
+	return &Store{Root: s.Root, session: &workspaceState{}}
+}
+
 func (s *Store) workspaceLock(write bool) (*os.File, error) {
 	for _, d := range []string{"", "Config"} {
 		if err := directory(filepath.Join(s.Root, d), false); err != nil {
@@ -90,9 +97,17 @@ func (state *workspaceState) selectCurrent() {
 	}
 }
 
+func (s *Store) restoreSession(state workspaceState) {
+	if s.session != nil && s.session.Opened == nil {
+		state.selectCurrent()
+		s.session.Current = state.Current
+		s.session.Opened = slices.Clone(state.Opened)
+	}
+}
+
 func (s *Store) WorkspaceSnapshot() (current string, recent, opened []string, err error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	lock, err := s.workspaceLock(false)
 	if err != nil {
 		return "", nil, []string{}, err
@@ -101,6 +116,11 @@ func (s *Store) WorkspaceSnapshot() (current string, recent, opened []string, er
 	state, err := s.readWorkspaces()
 	if err != nil {
 		return "", nil, []string{}, err
+	}
+	s.restoreSession(state)
+	if s.session != nil {
+		state.Current = s.session.Current
+		state.Opened = s.workspacePaths(s.session.Opened, true)
 	}
 	state.selectCurrent()
 	return state.Current, state.Recent, state.Opened, nil
@@ -120,6 +140,20 @@ func (s *Store) ResolveWorkspace(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Polling a live page only needs to revalidate its own directory. Avoid
+	// touching the shared database and stat'ing all other mounts per request.
+	s.mu.RLock()
+	if s.session != nil && s.session.Opened != nil {
+		allowed := slices.Contains(s.session.Opened, path)
+		s.mu.RUnlock()
+		if allowed {
+			if info, err := os.Stat(path); err == nil && info.IsDir() {
+				return path, nil
+			}
+		}
+		return "", fmt.Errorf("目录未打开或不可用: %s", path)
+	}
+	s.mu.RUnlock()
 	_, _, opened, err := s.WorkspaceSnapshot()
 	if err != nil {
 		return "", err
@@ -221,6 +255,8 @@ func (s *Store) Workspace(op, path string) error {
 	if err != nil {
 		return err
 	}
+	s.restoreSession(ws)
+	legacyClose := op == "workspace.close" && path == ""
 	switch op {
 	case "workspace.open", "workspace.forget":
 		path, err = s.workspacePath(path)
@@ -236,27 +272,50 @@ func (s *Store) Workspace(op, path string) error {
 			if !info.IsDir() {
 				return fmt.Errorf("%s 不是目录", path)
 			}
-			if !slices.Contains(ws.Opened, path) {
-				ws.Opened = append(ws.Opened, path)
-			}
-			ws.Current = path
 			ws.Recent = append([]string{path}, ws.Recent...)
 			ws.Recent = ws.Recent[:min(len(ws.Recent), workspaceHistoryLimit)]
 		}
 	case "workspace.close":
-		if path == "" {
-			// Legacy callers close the current directory without activating another.
-			path, ws.Current = ws.Current, ""
+		if legacyClose {
+			path = ws.Current
+			if s.session != nil {
+				path = s.session.Current
+			}
 		} else {
 			path, err = s.workspacePath(path)
 			if err != nil {
 				return err
 			}
 		}
-		ws.Opened = slices.DeleteFunc(ws.Opened, func(p string) bool { return p == path })
+		if s.session != nil && !slices.Contains(s.session.Opened, path) {
+			return nil
+		}
 	default:
 		return fmt.Errorf("未知工作区操作 %q", op)
 	}
-	ws.selectCurrent()
-	return state.Write(filepath.Join(s.Root, "Config"), "workspaces", ws)
+	// Merge only this operation into the shared restore state. Replacing it
+	// with a window's snapshot would drop changes from other connections.
+	apply := func(w *workspaceState) {
+		switch op {
+		case "workspace.open":
+			if !slices.Contains(w.Opened, path) {
+				w.Opened = append(w.Opened, path)
+			}
+			w.Current = path
+		case "workspace.close":
+			w.Opened = slices.DeleteFunc(w.Opened, func(p string) bool { return p == path })
+			if legacyClose && w.Current == path {
+				w.Current = ""
+			}
+		}
+		w.selectCurrent()
+	}
+	apply(&ws)
+	if err := state.Write(filepath.Join(s.Root, "Config"), "workspaces", ws); err != nil {
+		return err
+	}
+	if s.session != nil {
+		apply(s.session)
+	}
+	return nil
 }

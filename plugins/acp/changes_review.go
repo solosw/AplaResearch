@@ -17,7 +17,20 @@ const changeReviewSchema = `
  CREATE TABLE IF NOT EXISTS change_review (
  chat TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL,
  guard TEXT NOT NULL DEFAULT '',review TEXT NOT NULL DEFAULT '',PRIMARY KEY(chat,revision,path));
+ CREATE TABLE IF NOT EXISTS change_live (
+ chat TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
+ binary INTEGER NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL, PRIMARY KEY(chat,revision,path));
+ CREATE TRIGGER IF NOT EXISTS change_live_finish AFTER UPDATE OF baseline ON change_turns WHEN NEW.baseline IS NULL BEGIN
+ DELETE FROM change_live WHERE chat=OLD.chat AND revision=OLD.revision;
+ END;
+ CREATE TRIGGER IF NOT EXISTS change_live_delete AFTER DELETE ON change_turns BEGIN
+ DELETE FROM change_live WHERE chat=OLD.chat AND revision=OLD.revision;
+ END;
  CREATE TABLE IF NOT EXISTS change_owner (slot INTEGER PRIMARY KEY, chat TEXT NOT NULL, revision INTEGER NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS change_review_overlap AFTER INSERT ON change_review
+ WHEN NEW.guard<>'' AND NOT EXISTS(SELECT 1 FROM change_owner WHERE chat=NEW.chat AND revision=NEW.revision) BEGIN
+ UPDATE change_review SET guard='' WHERE chat=NEW.chat AND revision=NEW.revision AND path=NEW.path;
+ END;
  CREATE TRIGGER IF NOT EXISTS change_new_chat AFTER INSERT ON chats WHEN NEW.active=1 BEGIN DELETE FROM change_owner; END;
  CREATE TRIGGER IF NOT EXISTS change_next_turn AFTER UPDATE OF revision ON chats BEGIN DELETE FROM change_owner; END;
  CREATE TRIGGER IF NOT EXISTS change_delete_file AFTER DELETE ON change_files BEGIN
@@ -46,6 +59,12 @@ func claimChangeReview(db *sql.DB, s *changeSnapshot) error {
  AND NOT EXISTS(SELECT 1 FROM chats WHERE id<>? AND active=1)
  AND NOT EXISTS(SELECT 1 FROM change_turns WHERE chat<>? AND baseline IS NOT NULL)`, s.thread, s.revision, s.thread, s.thread)
 	if err != nil {
+		return err
+	}
+	// A new prompt in another conversation invalidates earlier undo rights,
+	// even if this conversation later becomes the sole owner again.
+	if _, err = tx.Exec(`UPDATE change_review SET guard='' WHERE guard<>'' AND
+ (chat<>? OR NOT EXISTS(SELECT 1 FROM change_owner WHERE chat=?))`, s.thread, s.thread); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -114,6 +133,9 @@ func reviewChange(workspace string, p params) (any, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if p.Kind == "conversation" {
+		return reviewConversationFile(tx, workspace, p)
+	}
 	file := changeFile{Path: p.Value}
 	var old, now, guard string
 	err = tx.QueryRow(`SELECT f.status,f.binary,f.old,f.new,COALESCE(r.guard,''),COALESCE(r.review,'')

@@ -66,6 +66,37 @@ func TestListingAndMutations(t *testing.T) {
 	}
 }
 
+func TestIdentify(t *testing.T) {
+	root := workspace(t)
+	if err := root.Mkdir("目录", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile("目录/test.png", []byte{0, 1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	absolute := filepath.Join(root.Name(), "目录", "test.png")
+	got, err := execute(root, "files.identify", params{Paths: []string{absolute, "目录"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []identifiedEntry{
+		{Path: "目录/test.png", Name: "test.png", Kind: "file", Size: 2, MIME: "image/png"},
+		{Path: "目录", Name: "目录", Kind: "directory", MIME: "inode/directory"},
+	}
+	if items := got.(map[string]any)["items"].([]identifiedEntry); !slices.Equal(items, want) {
+		t.Fatal(items)
+	}
+	many := slices.Repeat([]string{"目录/test.png"}, 64)
+	if _, err := execute(root, "files.identify", params{Paths: many}); err != nil {
+		t.Fatal(err)
+	}
+	for _, paths := range [][]string{nil, append(many, "目录"), {""}, {"."}, {root.Name()}, {"目录", "missing"}, {"../目录"}, {t.TempDir()}, {root.Name() + "/目录/../目录"}, {"目录//test.png"}} {
+		if got, err := execute(root, "files.identify", params{Paths: paths}); got != nil || err == nil {
+			t.Errorf("accepted invalid paths %v: %v, %v", paths, got, err)
+		}
+	}
+}
+
 func TestUnsafePaths(t *testing.T) {
 	root := workspace(t)
 	for _, name := range []string{"", ".", "..", "../x", "/x", "a/../b", "a//b", "a/", "x\\y", "C:/x", "x:stream", "a/./b", "a\x00", "a\n", "a\x7f", "a\u202e", "...", "bad.", "bad ", "Nul.txt", "cOm1", "lpt².bin", "CON .dat", "conout$", "LONGNA~1.TXT", "a\u2028b"} {
@@ -93,8 +124,8 @@ func TestUnsafePaths(t *testing.T) {
 	}
 	isDir := false
 	for _, name := range []string{"link", "link/plain", "external", "external/plain", "alias", "file"} {
-		for _, method := range []string{"files.list", "files.read", "files.write", "files.create", "files.delete", "files.copy", "files.rename"} {
-			if _, err := execute(root, method, params{Path: name, Dir: &isDir, To: "moved"}); err == nil {
+		for _, method := range []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.delete", "files.copy", "files.rename"} {
+			if _, err := execute(root, method, params{Path: name, Paths: []string{"real/plain", name}, Dir: &isDir, To: "moved"}); err == nil {
 				t.Errorf("accepted %s %s", method, name)
 			}
 		}

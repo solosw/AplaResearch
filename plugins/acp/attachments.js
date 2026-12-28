@@ -67,31 +67,37 @@ const AttachmentChips = {
     <button type="button" role="option" v-for="(path,i) in host.attachmentFiles" :key="path" :title="path" :aria-selected="i===host.attachmentIndex" @click="host.pickReference(path)">
       <b>{{ path.split('/').pop() }}</b><span>{{ path.slice(0,path.lastIndexOf('/')+1) }}</span></button>
   </div>
-  <div class="attachment-drop" v-if="host.attachmentDrag">松开以添加图片</div>`,
+  <div class="attachment-drop" role="status" v-if="host.attachmentDrag">{{ host.attachmentDrag }}</div>`,
 }
 
 const attachments = {
   components: { AttachmentPicker, AttachmentChips },
   provide() { return { composerHost: this } },
-  data: () => ({ attachmentRefs: [], attachmentImages: [], attaching: false, attachmentEpoch: 0, attachmentDrag: false,
+  data: () => ({ attachmentRefs: [], attachmentImages: [], attaching: false, attachmentEpoch: 0, attachmentDrag: '', unsubscribeDrag: null,
     attachmentQuery: null, attachmentIndex: 0, attachmentFiles: [], attachmentTimer: null }),
   computed: { hasAttachments() { return !!(this.attachmentRefs.length || this.attachmentImages.length) } },
   mounted() {
-    const input = this.$refs.input, form = input.closest('.composer')
+    const input = this.$refs.input
     input.addEventListener('input', this.lookupReference)
     input.addEventListener('keydown', this.referenceKey, true)
     input.addEventListener('blur', this.closeReferences)
     input.addEventListener('paste', this.pasteImages)
-    for (const type of ['dragover','dragleave','drop']) form.addEventListener(type, this.dropImages)
+    this.unsubscribeDrag = apla.onDrag?.(this.onAttachmentDrag)
+    if (!this.unsubscribeDrag) {
+      // Older hosts have no page drag bridge. Listen only once per document.
+      const types = ['dragover','dragleave','drop']
+      for (const type of types) document.addEventListener(type, this.dropImages)
+      this.unsubscribeDrag = () => { for (const type of types) document.removeEventListener(type, this.dropImages) }
+    }
   },
   beforeUnmount() {
     this.clearAttachments()
-    const input = this.$refs.input, form = input.closest('.composer')
+    this.unsubscribeDrag()
+    const input = this.$refs.input
     input.removeEventListener('input', this.lookupReference)
     input.removeEventListener('keydown', this.referenceKey, true)
     input.removeEventListener('blur', this.closeReferences)
     input.removeEventListener('paste', this.pasteImages)
-    for (const type of ['dragover','dragleave','drop']) form.removeEventListener(type, this.dropImages)
   },
   methods: {
     attachmentPayload() {
@@ -110,7 +116,7 @@ const attachments = {
       this.attachmentImages = (payload?.images || []).map(pic => ({ ...pic }))
     },
     clearAttachments() {
-      this.attachmentEpoch++; this.attaching = this.attachmentDrag = false
+      this.attachmentEpoch++; this.attaching = false; this.attachmentDrag = ''
       this.attachmentRefs = []; this.attachmentImages = []; this.closeReferences()
     },
     chooseImages() {
@@ -123,15 +129,53 @@ const attachments = {
     },
     dropImages(event) {
       if (event.type === 'dragleave') {
-        if (!event.currentTarget.contains(event.relatedTarget)) this.attachmentDrag = false
+        if (!document.contains(event.relatedTarget)) this.attachmentDrag = ''
         return
       }
-      if (!event.dataTransfer?.types.includes('Files')) return
-      event.preventDefault(); event.stopPropagation()
-      this.attachmentDrag = event.type === 'dragover'
-      if (event.type === 'drop') this.addImages(event.dataTransfer.files)
+      const data = event.dataTransfer
+      if (data && this.onAttachmentDrag({source:'browser',phase:event.type === 'drop' ? 'drop' : 'over',types:data.types,files:data.files})) {
+        event.preventDefault(); event.stopPropagation()
+      }
     },
-    async addImages(list) {
+    onAttachmentDrag({phase,source,types,items,files}) {
+      if (phase === 'leave' || phase === 'cancel') {
+        this.attachmentDrag = ''
+        return true
+      }
+      if (!types.includes('Files')) return false
+      if (phase === 'enter' || phase === 'over') {
+        this.attachmentDrag = source === 'browser' ? '松开以添加 PNG / JPEG 图片' : '松开以 @ 引用工作区文件'
+        return true
+      }
+      this.attachmentDrag = ''
+      if (phase !== 'drop') return false
+      if (this.pending || this.reading || this.attaching) {
+        this.error = '请等待当前操作完成后再拖入文件'
+        return true
+      }
+      this.menu = false; this.closeReferences()
+      if (source === 'browser') {
+        const images = Array.from(files || []).filter(f => ['image/png','image/jpeg'].includes(f.type))
+        if (!images.length || images.length !== files.length) this.error = '浏览器拖入仅支持 PNG 或 JPEG 图片。请从工作区文件树拖入文本文件，不支持目录。'
+        if (images.length) this.addImages(images, true)
+      } else {
+        const refs = new Set(this.attachmentRefs)
+        const warnings = new Set()
+        if (!items?.length) warnings.add('未识别到工作区文件')
+        for (const {kind,path,size,mime} of items || []) {
+          if (kind === 'directory') warnings.add('暂不支持引用目录，请拖入具体文件')
+          else if (kind !== 'file' || !path || /[\\:]/.test(path) || path.split('/').some(part => !part || part.startsWith('.'))) warnings.add('请拖入当前工作区内的非隐藏文件')
+          else if (mime?.startsWith('image/')) warnings.add('图片请使用「添加图片」或粘贴')
+          else if (size > 64 * 1024) warnings.add('只能引用 64 KiB 以内的文本文件')
+          else if (refs.size >= 6 && !refs.has(path)) warnings.add('每条消息最多引用 6 个文件')
+          else refs.add(path)
+        }
+        this.attachmentRefs = [...refs]
+        if (warnings.size) this.error = [...warnings].join('。')
+      }
+      return true
+    },
+    async addImages(list, dropped = false) {
       const files = Array.from(list)
       if (this.attaching || this.pending || !files.length) return
       const epoch = this.attachmentEpoch
@@ -143,7 +187,7 @@ const attachments = {
           const budget = attachmentImageLimit - images.reduce((n,pic) => n + pic.data.length, 0)
           const ready = await attachmentImage(file, budget)
           if (epoch !== this.attachmentEpoch) return
-          images.push(ready)
+          if (!dropped || !images.some(pic => pic.data === ready.data)) images.push(ready)
         }
         this.attachmentImages = images
       } catch (e) { if (epoch === this.attachmentEpoch) this.error = e.message }

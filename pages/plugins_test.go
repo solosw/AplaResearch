@@ -71,8 +71,8 @@ func TestPluginControls(t *testing.T) {
 			}
 			click("plugin.install")
 			click("plugin.confirm:install:")
-			if d.busy || d.buttons["plugin.browse"] == nil {
-				t.Fatal("empty path started install or directory picker missing")
+			if d.busy || d.buttons["plugin.browse"] != nil || d.buttons["plugin.zip.browse"] != nil || d.buttons["plugin.source:remote"] == nil || d.buttons["plugin.source:official"] == nil {
+				t.Fatal("empty URL started install or ZIP source controls incorrect")
 			}
 			click("plugin.cancel")
 			d.plugins = []link.Plugin{{ID: "first", Name: strings.Repeat("One", 100), Protocol: "jsonrpc", Enabled: true}, {ID: "second", Name: "Two", Protocol: "stream", Version: "2"}}
@@ -305,199 +305,102 @@ func TestPluginConsoleWhileCalling(t *testing.T) {
 }
 
 func TestPluginPackageForms(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	wake := make(chan struct{}, 1)
-	d := newDesktop(t.Context(), func() {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
-	})
-	defer d.Close()
-	d.setClient(desktopCore(t))
-	d.show("apla.plugins")
-	d.Refresh()
-	completeOperation(t, d)
+	u := newPluginSourceUI(t)
+	d, m := u.d, &u.m
 	workspace := d.workspace
-	var m pluginManager
-	m.search.SingleLine, m.path.SingleLine = true, true
-	for i, page := range d.pages {
-		if page.ID == "apla.plugins" {
-			d.pages[i].Draw = m.draw
-		}
-	}
-	var ops op.Ops
-	var router input.Router
-	frame := func() {
-		ops.Reset()
-		g := C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(920, 530))}
-		d.page("apla.settings").Draw(g, d)
-		router.Frame(&ops)
-	}
-	click := func(id string) {
-		t.Helper()
-		if d.buttons[id] == nil {
-			t.Fatalf("missing control %q", id)
-		}
-		d.buttons[id].Click()
-		frame()
-		frame()
-	}
 	complete := func(id string) {
 		t.Helper()
-		click(id)
+		u.click(id)
 		completeOperation(t, d)
-		frame()
+		u.frame()
 	}
-	checkRepository := func(confirm string) {
-		t.Helper()
-		var text strings.Builder
-		for _, n := range router.AppendSemantics(nil) {
-			text.WriteString(n.Desc.Label)
-		}
-		for _, want := range []string{"当前内核", "本地目录", "匿名", "HTTPS Git 仓库", "默认分支", "根目录", "预制包", "plugin.json", "可执行入口", "不会构建", "版本号", "版本更高"} {
-			if !strings.Contains(text.String(), want) {
-				t.Errorf("package instructions missing %q", want)
-			}
-		}
-		// Hide Git only during URL checks. The native package fixture needs Go on PATH.
-		path := os.Getenv("PATH")
-		t.Setenv("PATH", t.TempDir())
-		defer t.Setenv("PATH", path)
-		before := d.unread()
-		for _, source := range []string{
-			"https://user:secret@example.invalid/demo.git", "https://secret@example.invalid/demo.git",
-			"https://example.invalid/demo.git?token=secret", "https://example.invalid/demo.git#secret",
-			"http://example.invalid/demo.git", "ssh://example.invalid/demo.git", "file:///tmp/demo.git",
-		} {
-			m.path.SetText(source)
-			click(confirm)
-			if d.busy || d.pluginModal == nil || d.unread() != before || m.problem == "" || strings.Contains(m.problem, "secret") || strings.Contains(m.form.Path, "secret") || m.path.Text() != "" {
-				t.Fatal("unsafe repository address submitted, echoed or dismissed")
-			}
-		}
-		const repo = "https://example.invalid/demo.git"
-		m.path.SetText(repo)
-		complete(confirm)
-		if d.pluginModal == nil || m.path.Text() != repo || m.form.Path != repo || !strings.Contains(m.problem, "Git") {
-			t.Fatal("unavailable Git did not leave the repository ready to retry")
-		}
-	}
-	src := filepath.Join(os.Getenv("HOME"), "package")
-	if err := os.Mkdir(src, 0700); err != nil {
-		t.Fatal(err)
-	}
-	old := nativeFolder
-	defer func() { nativeFolder = old }()
-	browse := func(chosen string) {
-		t.Helper()
-		nativeFolder = func(context.Context) (string, error) { return chosen, nil }
-		want := chosen
-		if chosen == "" {
-			want = m.path.Text()
-		}
-		click("plugin.browse")
-		deadline := time.After(3 * time.Second)
-		for d.pickingPackage() {
-			select {
-			case <-wake:
-				d.processPicker()
-			case <-deadline:
-				t.Fatal("directory picker did not return")
-			}
-		}
-		frame()
-		if d.busy || d.workspace != workspace || m.path.Text() != want || d.pluginModal == nil || !router.Source().Focused(&m.path) {
-			t.Fatal("choosing a directory must only fill in the package path")
-		}
-	}
-	writePackage := func(version int) {
+	src := t.TempDir()
+	testplugin.Write(t, filepath.Join(src, "noop.exe"))
+	writePackage := func(version int) string {
 		t.Helper()
 		manifest := fmt.Sprintf(`{"id":"demo","name":"Demo","version":"%d","entry":"noop.exe","protocol":"stream"}`, version)
 		if err := os.WriteFile(filepath.Join(src, "plugin.json"), []byte(manifest), 0600); err != nil {
 			t.Fatal(err)
 		}
-		testplugin.Write(t, filepath.Join(src, "noop.exe"))
+		return testplugin.Archive(t, src)
 	}
 	m.search.SetText("unmatched")
-	frame()
-	click("plugin.install")
-	if d.pluginModal == nil || !router.Source().Focused(&m.path) {
-		t.Fatal("install dialog did not focus the package directory")
+	u.frame()
+	u.click("plugin.install")
+	if d.pluginModal == nil || m.source != "remote" || !u.router.Source().Focused(&m.path) {
+		t.Fatal("install dialog did not focus the ZIP URL")
 	}
 	// The back button is behind the window-wide modal.
 	pos := f32.Pt(60, 28)
-	router.Queue(pointer.Event{Kind: pointer.Press, Position: pos, Buttons: pointer.ButtonPrimary}, pointer.Event{Kind: pointer.Release, Position: pos})
-	frame()
-	click("plugin.filter:已停用")
-	click("plugin.scan")
+	u.router.Queue(pointer.Event{Kind: pointer.Press, Position: pos, Buttons: pointer.ButtonPrimary}, pointer.Event{Kind: pointer.Release, Position: pos})
+	u.frame()
+	u.click("plugin.filter:已停用")
+	u.click("plugin.scan")
 	if m.filter != 0 || d.busy || !d.settings || d.section != "apla.plugins" || d.pluginModal == nil {
 		t.Fatal("modal did not block background controls")
 	}
-	checkRepository("plugin.confirm:install:")
-	m.path.SetText("~/draft")
-	browse("")
-	browse(src)
-	complete("plugin.confirm:install:")
-	if m.problem == "" || m.form.Op != "install" || m.path.Text() != src || m.search.Text() != "unmatched" {
-		t.Fatal("failed install did not keep the form, path and search")
+	u.drop(testplugin.Archive(t, src))
+	if m.problem == "" || m.form.Op != "install" || m.search.Text() != "unmatched" || len(d.plugins) != 0 {
+		t.Fatal("ZIP without a manifest did not keep the form and search")
 	}
-	writePackage(1)
+	u.drop(writePackage(1))
+	if m.problem != "" || m.form.Op != "install" || m.form.ID != "" || d.workspace != workspace {
+		t.Fatalf("bad install preview: %+v %s", m.form, m.problem)
+	}
 	complete("plugin.confirm:install:")
 	if d.pluginModal != nil || m.form.Op != "" || m.search.Text() != "" || d.current().Version != "1" || d.current().Enabled {
 		t.Fatalf("install did not return to the plugin list: %s", m.problem)
 	}
 	m.search.SetText("unmatched")
 	d.buttons = make(map[string]*widget.Clickable)
-	frame()
+	u.frame()
 	if d.buttons["plugin.pick:demo"] != nil {
 		t.Fatal("search did not filter plugin rows")
 	}
 	m.search.SetText("  DEMO  ")
 	complete("plugin.scan")
 	complete("plugin.enable:demo")
-	click("plugin.pick:demo")
-	click("plugin.remove:demo")
+	u.click("plugin.pick:demo")
+	u.click("plugin.remove:demo")
 	if !d.current().Enabled || m.form.Op != "" {
 		t.Fatal("enabled plugin removable")
 	}
-	complete("plugin.enable:demo")
-	click("plugin.update:demo")
-	checkRepository("plugin.confirm:update:demo")
-	browse(src)
-	m.path.SetText(filepath.Join(src, "missing"))
-	complete("plugin.confirm:update:demo")
-	if m.problem == "" || m.form.Op != "update" || m.path.Text() != filepath.Join(src, "missing") {
-		t.Fatal("failed update cleared the manually entered directory")
+	u.click("plugin.back")
+	upgrade := writePackage(2)
+	u.drop(upgrade)
+	if m.problem != "" || !d.current().Enabled || d.current().Version != "1" || m.form.Op != "update" {
+		t.Fatal("idle enabled plugin update was blocked")
 	}
-	m.path.SetText("~/package")
-	for _, version := range []int{1, 0} {
-		writePackage(version)
-		complete("plugin.confirm:update:demo")
-		if !strings.Contains(m.problem, "已安装 1") || !strings.Contains(m.problem, fmt.Sprintf("所选版本 %d", version)) || m.path.Text() != "~/package" || m.form.Op != "update" || d.current().Version != "1" {
-			t.Fatalf("update to %d must keep version 1 and allow retry: %s", version, m.problem)
-		}
+	u.click("plugin.cancel")
+	u.click("plugin.pick:demo")
+	u.click("plugin.update:demo")
+	if m.source != "remote" {
+		t.Fatal("update without a cached newer release should default to a ZIP URL")
 	}
-	writePackage(2)
+	u.drop(upgrade)
+	if m.problem != "" || m.form.ID != "demo" || m.form.Op != "update" {
+		t.Fatalf("bad update preview: %+v %s", m.form, m.problem)
+	}
 	complete("plugin.confirm:update:demo")
-	if d.current().Version != "2" || m.detail != "demo" || m.form.Op != "" {
+	if d.current().Version != "2" || !d.current().Enabled || m.detail != "demo" || m.form.Op != "" {
 		t.Fatalf("did not return to updated details: %s", m.problem)
 	}
-	click("plugin.remove:demo")
+	complete("plugin.enable:demo")
+	u.click("plugin.remove:demo")
 	complete("plugin.confirm:uninstall:demo")
 	if len(d.plugins) != 0 || m.detail != "" || m.form.Op != "" || d.workspace != workspace {
 		t.Fatal("uninstall did not return to the plugin list or changed workspace")
 	}
-	click("plugin.install")
-	m.path.SetText("~/draft")
+	u.click("plugin.install")
+	m.path.SetText("https://example.invalid/draft.zip")
 	d.setClient(nil)
 	d.buttons = make(map[string]*widget.Clickable)
-	frame()
+	u.frame()
 	if !d.disconnected || d.pluginModal != nil || d.buttons["plugin.install"] == nil || d.buttons["plugin.confirm:install:"] != nil {
 		t.Fatal("disconnect did not return to the plugin list")
 	}
-	for _, n := range router.AppendSemantics(nil) {
-		if strings.Contains(n.Desc.Label+n.Desc.Description, "~/draft") {
+	for _, n := range u.router.AppendSemantics(nil) {
+		if strings.Contains(n.Desc.Label+n.Desc.Description, "https://example.invalid/draft.zip") {
 			t.Fatal("disconnected plugin page still shows the previous draft")
 		}
 	}

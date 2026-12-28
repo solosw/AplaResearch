@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"aplaresearch/internal/workerlock"
 )
 
 // Keep lock files in Config so all cores serialize read-modify-write operations
@@ -18,7 +20,7 @@ func (s *Store) lock(name string, exclusive, try bool) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := lockFile(f, exclusive, try); err != nil {
+	if err := workerlock.LockFile(f, exclusive, try); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -45,7 +47,7 @@ func (s *Store) registry(write bool) (*os.File, map[string]bool, error) {
 	return f, enabled, nil
 }
 
-var ErrRunning = errors.New("插件仍在运行，请先关闭相关连接")
+var ErrRunning = workerlock.ErrRunning
 
 // Acquire returns an authorized installation and a release function to call
 // after its process exits. Disabling it meanwhile prevents further starts.
@@ -66,7 +68,7 @@ func (s *Store) Acquire(id string) (Plugin, func(), error) {
 			return Plugin{}, nil, err
 		}
 	}
-	p, err := s.plugin(id)
+	p, err := s.plugin(id, launchPlugin)
 	if err != nil {
 		return Plugin{}, nil, err
 	}

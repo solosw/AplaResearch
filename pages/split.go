@@ -195,6 +195,7 @@ func (s *paneSplitter) layout(g C, d *Desktop, panes [3]W) D {
 		cell.Constraints = layout.Exact(image.Pt(m.width[i], m.size.Y))
 		offset := op.Offset(image.Pt(x, 0)).Push(g.Ops)
 		bounds := clip.Rect{Max: cell.Constraints.Max}.Push(g.Ops)
+		markDragPane(cell, i)
 		pane(cell)
 		bounds.Pop()
 		offset.Pop()

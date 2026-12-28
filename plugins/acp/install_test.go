@@ -10,9 +10,68 @@ import (
 	"testing"
 	"time"
 
+	"aplaresearch/internal/pluginworker"
 	"aplaresearch/internal/rpc"
 	"aplaresearch/internal/store"
 )
+
+// The opt-in native smoke test creates one real AppKit window with a local
+// test peer. No installed user configuration or external model is used.
+func TestNativeWindowWorker(t *testing.T) {
+	bin := os.Getenv("ACP_TEST_WINDOW")
+	if !nativeWindow || bin == "" {
+		t.Skip("set ACP_TEST_WINDOW to a built macOS ACP binary")
+	}
+	data := t.TempDir()
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := json.Marshal([]profile{{"Test", exe, []string{"-test.run=^TestChatPeer$", "--", filepath.Base(workspace)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(data, configFile), agents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := rpc.Start(t.Context(), bin, data, filepath.Join(data, "plugin.log"), workspace, "window-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer launcher.Close()
+	defer pluginworker.StopAll(t.Context(), data)
+	if err = launcher.Call(t.Context(), "chat.open", params{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	launcher.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		items, err := pluginworker.List(data)
+		if err != nil || len(items) != 1 || items[0].Owner != "window-owner" || items[0].Kind != "window" || !items[0].ExitedAt.IsZero() {
+			t.Fatal(items, err)
+		}
+		if items[0].ChildPID > 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("window did not start the isolated test peer", items)
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
+	if err = pluginworker.StopOwner(ctx, data, "window-owner"); err != nil {
+		t.Fatal(err)
+	}
+	items, err := pluginworker.List(data)
+	if err != nil || len(items) != 1 || items[0].State != "exited" || items[0].ExitedAt.IsZero() {
+		t.Fatal(items, err)
+	}
+}
 
 // Test a separately built package with the real installer and stripped RPC environment.
 func TestPackage(t *testing.T) {
@@ -68,6 +127,11 @@ func TestPackage(t *testing.T) {
 	if info.Workspace != workspace || len(info.Agents) < 2 {
 		t.Fatal(info)
 	}
+	resident, err := rpc.Start(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "desktop-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resident.Close()
 	// Repeating a sidebar request must reuse the original source and panel.
 	var first, draft, originalSource string
 	for _, region := range []string{"right", "bottom", "tab", "right"} {
@@ -78,7 +142,7 @@ func TestPackage(t *testing.T) {
 			args = params{Kind: "button", ID: "chat", Folder: workspace}
 		}
 		called := false
-		err := rpc.CallWithHost(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, method, args, nil,
+		err := resident.Call(t.Context(), method, args, nil,
 			func(_ context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
 				var reg struct {
 					ID, Region, Source string
@@ -127,6 +191,11 @@ func TestPackage(t *testing.T) {
 	if err := rpc.Call(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "chat.send", unknown, nil); err == nil {
 		t.Fatal("unknown agent accepted")
 	}
+	var alive bool
+	call("chat.ping", p, &alive)
+	if alive {
+		t.Fatal("ping created a worker")
+	}
 	checkWorkers(0)
 	refreshes := 0
 	send := func(q params) {
@@ -137,7 +206,7 @@ func TestPackage(t *testing.T) {
 		}
 		q.Refresh = true
 		retitled := false
-		err := rpc.CallWithHost(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "chat.send", q, &sent,
+		err := resident.Call(t.Context(), "chat.send", q, &sent,
 			func(_ context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
 				if name == "apla.layout.updatePage" {
 					var page struct{ ID, Title string }
@@ -166,6 +235,39 @@ func TestPackage(t *testing.T) {
 		t.Fatal("no sidebar refresh")
 	}
 	defer call("chat.reset", p, nil)
+	probe := p
+	probe.After = 777
+	call("chat.ping", probe, &alive)
+	if !alive {
+		t.Fatal("active worker did not respond to ping")
+	}
+	workers, err := pluginworker.List(plugin.DataPath)
+	if err != nil || len(workers) < 1 || workers[0].State == "exited" || workers[0].Owner != "desktop-A" || workers[0].Kind != "acp" || workers[0].Workspace != workspace {
+		t.Fatal(workers, err)
+	}
+	resident.Close()
+	resident, err = rpc.Start(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "desktop-B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resident.Close()
+	if err = resident.Call(t.Context(), "chat.ping", probe, &alive, nil); err != nil || !alive {
+		t.Fatal("worker did not survive reconnection", err)
+	}
+	resumed, err := pluginworker.List(plugin.DataPath)
+	if err != nil || len(resumed) < 1 || resumed[0].ID != workers[0].ID || resumed[0].PID != workers[0].PID || resumed[0].ChildPID <= 0 || resumed[0].Owner != "desktop-B" {
+		t.Fatal(resumed, err)
+	}
+	expired, err := rpc.Start(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "desktop-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer expired.Close()
+	for _, action := range []string{"chat.ping", "chat.reset"} {
+		if err := expired.Call(t.Context(), action, p, nil, nil); err == nil {
+			t.Fatal("former connection regained access", action)
+		}
+	}
 	focused := false
 	err = rpc.CallWithHost(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "sidebar.activate", params{Kind: "item", Folder: workspace, ID: draft}, nil, func(_ context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
 		var reg struct {
@@ -196,6 +298,32 @@ func TestPackage(t *testing.T) {
 	err = rpc.Call(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "chat.send", conflict, nil)
 	if err == nil || !strings.Contains(err.Error(), "正在回复") {
 		t.Fatal("concurrent worker acquired turn", err)
+	}
+	checkWorkers(2)
+	// Reuse the same window, instance and agent on a different workspace,
+	// and on a second host with an identical absolute workspace path.
+	for _, target := range []struct{ data, folder string }{
+		{plugin.DataPath, filepath.Join(home, "second", "work")},
+		{t.TempDir(), workspace},
+	} {
+		if err := os.MkdirAll(target.folder, 0700); err != nil {
+			t.Fatal(err)
+		}
+		remote := func(method string, out any) {
+			t.Helper()
+			if err := rpc.Call(t.Context(), plugin.Executable, target.data, plugin.LogPath, target.folder, method, other, out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		remote("chat.save", nil)
+		remote("chat.send", nil)
+		defer remote("chat.reset", nil)
+		remote("chat.reset", nil)
+		var stillRunning struct{ Busy bool }
+		call("chat.poll", other, &stillRunning)
+		if !stillRunning.Busy {
+			t.Fatal("another workspace or host interrupted this worker")
+		}
 	}
 	checkWorkers(2)
 	duplicate := p

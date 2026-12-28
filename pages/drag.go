@@ -1,0 +1,376 @@
+package pages
+
+import (
+	"errors"
+	"image"
+	"path"
+	"strings"
+	"sync"
+
+	"aplaresearch/internal/vuepage"
+	"gioui.org/io/event"
+	"gioui.org/io/input"
+	"gioui.org/io/key"
+	"gioui.org/io/pointer"
+	"gioui.org/io/semantic"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
+)
+
+// DragEvent is delivered only to the view under the pointer. X and Y are
+// local dp. Only a completed drop carries workspace-relative paths.
+type DragEvent struct {
+	Phase  string     `json:"phase"`
+	Region string     `json:"region"`
+	Source string     `json:"source"`
+	X      float32    `json:"x"`
+	Y      float32    `json:"y"`
+	Types  []string   `json:"types"`
+	Items  []DragItem `json:"items,omitempty"`
+}
+
+type DragItem struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Size int64  `json:"size"`
+	MIME string `json:"mime"`
+}
+
+func dragRegion(region UIRegion) string {
+	switch region {
+	case UILeft, UIRight:
+		return string(region)
+	case UITab:
+		return "center"
+	}
+	return ""
+}
+
+const dragLabel = "AplaResearch drag zone "
+
+func markDragPane(g C, index int) {
+	defer clip.Rect{Max: g.Constraints.Max}.Push(g.Ops).Pop()
+	semantic.LabelOp(dragLabel + string([3]UIRegion{UILeft, UITab, UIRight}[index])).Add(g.Ops)
+}
+
+type dragPoint struct {
+	phase, source string
+	pos           image.Point
+	paths         []string
+}
+
+type dragTarget struct {
+	workspace *workspaceSession
+	entry     *uiEntry
+	server    *vuepage.Page
+}
+
+type dragState struct {
+	native nativeDrop
+	mu     sync.Mutex
+	queue  []dragPoint
+	// The row supplies the path, the root listener supplies window coordinates.
+	origin   image.Point
+	source   *codePage
+	path     string
+	id       pointer.ID
+	dragging bool
+	target   dragTarget
+	last     DragEvent
+	accepted bool
+	pending  chan func()
+}
+
+func (d *Desktop) queueNativeDrag(phase string, x, y int, paths []string) {
+	s := &d.drag
+	s.mu.Lock()
+	wake := len(s.queue) == 0
+	p := dragPoint{phase, "system", image.Pt(x, y), paths}
+	if n := len(s.queue); n > 0 && phase == "over" && s.queue[n-1].phase == "over" {
+		s.queue[n-1] = p
+	} else {
+		s.queue = append(s.queue, p)
+	}
+	s.mu.Unlock()
+	// AppKit delivers drops on the main thread. Synchronous Invalidate can
+	// re-enter Gio's event loop while it still owns the invalidation lock.
+	if wake {
+		go d.invalidate()
+	}
+}
+
+func (d *Desktop) fileDragSource(g C, tag event.Tag, size image.Point, p *codePage, rel string) {
+	if p.page == nil || p.page.owner != "files" || !treePath(rel) {
+		return
+	}
+	defer clip.Rect{Max: size}.Push(g.Ops).Pop()
+	defer pointer.PassOp{}.Push(g.Ops).Pop()
+	event.Op(g.Ops, tag)
+	for {
+		ev, ok := g.Event(pointer.Filter{Target: tag, Kinds: pointer.Press})
+		if !ok {
+			return
+		}
+		if e, ok := ev.(pointer.Event); ok && e.Kind == pointer.Press && e.Source == pointer.Mouse && e.Buttons == pointer.ButtonPrimary {
+			s := &d.drag
+			s.source, s.path, s.id = p, rel, e.PointerID
+		}
+	}
+}
+
+func (d *Desktop) filePointer(g C, points []dragPoint) []dragPoint {
+	s := &d.drag
+	defer clip.Rect{Max: g.Constraints.Max}.Push(g.Ops).Pop()
+	defer pointer.PassOp{}.Push(g.Ops).Pop()
+	event.Op(g.Ops, s)
+	if s.source != nil && (s.source.page.session != d.active || d.settings || d.tree.closing != nil || d.prefs.HideCenter || d.uiEntry(d.tool) == nil || d.uiEntry(d.tool).page != s.source.page) {
+		s.source, s.dragging = nil, false
+		d.endDrag("cancel")
+	}
+	for {
+		ev, ok := g.Event(pointer.Filter{Target: s, Kinds: pointer.Press | pointer.Drag | pointer.Release | pointer.Cancel})
+		if !ok {
+			break
+		}
+		e, ok := ev.(pointer.Event)
+		if !ok || s.source == nil || e.PointerID != s.id {
+			continue
+		}
+		pt := e.Position.Round()
+		switch e.Kind {
+		case pointer.Press:
+			s.origin = pt
+		case pointer.Drag:
+			if !s.dragging {
+				delta := pt.Sub(s.origin)
+				if delta.X*delta.X+delta.Y*delta.Y < g.Dp(5)*g.Dp(5) {
+					continue
+				}
+				g.Execute(pointer.GrabCmd{Tag: s, ID: s.id})
+				s.dragging = true
+			}
+			points = append(points, dragPoint{"over", "workspace", pt, nil})
+		case pointer.Release, pointer.Cancel:
+			if s.dragging {
+				phase := "drop"
+				if e.Kind == pointer.Cancel {
+					phase = "cancel"
+				}
+				points = append(points, dragPoint{phase, "workspace", pt, []string{s.path}})
+			}
+			s.source, s.dragging = nil, false
+		}
+	}
+	if s.dragging {
+		if _, ok := g.Event(key.Filter{Name: key.NameEscape}); ok {
+			s.source, s.dragging = nil, false
+			points = append(points, dragPoint{phase: "cancel"})
+		}
+	}
+	return points
+}
+
+func (d *Desktop) dragTarget(region UIRegion) dragTarget {
+	if d.settings || d.tree.closing != nil || d.pluginModal != nil || d.sessionChanging(d.active) {
+		return dragTarget{}
+	}
+	var id string
+	switch region {
+	case UILeft:
+		if !d.prefs.HideLeft {
+			id = d.leftPanel
+		}
+	case UITab:
+		if !d.prefs.HideCenter {
+			id = d.tool
+		}
+	case UIRight:
+		if !d.prefs.HideRight {
+			id = d.rightPanel
+		}
+	}
+	e := d.uiEntry(id)
+	if e == nil || e.closed || e.region != region {
+		return dragTarget{}
+	}
+	t := dragTarget{workspace: d.active, entry: e}
+	if e.OnDrag != nil {
+		return t
+	}
+	if e.page != nil && !e.page.closing && d.pageVisible(e) {
+		if server := e.page.server; server != nil && server.HasDragHandler() {
+			t.server = server
+			return t
+		}
+	}
+	return dragTarget{}
+}
+
+func (t dragTarget) send(e DragEvent) bool {
+	if t.server != nil {
+		// A throttled pointer move must not suppress the final drop.
+		return t.server.SendDrag(e) || e.Phase == "over" && t.server.HasDragHandler()
+	}
+	return t.entry.OnDrag != nil && t.entry.OnDrag(e)
+}
+
+func (d *Desktop) endDrag(phase string) {
+	s := &d.drag
+	if t := s.target; t.entry != nil {
+		e := s.last
+		s.target, s.accepted = dragTarget{}, false
+		e.Phase = phase
+		t.send(e)
+		d.invalidate()
+	}
+}
+
+func (d *Desktop) finishDrag(g C, toast int) {
+	s := &d.drag
+	select {
+	case done := <-s.pending:
+		s.pending = nil
+		done()
+	default:
+	}
+	s.mu.Lock()
+	points := s.queue
+	s.queue = nil
+	s.mu.Unlock()
+	if m := d.pluginDrop; m != nil && d.settings && d.section == "apla.plugins" {
+		for _, pt := range points {
+			if pt.source == "system" {
+				m.handleDrop(d, pt)
+			}
+		}
+		points = nil
+	}
+	points = d.filePointer(g, points)
+	if t := s.target; t.entry != nil && d.dragTarget(t.entry.region) != t {
+		d.endDrag("cancel")
+	}
+	if len(points) == 0 && s.target.entry == nil {
+		return
+	}
+	// Read the actual clipped layout, including hidden panes, splitters and bottom panels.
+	var router input.Router
+	router.Frame(g.Ops)
+	zones := make(map[UIRegion]image.Rectangle, 3)
+	views := make(map[UIRegion]image.Rectangle, 3)
+	for _, node := range router.AppendSemantics(nil) {
+		if name, ok := strings.CutPrefix(node.Desc.Label, dragLabel); ok {
+			r := node.Desc.Bounds
+			r.Max.Y = min(r.Max.Y, g.Constraints.Max.Y-toast)
+			zones[UIRegion(name)] = r
+		} else if name, ok := strings.CutPrefix(node.Desc.Label, vueLabel); ok && node.Desc.Description != "" {
+			views[UIRegion(name)] = node.Desc.Bounds
+		}
+	}
+	for _, pt := range points {
+		if pt.phase == "leave" || pt.phase == "cancel" {
+			d.endDrag(pt.phase)
+			continue
+		}
+		var t dragTarget
+		var local image.Point
+		for region, rect := range zones {
+			if pt.pos.In(rect) {
+				t = d.dragTarget(region)
+				if t.server != nil {
+					rect = views[region]
+					if !pt.pos.In(rect) {
+						t = dragTarget{}
+						break
+					}
+				}
+				local = pt.pos.Sub(rect.Min)
+				break
+			}
+		}
+		if s.target != t || pt.source != s.last.Source {
+			d.endDrag("leave")
+		}
+		if t.entry == nil {
+			continue
+		}
+		e := DragEvent{Phase: "over", Region: dragRegion(t.entry.region), Source: pt.source, X: float32(g.Metric.PxToDp(local.X)), Y: float32(g.Metric.PxToDp(local.Y)), Types: []string{"Files"}}
+		if s.target.entry == nil {
+			e.Phase = "enter"
+		}
+		s.target, s.last = t, e
+		s.accepted = t.send(e)
+		if pt.phase == "drop" {
+			if !s.accepted || d.dragTarget(t.entry.region) != t {
+				d.endDrag("cancel")
+				continue
+			}
+			s.target, s.accepted = dragTarget{}, false
+			d.identifyDrop(t, e, pt.paths)
+		}
+	}
+	if s.accepted && s.target.server == nil {
+		rect := zones[s.target.entry.region]
+		paint.FillShape(g.Ops, d.colors.Accent, clip.Stroke{Path: clip.Rect(rect.Inset(g.Dp(2))).Path(), Width: float32(g.Dp(2))}.Op())
+	}
+}
+
+// Recognition runs on the originating core. A late result cannot follow a
+// tab switch, a new installation or a different workspace with the same path.
+func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, paths []string) {
+	w := t.workspace
+	fail := func(message string) { e.Phase = "cancel"; t.send(e); d.notify(message, true) }
+	if w == nil || w.path == "" || w.client == nil || w.uiSources.Load() == nil || (*w.uiSources.Load())["files"] == nil {
+		fail(d.tr("请打开工作区并启用文件插件", "Open a workspace and enable Files"))
+		return
+	}
+	if e.Source == "system" && strings.HasPrefix(w.endpoint, sshPrefix) {
+		fail(d.tr("远程工作区请从工作区文件树拖入", "Drag from the remote workspace tree"))
+		return
+	}
+	if d.drag.pending != nil {
+		fail(d.tr("正在识别上一批文件", "Still identifying the previous drop"))
+		return
+	}
+	ctx := w.bind(w.ctx)
+	version := (*w.uiSources.Load())["files"].Version
+	pending := make(chan func(), 1)
+	d.drag.pending = pending
+	w.calls.Add(1)
+	go func() {
+		defer w.calls.Add(-1)
+		var result struct{ Items []DragItem }
+		err := w.client.CallVersion(ctx, "files", version, "files.identify", map[string]any{"paths": paths}, &result)
+		if err == nil {
+			err = validateDrop(paths, result.Items, e.Source)
+		}
+		pending <- func() {
+			if ctx.Err() != nil || d.dragTarget(t.entry.region) != t || !w.currentUISource(ctx, "files") {
+				e.Phase = "cancel"
+				t.send(e)
+				return
+			}
+			if err != nil {
+				fail(err.Error())
+				return
+			}
+			e.Phase, e.Items = "drop", result.Items
+			t.send(e)
+			d.invalidate()
+		}
+		d.invalidate()
+	}()
+}
+
+func validateDrop(paths []string, items []DragItem, source string) error {
+	invalid := errors.New("无效的文件识别结果")
+	if len(items) == 0 || len(items) != len(paths) || len(items) > 64 {
+		return invalid
+	}
+	for i, item := range items {
+		if !treePath(item.Path) || path.Base(item.Path) != item.Name || (item.Kind != "file" && item.Kind != "directory") || item.Size < 0 || (source == "workspace" && item.Path != paths[i]) {
+			return invalid
+		}
+	}
+	return nil
+}

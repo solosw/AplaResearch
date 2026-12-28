@@ -1,5 +1,73 @@
-const endpoint = new URL('./call', import.meta.url)
+async function post(route, data) {
+  const response = await fetch(new URL(route, import.meta.url), {
+    method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  })
+  const reply = await response.json()
+  if (!response.ok || reply.error) throw new Error(reply.error || '插件调用失败')
+  return reply.result
+}
+const dragHandlers = new Set()
+const region = document.querySelector('meta[name="apla-drag-region"]').content
+const embedded = location.pathname.match(/\/embed-([A-Z2-7]+)$/)?.[1]
+let dragTarget = null
+
+function dispatchDrag(event) {
+  let accepted = false
+  for (const subscriber of [...dragHandlers]) {
+    if (!dragHandlers.has(subscriber)) continue
+    try {
+      const result = subscriber.handler(event)
+      if (result === true) accepted = true
+      else if (result?.then) Promise.resolve(result).catch(showError)
+    } catch (error) { showError(error) }
+  }
+  return accepted
+}
+
+function browserDrag(event) {
+  if (!dragHandlers.size) return
+  const dataTransfer = event.dataTransfer
+  const types = Array.from(dataTransfer?.types || [])
+  let phase = event.type === 'drop' ? 'drop' : event.type.slice(4)
+  if (phase === 'enter' || phase === 'over') {
+    // Browsers enter the new child before leaving the previous one.
+    if (dragTarget && phase === 'enter') phase = 'over'
+    dragTarget = event.target
+  } else {
+    if (phase === 'leave' && (!dragTarget || dragTarget !== event.target || document.contains(event.relatedTarget))) return
+    if (phase === 'end') {
+      if (!dragTarget) return
+      phase = 'cancel'
+    }
+    dragTarget = null
+  }
+  const drag = { phase, region, source: 'browser', x: event.clientX, y: event.clientY, types, dataTransfer }
+  if (phase === 'drop') drag.files = Array.from(dataTransfer?.files || [])
+  const accepted = dispatchDrag(drag)
+  if (phase === 'leave' || phase === 'cancel') return
+  // Only synchronous acceptance can override a native edit or drop.
+  if (accepted || types.includes('Files') || types.includes('text/uri-list')) event.preventDefault()
+  if (accepted && dataTransfer && phase === 'over') dataTransfer.dropEffect = 'copy'
+}
+for (const name of ['dragenter', 'dragover', 'dragleave', 'dragend', 'drop']) {
+  window.addEventListener(name, browserDrag, true)
+}
+
 const apla = Object.freeze({
+  onDrag(handler) {
+    if (typeof handler !== 'function') throw new TypeError('onDrag requires a function')
+    const subscriber = { handler }
+    dragHandlers.add(subscriber)
+    if (embedded && dragHandlers.size === 1) subscribe()
+    return () => {
+      if (dragHandlers.delete(subscriber) && !dragHandlers.size) {
+        dragTarget = null
+        if (embedded) subscribe()
+      }
+    }
+  },
   // A detached snapshot for standalone windows. Keys omit the CSS prefix
   // and can be passed directly to vuepage.NewTheme alongside kind.
   theme() {
@@ -10,19 +78,22 @@ const apla = Object.freeze({
     const colors = Object.create(null)
     const rule = styles.sheet.cssRules[0].style
     for (const key of Array.from(rule)) {
-      if (key.startsWith('--vscode-')) colors[key.slice(9)] = rule.getPropertyValue(key).trim()
+      const value = rule.getPropertyValue(key).trim()
+      if (key.startsWith('--vscode-') && value.startsWith('#')) colors[key.slice(9)] = value
     }
-    return { kind, colors }
+    const root = getComputedStyle(document.documentElement)
+    const bold = root.fontWeight === '700', italic = root.fontStyle === 'italic'
+    const font = {
+      family: root.getPropertyValue('--apla-family').trim().replace(/^"|"$/g, ''),
+      size: parseFloat(root.fontSize),
+      style: bold ? (italic ? 'bold-italic' : 'bold') : (italic ? 'italic' : ''),
+    }
+    return { kind, colors, font }
   },
-  async call(method, params = {}) {
-    const response = await fetch(endpoint, {
-      method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ method, params }),
-    })
-    const reply = await response.json()
-    if (!response.ok || reply.error) throw new Error(reply.error || '插件调用失败')
-    return reply.result
+  call(method, params = {}) { return post('./call', { method, params }) },
+  async keepAlive(method, params, close) {
+    const id = await post('./lease', { method, params, close })
+    return () => post('./lease', { release: id })
   },
 })
 
@@ -47,15 +118,28 @@ async function mount() {
 // The initial style arrives in the HTML. Each subscription starts with the
 // current snapshot so updates during load or a reconnect are never lost.
 const styles = document.getElementById('workbench-theme')
-const themes = new EventSource(new URL('./theme', import.meta.url))
-// A closed plugin tab permanently retires its private loopback URL.
-let disconnected = false
-themes.onerror = () => {
-  if (disconnected) themes.close()
-  disconnected = true
+let stream
+function subscribe() {
+  stream?.close()
+  const route = embedded && dragHandlers.size ? './theme-' + embedded : './theme'
+  const events = new EventSource(new URL(route, import.meta.url))
+  stream = events
+  // A closed plugin tab permanently retires its private loopback URL.
+  let disconnected = false
+  events.onerror = () => {
+    if (disconnected) events.close()
+    disconnected = true
+  }
+  events.addEventListener('drag', ({ data }) => {
+    if (stream === events) dispatchDrag(JSON.parse(data))
+  })
+  events.onmessage = ({ data }) => {
+    if (stream !== events) return
+    disconnected = false
+    applyTheme(data)
+  }
 }
-themes.onmessage = ({ data }) => {
-  disconnected = false
+function applyTheme(data) {
   const { kind, css } = JSON.parse(data)
   const body = document.body
   const previous = body.dataset.vscodeThemeKind
@@ -67,4 +151,5 @@ themes.onmessage = ({ data }) => {
   window.dispatchEvent(new CustomEvent('apla-theme-change', { detail: { kind } }))
 }
 
+subscribe()
 mount().catch(showError)

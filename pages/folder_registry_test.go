@@ -681,7 +681,7 @@ func TestFolderCallbacks(t *testing.T) {
 		for !done() {
 			select {
 			case <-wake:
-				d.processHostCalls()
+				d.ProcessHostCalls()
 				d.processSidebar()
 			case <-deadline:
 				t.Fatal("folder callback stalled")

@@ -4,12 +4,15 @@ package core_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -115,6 +118,7 @@ func TestCloseWorkspaceWithBlockedStdin(t *testing.T) {
 		t.Fatal(err)
 	}
 	update("workspace.close", "~/A")
+	peerNew := open(other, a, "echo")
 	update("workspace.open", a)
 	reopened := open(client, a, "echo")
 	// Yamux still permits reads after our FIN. The core sends its FIN after Wait.
@@ -128,7 +132,7 @@ func TestCloseWorkspaceWithBlockedStdin(t *testing.T) {
 	if err := s.CheckUpdate("blocked"); err != nil {
 		t.Fatalf("plugin lock not released: %v", err)
 	}
-	for name, ch := range map[string]net.Conn{"B": streamB, "other A": peer, "reopened A": reopened} {
+	for name, ch := range map[string]net.Conn{"B": streamB, "other A": peer, "new other A": peerNew, "reopened A": reopened} {
 		if _, err := io.WriteString(ch, name); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -136,6 +140,120 @@ func TestCloseWorkspaceWithBlockedStdin(t *testing.T) {
 		if _, err := io.ReadFull(ch, buf); err != nil || string(buf) != name {
 			t.Fatalf("%s: %q %v", name, buf, err)
 		}
+	}
+}
+
+func TestWorkspaceAccessIsConnectionLocal(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	s, first := startCore(t)
+	fixture(t, s.Root, "info", "jsonrpc", "where")
+	if err := s.SetEnabled("info", true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	update := func(c *link.Client, op, path string) *link.Snapshot {
+		t.Helper()
+		snap, err := c.Update(ctx, link.Request{Op: op, Path: path})
+		if err != nil || snap.Warning != "" {
+			t.Fatalf("%s: %+v %v", op, snap, err)
+		}
+		return snap
+	}
+	reject := func(c *link.Client, path string) {
+		t.Helper()
+		if err := c.Call(link.WithWorkspace(ctx, path), "info", "where", nil, nil); err == nil {
+			t.Fatalf("accepted workspace %q", path)
+		}
+	}
+	a, b := t.TempDir(), t.TempDir()
+	update(first, "workspace.open", a)
+	_, second := startCore(t)
+	if snap := update(second, "list", ""); snap.Workspace != a {
+		t.Fatalf("did not restore A: %+v", snap)
+	}
+	update(first, "workspace.open", b)
+	update(first, "workspace.close", a)
+	if snap := update(second, "list", ""); snap.Workspace != a || !slices.Equal(snap.OpenWorkspaces, []string{a}) || !slices.Equal(snap.Recent, []string{b, a}) {
+		t.Fatalf("peer changed active workspaces: %+v", snap)
+	}
+	reject(first, a)
+	reject(second, b)
+	var calls sync.WaitGroup
+	for c, path := range map[*link.Client]string{first: b, second: a} {
+		c.SetHostHandler(func(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, error) {
+			bound, _ := link.WorkspaceFromContext(ctx)
+			return json.Marshal(bound)
+		})
+		for _, call := range []context.Context{ctx, link.WithWorkspace(ctx, path)} {
+			calls.Go(func() {
+				var got struct {
+					Env  string
+					Host struct{ Result string }
+				}
+				bound, _ := link.WorkspaceFromContext(call)
+				if err := c.Call(call, "info", "where", nil, &got); err != nil || got.Env != path || got.Host.Result != bound {
+					t.Errorf("RPC in %q: %+v %v", path, got, err)
+				}
+			})
+		}
+	}
+	calls.Wait()
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	reject(second, a)
+	update(second, "workspace.close", "")
+	if cur, _, err := s.Workspaces(); err != nil || cur != b {
+		t.Fatalf("legacy close changed peer selection: %q %v", cur, err)
+	}
+	if err := os.Mkdir(a, 0700); err != nil {
+		t.Fatal(err)
+	}
+	update(first, "workspace.open", a)
+	reject(second, a)
+	if current, _, opened, err := s.WorkspaceSnapshot(); err != nil || current != a || !slices.Equal(opened, []string{b, a}) {
+		t.Fatalf("restore state lost another window: %q %v %v", current, opened, err)
+	}
+}
+
+func TestPageLeaseProtectsInstallation(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	a, first := startCore(t)
+	fixture(t, a.Root, "demo", "jsonrpc", "noop")
+	if err := a.SetEnabled("demo", true); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := startCore(t)
+	path := t.TempDir()
+	ctx := link.WithWorkspace(t.Context(), path)
+	if _, err := first.Update(ctx, link.Request{Op: "workspace.open", Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.PinPlugin(ctx, "demo", "old"); err == nil {
+		t.Fatal("pinned a changed version")
+	}
+	pin, err := first.PinPlugin(ctx, "demo", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	if err := b.SetEnabled("demo", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CheckUpdate("demo"); !errors.Is(err, store.ErrRunning) {
+		t.Fatalf("unprotected page: %v", err)
+	}
+	if _, err := first.Update(ctx, link.Request{Op: "workspace.close", Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for errors.Is(b.CheckUpdate("demo"), store.ErrRunning) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := b.CheckUpdate("demo"); err != nil {
+		t.Fatal(err)
 	}
 }
 

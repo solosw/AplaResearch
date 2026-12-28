@@ -2,6 +2,7 @@
 package store
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,14 +20,16 @@ import (
 )
 
 type Store struct {
-	Root string
-	mu   sync.RWMutex
+	Root    string
+	mu      sync.RWMutex
+	session *workspaceState
 }
 
 type Plugin struct {
+	Icon                                     string
 	Enabled                                  bool
 	ID, Name, Description, Protocol, Version string
-	SettingsPage                             bool
+	SettingsPage, Persistent                 bool
 	Usage, UsageEn                           string
 	Executable, DataPath, LogPath            string
 	Sidebar                                  *link.Sidebar
@@ -159,6 +162,7 @@ func (s *Store) Plugins() ([]Plugin, error) {
 	}
 	var plugins []Plugin
 	var issues []error
+	iconBudget := 1 << 20 // Encoded artwork may occupy at most 1 MiB of a snapshot.
 	for _, e := range entries {
 		id := e.Name()
 		if strings.HasPrefix(id, ".") {
@@ -171,12 +175,16 @@ func (s *Store) Plugins() ([]Plugin, error) {
 		if !e.IsDir() {
 			continue
 		}
-		p, err := s.plugin(id)
+		p, err := s.plugin(id, inspectPackage)
 		if err != nil {
 			issues = append(issues, fmt.Errorf("plugin %s: %w", id, err))
 			continue
 		}
 		if p.ID != "" {
+			if len(p.Icon) > iconBudget {
+				p.Icon = ""
+			}
+			iconBudget -= len(p.Icon)
 			p.Enabled = enabled[p.ID]
 			plugins = append(plugins, p)
 		}
@@ -192,12 +200,20 @@ func externalID(id string) bool {
 	return validID.MatchString(id) && validWindowsName(id)
 }
 
+type packageMode int
+
+const (
+	inspectPackage packageMode = iota
+	installArchive
+	launchPlugin // RPC calls do not need to load and decode the icon again.
+)
+
 // readPackage validates a source, staged or installed package without executing it.
 func readPackage(dir, id string) (Plugin, error) {
-	return validatePackage(dir, id, false)
+	return validatePackage(dir, id, inspectPackage)
 }
 
-func validatePackage(dir, id string, restoreEntryMode bool) (Plugin, error) {
+func validatePackage(dir, id string, validation packageMode) (Plugin, error) {
 	if err := directory(dir, false); err != nil {
 		return Plugin{}, err
 	}
@@ -211,8 +227,8 @@ func validatePackage(dir, id string, restoreEntryMode bool) (Plugin, error) {
 	}
 	var m struct {
 		ID, Name, Description, Protocol, Version string
-		SettingsPage, Usage, UsageEn             json.RawMessage
-		Entry, Platform, Entries                 json.RawMessage
+		Persistent, SettingsPage, Usage, UsageEn json.RawMessage
+		Entry, Platform, Entries, Icon           json.RawMessage
 		Sidebar                                  *link.Sidebar
 		Colors                                   link.Theme
 	}
@@ -226,6 +242,21 @@ func validatePackage(dir, id string, restoreEntryMode bool) (Plugin, error) {
 		m.Protocol = "jsonrpc"
 	}
 	p := Plugin{ID: m.ID, Name: m.Name, Description: m.Description, Protocol: m.Protocol, Version: m.Version}
+	if m.Icon != nil && validation != launchPlugin {
+		_, data, err := ReadPluginIcon(dir, m.Icon)
+		if err != nil {
+			return Plugin{}, fmt.Errorf("icon: %w", err)
+		}
+		p.Icon = base64.StdEncoding.EncodeToString(data)
+	}
+	if m.Persistent != nil {
+		if string(m.Persistent) == "null" || json.Unmarshal(m.Persistent, &p.Persistent) != nil {
+			return Plugin{}, errors.New("persistent must be a boolean")
+		}
+		if p.Persistent && m.Protocol != "jsonrpc" {
+			return Plugin{}, errors.New("persistent requires jsonrpc")
+		}
+	}
 	if m.SettingsPage != nil {
 		if string(m.SettingsPage) == "null" || json.Unmarshal(m.SettingsPage, &p.SettingsPage) != nil {
 			return Plugin{}, errors.New("settingsPage must be a boolean")
@@ -281,7 +312,7 @@ func validatePackage(dir, id string, restoreEntryMode bool) (Plugin, error) {
 		return Plugin{}, err
 	}
 	needsExec := !strings.HasPrefix(Platform, "windows-") && mode&0111 == 0
-	if needsExec && !restoreEntryMode {
+	if needsExec && validation != installArchive {
 		return Plugin{}, fmt.Errorf("entry is not executable: %s (请在内核主机上为入口添加执行权限)", executable)
 	}
 	if err := checkNative(executable, Platform); err != nil {
@@ -334,12 +365,12 @@ func validateSidebar(sidebar *link.Sidebar) error {
 	return nil
 }
 
-func (s *Store) plugin(id string) (Plugin, error) {
+func (s *Store) plugin(id string, mode packageMode) (Plugin, error) {
 	dir := filepath.Join(s.Root, "Plugins", id)
 	if _, err := os.Lstat(filepath.Join(dir, "plugin.json")); errors.Is(err, fs.ErrNotExist) {
 		return Plugin{}, nil
 	}
-	p, err := readPackage(dir, id)
+	p, err := validatePackage(dir, id, mode)
 	if err != nil {
 		return Plugin{}, err
 	}

@@ -173,16 +173,8 @@ func (d *Desktop) syncSessionSidebar(w *workspaceSession, s *link.Snapshot) {
 		}
 		e.sources[entry.Plugin] = source
 		for _, b := range entry.Buttons {
-			// Files uses the host's native editor. Pin its view when the enabled
-			// package is discovered, without consuming the sidebar activation queue.
-			if entry.Plugin == "files" && b.ID == "files" {
-				if w == nil || w.path == "" {
-					continue
-				}
-				page := &pageRegistration{ID: b.ID, Title: b.Title, Region: UITab, Kind: "editor"}
-				if err := d.registerUI(w, entry.Plugin, UITab, UIItem{ID: b.ID, Title: b.Title}, page); err != nil {
-					d.notify(err.Error(), true)
-				}
+			// Older packages also declared these center tools in the sidebar.
+			if entry.Plugin == b.ID && (b.ID == "files" || b.ID == "terminal") {
 				continue
 			}
 			e.buttons = append(e.buttons, sidebarItem{Plugin: entry.Plugin, ID: b.ID, Title: b.Title})

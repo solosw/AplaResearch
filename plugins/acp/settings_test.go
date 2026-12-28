@@ -105,6 +105,11 @@ func TestSettingsBrowser(t *testing.T) {
  const en=language==='en'
  check(el('.add').innerText.trim()===(en?'New':'新建')&&el('.note').innerText.includes(en?'plain text':'明文'),'language')
  check(getComputedStyle(document.body).colorScheme===(en?'dark':'light'),'theme')
+ if(en) {
+   const font=getComputedStyle(el('[name=name]'))
+   check(font.fontFamily.includes('Times') && font.fontStyle==='italic' && font.fontWeight==='700','form font')
+   check(getComputedStyle(el('[name=command]')).fontFamily.includes('monospace'),'command font')
+ }
  const fits=()=>document.documentElement.scrollWidth<=innerWidth&&el('.primary').getBoundingClientRect().bottom<=Math.min(innerHeight,330)
  check(fits(),'layout '+[innerWidth,innerHeight,document.documentElement.scrollWidth,el('.primary').getBoundingClientRect().bottom])
  el('.profile:nth-child(3)').click();await wait(()=>el('textarea').value==='--acp')
@@ -153,7 +158,7 @@ func TestSettingsBrowser(t *testing.T) {
 			}
 			defer server.Close()
 			if tc.lang == "en" {
-				server.SetTheme(vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#191b20", "editor.foreground": "#f5f5f5"}))
+				server.SetTheme(vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#191b20", "editor.foreground": "#f5f5f5"}).WithFont(vuepage.Font{Family: "Times", Size: 12, Style: "bold-italic"}))
 			}
 			cmd := exec.CommandContext(ctx, browser, "--headless", "--user-data-dir="+t.TempDir(), "--window-size="+tc.size, "--no-first-run", "--disable-background-networking", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--app="+server.URL())
 			if err := cmd.Start(); err != nil {

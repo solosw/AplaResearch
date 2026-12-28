@@ -80,7 +80,7 @@ if err := registerNotes(desktop); err != nil {
 
 ## 外部插件如何注册界面
 
-先安装并启用 JSON-RPC 插件，打开工作区。在处理已声明的业务方法时向标准输出逐行发送请求，每发一条就从标准输入读一条回复，核对请求 ID 并处理错误。完成后再回复原业务调用。初始化阶段和 `stream` 插件不能反调，主题包不运行进程。桌面「请求参数」只填业务方法的参数。可参照[文件插件的页面注册](../plugins/files/main.go)和[安装步骤](external-plugins.md#第一次使用文件插件)。
+先安装并启用 JSON-RPC 插件，打开工作区。在处理已声明的业务方法时向标准输出逐行发送请求，每发一条就从标准输入读一条回复，核对请求 ID 并处理错误。完成后再回复原业务调用。初始化阶段和 `stream` 插件不能反调，主题包不运行进程。桌面「请求参数」只填业务方法的参数。可参照[终端插件的页面注册](../plugins/terminal/main.go)和[安装步骤](external-plugins.md#第一次使用文件插件)。
 
 例如，先创建笔记页，再通过侧栏按钮打开。下表中的 `id` 是控件标识，外层 `jsonrpc` 消息中的 `id` 只用于配对请求和回复。以下四行按插件发送、宿主回复交替排列。
 
@@ -96,8 +96,8 @@ if err := registerNotes(desktop); err != nil {
 | 位置或操作 | Go 区域或方法 | 外部反调方法 | `params` 示例 |
 | --- | --- | --- | --- |
 | 中间标签页 | `pages.UITab` | `apla.layout.registerTab` | `{"id":"list","title":"笔记","text":"第一篇笔记"}` |
-| 原生文件编辑器 | 仅 `pages.UITab` | `apla.layout.registerPage` | `{"id":"files","title":"文件","kind":"editor","open":true}`，见[七个文件方法](#注册原生文件编辑器) |
-| [Vue 交互页面](#在工作台中嵌入-vue-页面) | `tab`、`right`、`bottom`、`settings` | `apla.layout.registerPage` | `{"id":"detail","title":"详情","entry":"detail.js","source":"export default {template:'<p>详情</p>'}","open":true}`，见 [ACP](../plugins/acp/) |
+| 原生文件编辑器 | 仅 `pages.UITab` | `apla.layout.registerPage` | `{"id":"files","title":"文件","kind":"editor","open":true}`，见[文件方法](#注册原生文件编辑器) |
+| [Vue 交互页面](#在工作台中嵌入-vue-页面) | `left`、`tab`、`right`、`bottom`、`settings` | `apla.layout.registerPage` | `{"id":"detail","title":"详情","entry":"detail.js","source":"export default {template:'<p>详情</p>'}","open":true}`，见 [ACP](../plugins/acp/) |
 | 右侧面板 | `pages.UIRight` | `apla.layout.registerRightPanel` | `{"id":"detail","title":"笔记详情","text":"已载入 1 篇"}` |
 | 底部面板 | `pages.UIBottom` | `apla.layout.registerBottomPanel` | `{"id":"log","title":"笔记日志","text":"加载完成"}` |
 | 设置分类 | `pages.UISettings` | `apla.settings.registerSection` | `{"id":"display","title":"笔记外观","fields":[{"id":"dates","title":"显示日期","type":"toggle","default":"true"}]}` |
@@ -114,19 +114,20 @@ if err := registerNotes(desktop); err != nil {
 先按[文件插件入门](external-plugins.md#第一次使用文件插件)安装试用。这个页面分两处编译。
 
 - **桌面**用 `make app` 或 `go run ./packaging app` 编译 Gio 控件，包括[中间页与文件标签](../pages/code_page.go)、[文件树](../pages/file_tree.go)、[gvcode v0.8.2 编辑器与补全](../pages/code_syntax.go)和[查找替换](../pages/code_find.go)。新增或修改这些控件需要重新编译桌面。
-- **插件**用 `make files` 或 `go run ./packaging files` 把[页面注册](../plugins/files/main.go)、[目录操作](../plugins/files/files.go)、[文本读写](../plugins/files/text.go)和[搜索](../plugins/files/search.go)编进原生程序。安装时可在「本机 ZIP」选择 `dist/plugins/files.zip`，或在「目录 / Git」选择内核主机上的 `dist/plugins/files/`。插件与桌面之间只传协议数据，不动态加载 Go 源码或传递 Gio 控件。
+- **插件**用 `make files` 或 `go run ./packaging files` 把[请求处理](../plugins/files/main.go)、[目录操作](../plugins/files/files.go)、[文本读写](../plugins/files/text.go)和[搜索](../plugins/files/search.go)编进原生程序。将 `dist/plugins/files.zip` 直接拖到「设置 → 插件管理」页面，核对预览中的 `files`、版本和目标内核，再确认安装。插件与桌面之间只传协议数据，不动态加载 Go 源码或传递 Gio 控件。
 
-新版桌面检测到已启用的 `files` 插件和工作区后，会自动固定「文件」页，调用 `files.list` 列出工作目录。此时桌面会隐藏[清单](../plugins/files/plugin.json)中的重复按钮。其他插件也可以通过下面的请求注册编辑器。第二行是宿主的确认。
+新版桌面检测到已启用的 `files` 插件和工作区后，会自动固定「文件」页，调用 `files.list` 列出工作目录。[文件插件清单](../plugins/files/plugin.json)无需声明侧栏按钮。其他插件也可以通过下面的请求注册编辑器。第二行是宿主的确认。
 
 ~~~jsonl
 {"jsonrpc":"2.0","id":"files-page","method":"apla.layout.registerPage","params":{"id":"files","title":"文件","kind":"editor","open":true}}
 {"jsonrpc":"2.0","id":"files-page","result":{"ok":true}}
 ~~~
 
-`kind:"editor"` **仅支持中间标签页**，省略 `region` 或填 `tab`。`open:true` 请求立即打开。不要传 Vue 的 `entry`、`source` 或 `methods`。**注册页面的插件自己提供下表中的 `files.*` 方法**。桌面按注册方的插件身份发起普通业务调用，方法名前缀固定，不随页面 ID 改名，也不占宿主反调次数。
+`kind:"editor"` **仅支持中间标签页**，省略 `region` 或填 `tab`。`open:true` 请求立即打开。不要传 Vue 的 `entry`、`source` 或 `methods`。**注册页面的插件自己提供下表中的编辑器方法**。拖拽识别单独由工作区的 Files 插件提供。桌面按注册方的插件身份发起普通业务调用，方法名前缀固定，不随页面 ID 改名，也不占宿主反调次数。
 
 | 方法 | `params` 示例 | 成功时的 `result` 示例 |
 | --- | --- | --- |
+| `files.identify` | `{"paths":["notes.txt"]}`，Files 1.5.0 起提供 | `{"items":[{"path":"notes.txt","name":"notes.txt","kind":"file","size":42,"mime":"text/plain"}]}` |
 | `files.list` | `{"path":""}` 列出根目录，子目录传相对路径 | `{"entries":[{"name":"demo.go","dir":false}]}` |
 | `files.read` | `{"path":"demo.go"}` | `{"text":"package demo","revision":"…"}` |
 | `files.write` | `{"path":"demo.go","text":"package app","revision":"…"}` | `{"revision":"…"}`，返回写入后的版本 |
@@ -150,6 +151,7 @@ if err := registerNotes(desktop); err != nil {
 
 | `region` | 显示位置 | 同时使用时的行为 |
 | --- | --- | --- |
+| `left` | 左侧面板 | 在左栏顶端切换插件和工作区列表 |
 | `tab` 或省略 | 中间标签 | 选中该标签，其他标签保留 |
 | `right` | 右侧面板 | 可与中间的文件编辑器并排使用 |
 | `bottom` | 底部面板 | 点标题折叠，再点展开 |
@@ -157,8 +159,38 @@ if err := registerNotes(desktop); err != nil {
 
 - `open:true` 会立即选中当前工作区的目标页面。省略时只注册。同一区域也可以开多个页面，每个页面使用不同的 `id`。例如用 `counter-right-2` 再发一次上例，会出现第二个独立计数器。重用相同区域和 ID 时，保持入口、源码、类型和方法列表不变即可复用已挂载的页面。
 - `entry` 是以 `.js` 结尾的文件名。桌面执行的是 `source` 里的模块内容。需要调用插件时，在 `methods` 数组列出允许的方法名，在页面中用 `await apla.call('chat.info', {})` 这样的形式调用本插件。此例的计数器只使用 Vue 本地状态。
-- macOS 使用 WKWebView，Windows 使用 WebView2。每个页面都有独立视图，切换同一工作区的标签或折叠底部面板不会清空计数。Windows 缺少运行时或初始化失败时可用浏览器打开。切换工作区会保留各自的页面实例。关闭标签或工作区、停用插件或注销页面会断开相应页面服务，需要持久化的内容请提前保存。
+- 长时间运行的进程可以用 `const release = await apla.keepAlive?.('terminal.ping', {session}, 'terminal.close')` 注册保活。两个方法都要列入 `methods`，每页最多 8 项，整个请求不超过 8 KiB。桌面每 30 秒在页面原属工作区调用一次心跳，即使 WebView 暂停了计时器。心跳应只检查并续期已有会话，不读取输出或重建进程。返回布尔值 `false` 会结束保活，临时错误会在下次重试。
+- 工作区根据已启用的 `files` 和 `terminal` 插件显示固定的中间标签，两者均无需声明侧栏按钮。首次打开终端或点击第二行的「＋」时，桌面调用[终端 1.3.0](../plugins/terminal/main.go) 的 `terminal.open`，参数为 `{}`。插件通过 `apla.layout.registerPage` 注册 `region: "tab"` 的独立页面，以 `shell-` 开头的页面在「终端」下显示为子标签。切换到文件再回来会恢复该工作区选中的 Shell。
+- 已保活的 ACP 和终端标签关闭时会转入工作区的「后台任务」，继续保留原视图和保活。用户选择「结束」或页面被销毁时，宿主会尝试调用关闭方法，并传入相同的参数。插件自行结束进程后可执行 `await release?.()` 注销保活，此时宿主不再发送关闭请求。进程仍需实现失联后的超时清理。
+- macOS 使用 WKWebView，Windows 使用 WebView2。每个页面都有独立视图，切换同一工作区的标签或折叠底部面板不会清空计数。Windows 缺少运行时或初始化失败时可用浏览器打开。切换工作区会保留各自的页面实例。关闭普通标签或工作区、停用插件或注销页面会断开相应页面服务，需要持久化的内容请提前保存。后台页面的 SSH 重连条件见[插件生命周期](external-plugins.md#插件生命周期)。
 - 只改已有页面的标题时，调用 `apla.layout.updatePage`，传 `{"id":"counter-right","title":"第二轮计数"}`。该接口仅操作本插件在当前工作区的页面，返回 `{"ok":true}`。页面不存在时不会新建，已打开的页面保留当前选中状态和内容。
+
+### 为左中右三栏注册拖拽事件
+
+在 `apla.layout.registerPage` 中选 `left`、`tab` 或 `right`，事件中的 `region` 分别为 `left`、`center`、`right`。每个插件页面可独立注册多个监听器。宿主只把拖拽投递给当前工作区指针下可见的页面。以下 Vue 组件可直接作为上例的页面源码，列出本次拖入的文件或目录。
+
+~~~js
+export default {
+  data: () => ({ hovering: false, names: [], stopDrag: null }),
+  mounted() {
+    this.stopDrag = apla.onDrag?.(event => {
+      const { phase, types, items, files } = event
+      this.hovering = types.includes('Files') && (phase === 'enter' || phase === 'over')
+      if (!types.includes('Files')) return false
+      if (phase === 'drop') this.names = (items ?? files ?? []).map(f => f.path ?? f.name)
+      return true
+    })
+  },
+  beforeUnmount() { this.stopDrag?.() },
+  template: '<div>{{ hovering ? "松开以查看文件" : names.join("、") }}</div>'
+}
+~~~
+
+- `phase` 包括 `enter`、`over`、`leave`、`drop` 和 `cancel`。跨栏时先离开旧页面，再进入新页面。移动事件可能合并。在离开、取消或放下时清理高亮。坐标 `x`、`y` 相对于页面左上角。
+- 从文件树或编辑器文件标签拖出时，`source` 为 `workspace`。原生区域接收系统文件时为 `system`。宿主等到放下才调用工作区的 `files.identify`，成功后通过 `items` 投递元数据。插件按需使用相对路径。识别失败或等待期间目标已切换时取消投递。浏览器单独打开的页面收不到宿主的工作区拖拽。
+- `files.identify` 按输入顺序识别 1 至 64 个工作区相对路径或内核本机的工作区内绝对路径。遇到越界路径、符号链接或特殊文件会拒绝整批。识别只查元数据，MIME 根据扩展名推断。目录返回 `kind: "directory"` 和 `mime: "inode/directory"`。SSH 工作区请从远端文件树拖出，宿主不会把本机系统路径发到远端。
+- WebView 的原生 DOM 拖放使用 `source: "browser"`。可检查 `types`、`dataTransfer`，放下时读取 `files` 中的浏览器 File 对象，不依赖本机绝对路径。同步返回 `true` 表示接收浏览器事件。宿主投递为异步通知，Vue 处理函数自行过滤不需要的内容。
+- Go 内置插件在 `pages.UILeft`、`pages.UITab` 或 `pages.UIRight` 注册 `UIItem.OnDrag func(pages.DragEvent) bool`。在进入和移动时返回 `true` 允许放下，在 `drop` 处理 `Items`。回调在窗口线程运行，请将耗时操作移到后台。
 
 ### 提供插件设置页
 
@@ -188,7 +220,9 @@ if err := registerNotes(desktop); err != nil {
 
 [页面宿主](../internal/vuepage/)随首屏提供配色，收到新配色时更新样式，无需重新挂载组件。需要手动重绘图表时，先读 `document.body.dataset.vscodeThemeKind`，再在 `window` 上监听 `apla-theme-change`。`event.detail.kind` 与 `body` 的主题类名一致，取值为 `vscode-light`、`vscode-dark`、`vscode-high-contrast` 或 `vscode-high-contrast-light`。同一类型下颜色也可能变化，重绘时从 `getComputedStyle(document.documentElement)` 重新读取 CSS 变量。
 
-调用 `apla.theme()` 可以取得当前 `{kind, colors}` 配色快照。`kind` 取值为 `vs`、`vs-dark`、`hc-black` 或 `hc-light`。`colors` 中的键省略 `--vscode-` 前缀，例如 `editor-background`。ACP 的独立 macOS 窗口在启动时使用这份快照，工作台内嵌页面则实时跟随编辑器。
+页面正文、按钮和输入框默认继承工作台的字体、字号和字形。用 `rem` 表示相对于界面字号的大小，默认 `1rem` 是 14px。需要自定义排版时，可读取 `--vscode-font-family`、`--vscode-font-size`、`--vscode-font-weight`、`--apla-font-style`。代码块和终端使用 `--vscode-editor-font-family`、`--vscode-editor-font-size`、`--vscode-editor-font-weight`，保证列宽一致。仅切换字体也会触发 `apla-theme-change`。终端等自行测量文字的组件应重新计算尺寸，不需要重建会话。
+
+调用 `apla.theme()` 可以取得当前 `{kind, colors, font}` 快照。`font` 包含 `family`、`size`、`style`，空字体名表示系统默认，字号范围为 12–22，字形为空字符串、`bold`、`italic` 或 `bold-italic`。`kind` 取值为 `vs`、`vs-dark`、`hc-black` 或 `hc-light`。`colors` 中的键省略 `--vscode-` 前缀，例如 `editor-background`。ACP 的独立 macOS 窗口在启动时使用这份快照，工作台内嵌页面则实时跟随编辑器。
 
 ### 工作目录操作与子项
 

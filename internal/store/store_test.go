@@ -51,7 +51,7 @@ func TestPluginSettingsManifest(t *testing.T) {
 	const entry = `"entry":"run.exe"`
 	const theme = `"protocol":"theme","colors":{"accent":"#17599c"}`
 	const stream = entry + `,"protocol":"stream"`
-	if p, err := read(entry); err != nil || p.SettingsPage || p.Usage != "" || p.UsageEn != "" {
+	if p, err := read(entry); err != nil || p.Persistent || p.SettingsPage || p.Usage != "" || p.UsageEn != "" {
 		t.Fatalf("legacy package: %+v %v", p, err)
 	}
 	zh := strings.Repeat("字", 1365) + "\n"
@@ -60,15 +60,17 @@ func TestPluginSettingsManifest(t *testing.T) {
 		settings := base != theme && base != stream
 		fields := fmt.Sprintf(`%s,"usage":%q,"usageEn":%q`, base, zh, en)
 		if settings {
-			fields += `,"settingsPage":true`
+			fields += `,"settingsPage":true,"persistent":true`
 		}
 		p, err := read(fields)
-		if err != nil || p.SettingsPage != settings || p.Usage != zh || p.UsageEn != en {
+		if err != nil || p.SettingsPage != settings || p.Persistent != settings || p.Usage != zh || p.UsageEn != en {
 			t.Errorf("metadata mismatch for %s: %v", base, err)
 		}
 	}
 	for _, fields := range []string{
 		theme + `,"settingsPage":true`, stream + `,"settingsPage":true`,
+		theme + `,"persistent":true`, stream + `,"persistent":true`,
+		entry + `,"persistent":"true"`, entry + `,"persistent":null`,
 		entry + `,"settingsPage":"true"`, entry + `,"settingsPage":null`,
 		entry + `,"usage":null`, entry + `,"usageEn":[]`,
 		entry + `,"usage":"a\u0000b"`, theme + `,"usageEn":"\u001b"`, stream + `,"usage":"\u0080"`,

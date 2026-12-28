@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"image"
@@ -31,9 +32,11 @@ var errUnlockSSH = errors.New("SSH vault unlock failed")
 type sshProfile struct {
 	Name, Target, Auth, KeyPath, Fingerprint string
 	Port                                     int
-	Remember                                 bool `json:"SavedCredential,omitempty"`
-	LegacyPassword                           bool `json:"Remember,omitempty"`
-	SyncPlugins                              bool `json:",omitempty"`
+	Remember                                 bool   `json:"SavedCredential,omitempty"`
+	DeviceID                                 string `json:",omitempty"`
+	SkipPassword                             bool   `json:",omitempty"`
+	LegacyPassword                           bool   `json:"Remember,omitempty"`
+	SyncPlugins                              bool   `json:",omitempty"`
 }
 
 func (p sshProfile) sshPort() int {
@@ -56,18 +59,18 @@ func (p sshProfile) host() string {
 }
 
 type sshState struct {
-	interrupt                    *link.Client
-	endpoint                     string
-	mode                         string
-	index                        int
-	reveal                       bool
-	name, host, user, port, path widget.Editor
-	useKey                       bool
-	secret, master, repeat       *widget.Editor
-	createVault, importLegacy    bool
-	remember, syncPlugins        widget.Bool
-	manual                       bool
-	fingerprint, problem         string
+	interrupt                           *link.Client
+	endpoint                            string
+	mode                                string
+	index                               int
+	reveal                              bool
+	name, host, user, port, path        widget.Editor
+	useKey                              bool
+	secret, master, repeat              *widget.Editor
+	createVault, importLegacy           bool
+	remember, syncPlugins, movePassword widget.Bool
+	manual                              bool
+	fingerprint, problem                string
 }
 
 func (d *Desktop) clearSSHSecrets() {
@@ -89,7 +92,9 @@ func (d *Desktop) sshConnected(passwordWarning string) {
 	if passwordWarning == "" && d.ssh.mode == "dial" {
 		i := d.ssh.index
 		p := d.prefs.Servers[i]
-		if p.passwordAccount() != "" && d.passwords.backend().available && p.Remember != d.ssh.remember.Value {
+		optedOut := d.useDevice(p) && !d.ssh.remember.Value && !p.SkipPassword
+		changed := p.Remember != d.ssh.remember.Value || d.passwords.saving.DeviceID != "" || optedOut
+		if changed && p.passwordAccount() != "" && d.passwords.forProfile(p).available {
 			d.setRemember(i, d.ssh.remember.Value)
 		}
 	}
@@ -125,6 +130,7 @@ func (d *Desktop) sshFailed(err error) {
 	case d.prefs.Servers[s.index].Fingerprint != "":
 		s.mode = "auth"
 		if !errors.Is(err, errUnlockSSH) {
+			s.movePassword.Value = false
 			if s.importLegacy {
 				s.remember.Value = false
 			}
@@ -205,9 +211,14 @@ func (d *Desktop) saveSSH() {
 		d.prefs.Servers = append(d.prefs.Servers, p)
 	} else {
 		old = d.prefs.Servers[s.index]
+		p.DeviceID = old.DeviceID
 		same := p.passwordAccount() != "" && p.passwordAccount() == old.passwordAccount()
 		p.Remember = same && old.Remember && p.KeyPath == ""
 		p.LegacyPassword = same && old.LegacyPassword
+		p.SkipPassword = same && old.SkipPassword
+		if !p.Remember {
+			p.DeviceID = ""
+		}
 		d.prefs.Servers[s.index] = p
 	}
 	s.problem = ""
@@ -227,8 +238,15 @@ func (d *Desktop) openSSH(i int) {
 	d.ssh = sshState{mode: "auth", index: i, reveal: true, secret: d.ssh.secret, master: d.ssh.master, repeat: d.ssh.repeat}
 	d.ssh.path.SingleLine = true
 	d.ssh.path.SetText(p.KeyPath)
-	d.ssh.remember.Value = p.Remember && p.passwordAccount() != "" && d.passwords.backend().available
-	if p.Fingerprint != "" && d.passwords.store == nil {
+	device := d.useDevice(p)
+	available := d.passwords.forProfile(p).available
+	d.ssh.remember.Value = p.passwordAccount() != "" && available && (p.Remember ||
+		p.Auth == "password" && !p.SkipPassword && (device || d.passwords.store != nil))
+	if !available && p.Remember {
+		d.ssh.manual = true
+		d.ssh.problem = d.passwordMessages().unavailable
+	}
+	if p.Fingerprint != "" && !device && d.passwords.store == nil {
 		initialized, err := vault.Initialized()
 		d.ssh.createVault = err == nil && !initialized
 		if err != nil {
@@ -254,7 +272,7 @@ func (d *Desktop) dialSSH(confirmed bool) {
 	var q sshCredentialRequest
 	// First contact only obtains the host key. Credentials are entered after verification.
 	if cfg.Fingerprint != "" {
-		if s.remember.Value && d.passwords.backend().available {
+		if s.remember.Value && d.passwords.forProfile(p).available {
 			q.account, q.key, q.read = p.passwordAccount(), p.Auth == "key", p.Remember && !s.manual
 			if s.importLegacy && p.LegacyPassword && !q.key {
 				q.legacy = d.passwords.legacyGet
@@ -262,7 +280,9 @@ func (d *Desktop) dialSSH(confirmed bool) {
 					q.legacy = vault.Get
 				}
 			}
-			if d.passwords.store == nil {
+			q.device = d.useDevice(p)
+			q.move = q.read && !q.key && !q.device && s.movePassword.Value
+			if !q.device && d.passwords.store == nil {
 				q.master, q.create = s.master.Text(), s.createVault
 				if strings.TrimSpace(q.master) == "" {
 					s.problem = d.tr("请输入主密码。", "Enter your master password.")
@@ -405,7 +425,9 @@ func (d *Desktop) serverRow(i int, p sshProfile) W {
 			detail = d.tr("私钥登录", "Private key")
 		}
 	}
-	if p.Remember {
+	if p.DeviceID != "" {
+		detail += d.tr("  ·  自动登录", "  ·  Automatic sign-in")
+	} else if p.Remember {
 		detail += d.tr("  ·  凭据已加密保存", "  ·  Encrypted credential")
 	}
 	if p.SyncPlugins {
@@ -443,6 +465,9 @@ func (d *Desktop) serverRow(i int, p sshProfile) W {
 	}
 	var actions []layout.FlexChild
 	if i >= 0 {
+		if p.Remember && p.Auth == "password" {
+			actions = append(actions, fixed(d.action(id+".credential", d.tr("凭据", "Credential"), false, enabled, func() { d.openSSH(i) })))
+		}
 		actions = append(actions,
 			fixed(d.action(id+".edit", d.tr("编辑", "Edit"), false, enabled, func() { d.editSSH(i, p) })),
 			fixed(d.action(id+".remove", d.tr("移除", "Remove"), false, enabled, func() { d.ssh = sshState{mode: "remove", index: i, reveal: true} })),
@@ -454,7 +479,7 @@ func (d *Desktop) serverRow(i int, p sshProfile) W {
 				confirm("disconnect")
 				return
 			}
-			go client.Close()
+			d.disconnect(client)
 		})))
 	}
 	if client != nil && !current {
@@ -481,9 +506,11 @@ func (d *Desktop) serverRow(i int, p sshProfile) W {
 		buttons := row(6, actions...)
 		var content W
 		switch {
-		case g.Constraints.Max.X < g.Dp(280) && len(actions) > 2:
+		case len(actions) > 4 && g.Constraints.Max.X < g.Dp(420):
+			content = col(7, fixed(summary), fixed(row(6, actions[:2]...)), fixed(row(6, actions[2:4]...)), fixed(row(6, actions[4:]...)))
+		case g.Constraints.Max.X < g.Dp(350) && len(actions) > 2:
 			content = col(7, fixed(summary), fixed(row(6, actions[:2]...)), fixed(row(6, actions[2:]...)))
-		case g.Constraints.Max.X < g.Dp(460):
+		case g.Constraints.Max.X < g.Dp(460) || len(actions) > 4 && g.Constraints.Max.X < g.Dp(600):
 			content = col(7, fixed(summary), fixed(buttons))
 		default:
 			content = row(10, grow(summary), fixed(buttons))
@@ -499,7 +526,15 @@ func (d *Desktop) connectServer(i int) {
 	if i < 0 {
 		d.connect("")
 	} else {
-		d.openSSH(i)
+		d.connectSSH(i, false)
+	}
+}
+
+func (d *Desktop) connectSSH(i int, confirmed bool) {
+	d.openSSH(i)
+	p := d.prefs.Servers[i]
+	if d.ssh.mode == "auth" && p.Auth == "password" && p.Remember && d.ssh.remember.Value && (p.DeviceID != "" || d.passwords.store != nil) {
+		d.dialSSH(confirmed)
 	}
 }
 
@@ -527,11 +562,11 @@ func (d *Desktop) sshForm() W {
 			client, index, mode := s.interrupt, s.index, s.mode
 			d.ssh = sshState{}
 			if mode == "disconnect" {
-				go client.Close()
+				d.disconnect(client)
 			} else if index == -1 {
 				d.startCore("本机", nil, sshCredentialRequest{}, true)
 			} else {
-				d.openSSH(index)
+				d.connectSSH(index, true)
 			}
 		})))
 	case "edit":
@@ -599,6 +634,7 @@ func (d *Desktop) sshForm() W {
 				if strings.EqualFold(p.host(), other.host()) && p.sshPort() == other.sshPort() && other.Fingerprint == "" {
 					d.prefs.Servers[i].Fingerprint = s.fingerprint
 					d.prefs.Servers[i].Remember = false
+					d.prefs.Servers[i].DeviceID = ""
 					d.prefs.Servers[i].LegacyPassword = false
 				}
 			}
@@ -705,13 +741,22 @@ func (d *Desktop) startCore(endpoint string, cfg *transport.Config, q sshCredent
 		}
 	}
 	account := q.account
-	store := d.passwords.backend()
+	store, device := d.passwords.database(), d.passwords.deviceBackend()
+	if q.device {
+		store = device
+	}
 	deletion := d.passwords.deleting[account]
-	replacing := account != "" && d.prefs.Servers[d.ssh.index].Remember
-	if account != "" && !replacing {
-		// New opt-ins cannot be checked until the UI commits the preference.
-		d.passwords.saving = d.prefs.Servers[d.ssh.index]
-		d.passwords.saving.Remember = true
+	replacing := account != "" && d.prefs.Servers[d.ssh.index].Remember && !q.device && !q.move
+	if account != "" && !replacing && (!q.read || q.move) {
+		// New items are unreferenced until the UI adopts the connection. Never
+		// overwrite an existing device item while another window might use it.
+		pending := d.prefs.Servers[d.ssh.index]
+		pending.Remember = true
+		if q.device || q.move {
+			pending.DeviceID = rand.Text()
+			account = pending.passwordAccount()
+		}
+		d.passwords.saving = pending
 	}
 	// Resolve UI text before dialing so the worker never reads mutable preferences.
 	failure := d.tr("连接 %s 失败，%w", "Could not connect to %s. %w")
@@ -721,8 +766,14 @@ func (d *Desktop) startCore(endpoint string, cfg *transport.Config, q sshCredent
 	messages := d.passwordMessages()
 	cleanupWarning := d.passwordCleanupWarning()
 	saveWarning := d.tr("已连接，但凭据未能保存到应用数据库。", "Connected, but could not save credentials in the app database.")
+	if q.device || q.move {
+		saveWarning = d.tr("已连接，但密码未能保存到本机系统凭据库。", "Connected, but could not save the password in the system credential store.")
+	}
 	removedWarning := d.tr("其他窗口已忘记凭据或移除服务器，本次未保留凭据。", "Another window removed the credential or server. The credential was not kept.")
 	r := response{connecting: true, endpoint: endpoint, focusVersion: d.focusVersion}
+	if cfg != nil {
+		r.fingerprint = cfg.Fingerprint
+	}
 	if cfg != nil && d.prefs.Servers[d.ssh.index].SyncPlugins {
 		r.pluginSync = &sshPluginSync{progressLabel: d.tr("正在同步本机插件 %s…", "Syncing local plugin %s…")}
 	}
@@ -749,11 +800,16 @@ func (d *Desktop) startCore(endpoint string, cfg *transport.Config, q sshCredent
 			}
 			if r.err == nil {
 				save, r.err = q.prepare(cfg, store, messages)
+				destination := store
+				if q.move {
+					destination = device
+				}
 				defer clear(save)
 				if r.err == nil && len(save) > 0 {
 					var err error
-					write, err = store.prepareWrite(account)
+					write, err = destination.prepareWrite(account)
 					if err != nil {
+						write = nil
 						r.passwordWarning = saveWarning
 					}
 				}

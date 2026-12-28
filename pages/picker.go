@@ -21,7 +21,6 @@ type pickerState struct {
 	targets   *widget.List
 	client    *link.Client
 	workspace string
-	onPackage func(string)
 	dir       link.Directory
 	address   widget.Editor
 	requested string
@@ -36,8 +35,6 @@ type folderResult struct {
 	native bool
 	err    error
 }
-
-func (d *Desktop) pickFolder() { d.startPicker(nil) }
 
 func (d *Desktop) chooseWorkspaceTarget() {
 	if d.busy || d.settings || d.picker.client != nil {
@@ -133,22 +130,12 @@ func (d *Desktop) workspaceTargets(g C) D {
 	)(g)
 }
 
-func (d *Desktop) pickPackage(callback func(string)) {
-	if callback != nil && d.settings && d.section == "apla.plugins" {
-		d.startPicker(callback)
-	}
-}
-
-func (d *Desktop) pickingPackage() bool { return d.picker.onPackage != nil }
-
-func (d *Desktop) startPicker(onPackage func(string)) {
+func (d *Desktop) pickFolder() {
 	if d.disconnected || d.busy || d.client == nil || d.picker.client != nil {
 		return
 	}
-	if onPackage == nil {
-		d.revealWorkspace()
-	}
-	d.picker = pickerState{client: d.client, workspace: d.workspace, onPackage: onPackage}
+	d.revealWorkspace()
+	d.picker = pickerState{client: d.client, workspace: d.workspace}
 	d.picker.list.Axis = layout.Vertical
 	d.picker.address.SingleLine, d.picker.address.Submit = true, true
 	d.browseFolder("")
@@ -190,14 +177,12 @@ func (d *Desktop) finishPicker(folder string) {
 	if d.picker.client == nil {
 		return
 	}
-	onPackage := d.picker.onPackage
 	d.clearPicker()
 	if folder == "" || d.busy {
 		return
 	}
-	if onPackage != nil {
-		onPackage(folder)
-		return
+	if !d.tree.filter.matches(d.endpoint) {
+		d.filterWorkspaces(d.endpoint)
 	}
 	d.manage(link.Request{Op: "workspace.open", Path: folder})
 }
@@ -210,8 +195,7 @@ func (d *Desktop) processPicker() {
 	if p.client == nil {
 		return
 	}
-	leftPage := d.settings != d.pickingPackage() || (d.settings && d.section != "apla.plugins")
-	if d.client != p.client || d.disconnected || p.workspace != d.workspace || leftPage {
+	if d.client != p.client || d.disconnected || p.workspace != d.workspace || d.settings {
 		d.clearPicker()
 		return
 	}
@@ -240,18 +224,8 @@ func (d *Desktop) processPicker() {
 	}
 }
 
-func (d *Desktop) packageBrowser(g C) D {
-	if d.endpoint == "本机" && nativeFolder != nil {
-		return layout.Center.Layout(g, row(12, fixed(d.sub(d.tr("正在选择插件目录…", "Choosing plugin folder…"))), fixed(d.action("picker:cancel", d.tr("取消", "Cancel"), false, true, d.clearPicker))))
-	}
-	return d.directoryBrowser(g)
-}
-
 func (d *Desktop) directoryBrowser(g C) D {
 	title, confirm := d.tr("打开文件夹", "Open folder"), d.tr("打开此文件夹", "Open this folder")
-	if d.pickingPackage() {
-		title, confirm = d.tr("选择插件目录", "Select plugin folder"), d.tr("选择此目录", "Select folder")
-	}
 	p := &d.picker
 	dir := p.dir
 	ready := p.pending == nil && !d.busy

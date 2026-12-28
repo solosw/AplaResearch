@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"strconv"
+	"time"
 
 	"aplaresearch/internal/link"
 
@@ -11,6 +12,7 @@ import (
 	"gioui.org/io/pointer"
 	"gioui.org/io/semantic"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
@@ -22,6 +24,10 @@ import (
 func LayoutPlugin() Page {
 	var splitter paneSplitter
 	return Page{ID: "apla.layout", Title: "布局", Description: "插件入口、工作区目录树与三栏布局。", Draw: func(g C, d *Desktop) D {
+		if d.pruneBackground() {
+			// A worker can exit without another event from its hidden WebView.
+			g.Execute(op.InvalidateCmd{At: g.Now.Add(2 * time.Second)})
+		}
 		right := d.uiItems(UIRight)
 		hasRight := len(right) != 0
 		if d.prefs.HideLeft && d.prefs.HideCenter && (d.prefs.HideRight || !hasRight) {
@@ -30,8 +36,9 @@ func LayoutPlugin() Page {
 		var panes [3]W
 		if d.prefs.HideLeft {
 			d.tree.menu.dismiss(d)
+			d.tree.filter.menu.close()
 		} else {
-			panes[0] = box(d.color("sideBar.background", d.colors.Background), 0, d.sidebar)
+			panes[0] = box(d.color("sideBar.background", d.colors.Background), 0, d.leftPane)
 		}
 		if !d.prefs.HideCenter {
 			panes[1] = d.workbenchPane(UITab, d.openTabs())
@@ -220,9 +227,28 @@ type treeState struct {
 	current          string
 	closing          *workspaceSession
 	menu             workspaceMenu
+	filter           workspaceFilter
 	hovered          *widget.Clickable
 	heights          []int
 	drawing          int
+}
+
+func (d *Desktop) leftPane(g C) D {
+	entries := d.uiItems(UILeft)
+	if len(entries) == 0 {
+		return d.sidebar(g)
+	}
+	body := d.sidebar
+	if e := findUI(entries, d.leftPanel); e != nil {
+		body = func(g C) D { return e.drawPanel(g, d) }
+	}
+	workspace := d.navButton("left-workspace", d.tr("工作区", "Workspace"), d.leftPanel == "",
+		inset(6, 5, glyph(toolIcons["apla.workspace"], 17, d.colors.Text)), func() {
+			d.leftPanel = ""
+			d.invalidate()
+		})
+	strip := row(2, fixed(workspace), grow(d.panelStrip(&d.uiBars.left, entries, d.leftPanel)))
+	return col(2, fixed(strip), grow(body))(g)
 }
 
 func (d *Desktop) sidebar(g C) D {
@@ -244,13 +270,13 @@ func (d *Desktop) sidebar(g C) D {
 	muted := d.color("sideBar.foreground", d.colors.Muted)
 	heading := row(0, grow(inset(6, 0, d.treeLabel(d.tr("工作区", "Workspace"), d.color("sideBarTitle.foreground", fg), true))),
 		fixed(d.navButton("refresh", d.tr("刷新工作区子项", "Refresh workspace items"), false, inset(5, 6, glyph(refreshIcon, 16, muted)), d.refreshSidebar)),
-		fixed(d.navButton("open", d.tr("打开文件夹", "Open folder"), false, inset(5, 6, glyph(addFolderIcon, 18, fg)), d.pickFolder)),
+		fixed(d.navButton("open", d.tr("打开文件夹", "Open folder"), false, inset(5, 6, glyph(addFolderIcon, 18, fg)), d.pickFilteredFolder)),
 		fixed(d.navButton("open-remote", d.tr("选择文件夹所在的主机", "Choose host"), false, inset(4, 6, glyph(downIcon, 18, fg)), d.chooseWorkspaceTarget)))
 	settings := []layout.FlexChild{fixed(glyph(toolIcons["apla.settings"], 17, fg)), grow(d.label(d.tr("设置", "Settings"), 14, fg, false))}
 	if n := d.unread(); n > 0 {
 		settings = append(settings, fixed(box(d.colors.Accent, 10, inset(6, 2, d.label(strconv.Itoa(n), 11, d.colors.OnAccent, true)))))
 	}
-	parts = append(parts, fixed(heading), grow(d.folderTree), fixed(inset(8, 3, d.rule)),
+	parts = append(parts, fixed(heading), fixed(d.workspaceFilterBar), grow(d.folderTree), fixed(inset(8, 3, d.rule)),
 		fixed(d.navButton("apla.settings", d.tr("设置", "Settings"), false, inset(10, 9, row(9, settings...)), func() { d.show("apla.settings") })))
 	return inset(3, 8, col(3, parts...))(g)
 }
@@ -281,11 +307,13 @@ func (d *Desktop) pluginEntry(g C, item sidebarItem, w *workspaceSession) D {
 			fg = c.accent
 		}
 		if item.Folder == "" {
-			icon := toolIcons["apla.plugins"]
+			custom := d.pluginIcon(w, item.Plugin)
 			if chat {
-				return inset(11, 8, row(8, fixed(glyph(chatIcon, 17, fg)), grow(d.treeLabel(title, fg, true))))
+				icon := d.pluginIcons.widget(custom, 17, glyph(chatIcon, 17, fg))
+				return inset(11, 8, row(8, fixed(icon), grow(d.treeLabel(title, fg, true))))
 			}
-			return inset(8, 7, row(7, fixed(glyph(icon, 16, fg)), grow(d.singleLine(title, fg))))
+			icon := d.pluginIcons.widget(custom, 16, glyph(toolIcons["apla.plugins"], 16, fg))
+			return inset(8, 7, row(7, fixed(icon), grow(d.singleLine(title, fg))))
 		}
 		left := unit.Dp(28)
 		text := d.treeLabel(title, fg, false)
@@ -374,8 +402,11 @@ func (d *Desktop) folderTree(g C) D {
 	names := make(map[string]int)
 	for _, w := range opened {
 		endpoint, dir := location(w)
-		hosts[endpoint] = true
 		seen[folderKey(endpoint, dir)] = true
+		if !tree.filter.matches(endpoint) {
+			continue
+		}
+		hosts[endpoint] = true
 		names[folderName(endpoint, dir)]++
 	}
 	for key := range tree.expanded {
@@ -383,12 +414,13 @@ func (d *Desktop) folderTree(g C) D {
 			delete(tree.expanded, key)
 		}
 	}
+	historyHost, history := d.filteredHistory()
 	var recent []string
-	for _, dir := range d.recent {
-		key := folderKey(d.endpoint, dir)
+	for _, dir := range history {
+		key := folderKey(historyHost, dir)
 		if dir != "" && !seen[key] {
 			seen[key] = true
-			names[folderName(d.endpoint, dir)]++
+			names[folderName(historyHost, dir)]++
 			recent = append(recent, dir)
 		}
 	}
@@ -397,6 +429,9 @@ func (d *Desktop) folderTree(g C) D {
 	var rows []W
 	for _, w := range opened {
 		endpoint, dir := location(w)
+		if !hosts[endpoint] {
+			continue
+		}
 		key := folderKey(endpoint, dir)
 		if key == current && tree.current != current {
 			tree.expanded[key] = true
@@ -406,8 +441,11 @@ func (d *Desktop) folderTree(g C) D {
 			}
 		}
 		rows = append(rows, d.folderRow(w, endpoint, dir, names[folderName(endpoint, dir)] > 1))
-		if w != nil && tree.expanded[key] && len(w.folders.entries) != 0 {
-			rows = d.folderEntryRows(rows, w)
+		if w != nil && tree.expanded[key] {
+			rows = d.backgroundRows(rows, w)
+			if len(w.folders.entries) != 0 {
+				rows = d.folderEntryRows(rows, w)
+			}
 		}
 		if tree.expanded[key] {
 			var items []sidebarItem
@@ -434,14 +472,16 @@ func (d *Desktop) folderTree(g C) D {
 			rows = append(rows, d.unboundSessionRow(w, running))
 		}
 	}
-	tree.current = current
-	if len(opened) == 0 {
-		rows = append(rows, inset(8, 6, d.label(d.tr("暂无打开的文件夹", "No folders open"), 13, d.color("sideBar.foreground", d.colors.Muted), false)))
+	if tree.filter.matches(d.endpoint) {
+		tree.current = current
+	}
+	if len(hosts) == 0 {
+		rows = append(rows, d.emptyWorkspaceFilter())
 	}
 	if len(recent) > 0 {
-		rows = append(rows, inset(8, 6, col(6, fixed(d.rule), fixed(row(6, fixed(d.treeLabel(d.tr("最近使用", "Recent"), section, true)), grow(d.treeLabel(d.connectionLabel(d.endpoint), section, false)))))))
+		rows = append(rows, inset(8, 6, col(6, fixed(d.rule), fixed(row(6, fixed(d.treeLabel(d.tr("最近使用", "Recent"), section, true)), grow(d.treeLabel(d.connectionLabel(historyHost), section, false)))))))
 		for _, dir := range recent {
-			rows = append(rows, d.recentRow(dir, names[folderName(d.endpoint, dir)] > 1))
+			rows = append(rows, d.recentRow(historyHost, dir, names[folderName(historyHost, dir)] > 1))
 		}
 	}
 	tree.folders.Axis = layout.Vertical
@@ -464,7 +504,48 @@ func (d *Desktop) folderTree(g C) D {
 		tree.menu.pointerAt = &at
 	}
 	tree.menu.draw(g, d)
+	tree.filter.menu.draw(g, d, tree.filter.items)
 	return dims
+}
+
+func (d *Desktop) backgroundRows(rows []W, w *workspaceSession) []W {
+	var tasks []*uiEntry
+	for _, e := range w.ui {
+		if e.background {
+			tasks = append(tasks, e)
+		}
+	}
+	if len(tasks) == 0 {
+		return rows
+	}
+	accent := d.listColors(false, false).accent
+	heading := d.treeLabel(d.tr("后台任务", "Background tasks"), accent, true)
+	count := d.treeLabel(strconv.Itoa(len(tasks)), accent, true)
+	rows = append(rows, inset(14, 4, row(4, grow(heading), fixed(count))))
+	for _, e := range tasks {
+		key := folderKey(w.endpoint, w.path) + ":" + e.key
+		current := func() bool {
+			return e.background && d.sessionFor(w.client, w.path) == w && findUI(w.ui, e.key) == e
+		}
+		resume := d.listButton("resume:"+key, d.tr("恢复 ", "Reopen ")+e.label(), false, func(c listText) W {
+			return inset(4, 4, row(4, fixed(glyph(collapseIcon, 15, c.muted)), grow(d.treeLabel(e.Title, c.normal, false))))
+		}, func() {
+			if current() {
+				d.focusSession(w)
+				if d.active == w {
+					d.openUI(e)
+				}
+			}
+		})
+		end := d.navButton("end:"+key, d.tr("结束 ", "End ")+e.label(), false,
+			inset(5, 4, d.treeLabel(d.tr("结束", "End"), d.colors.Danger, false)), func() {
+				if current() {
+					d.dismissUI(w, e)
+				}
+			})
+		rows = append(rows, inset(6, 0, row(3, grow(resume), fixed(end))))
+	}
+	return rows
 }
 
 func (d *Desktop) folderRow(w *workspaceSession, endpoint, dir string, duplicate bool) W {
@@ -486,7 +567,7 @@ func (d *Desktop) folderRow(w *workspaceSession, endpoint, dir string, duplicate
 	selectDir := d.navControl("folder:"+key, title, active, func(hot bool) W {
 		c := d.listColors(active, hot)
 		name := folderName(endpoint, dir)
-		if endpoint != "本机" {
+		if endpoint != "本机" && d.tree.filter.endpoint == "" {
 			name += " · " + d.connectionLabel(endpoint)
 		}
 		if duplicate {
@@ -551,11 +632,11 @@ func (d *Desktop) unboundSessionRow(w *workspaceSession, running bool) W {
 	return content
 }
 
-func (d *Desktop) recentRow(dir string, duplicate bool) W {
-	key := folderKey(d.endpoint, dir)
-	client := d.client
+func (d *Desktop) recentRow(endpoint, dir string, duplicate bool) W {
+	key := folderKey(endpoint, dir)
+	client := d.endpointClient(endpoint)
 	open := func() {
-		if client != nil && client == d.client && !d.busy && !d.disconnected {
+		if client != nil && client == d.endpointClient(endpoint) && !d.busy && (client == d.client || d.activateEndpoint(endpoint)) {
 			d.clearPicker()
 			d.revealWorkspace()
 			d.manage(link.Request{Op: "workspace.open", Path: dir})
@@ -563,16 +644,17 @@ func (d *Desktop) recentRow(dir string, duplicate bool) W {
 	}
 	reopen := d.listButton("recent:"+key, d.tr("重新打开 ", "Reopen ")+dir, false, func(c listText) W {
 		muted := c.muted
-		name := d.singleLine(folderName(d.endpoint, dir), muted)
+		name := d.singleLine(folderName(endpoint, dir), muted)
 		if duplicate {
-			name = col(2, fixed(name), fixed(d.singleLine(folderParent(d.endpoint, dir), muted)))
+			name = col(2, fixed(name), fixed(d.singleLine(folderParent(endpoint, dir), muted)))
 		}
 		return inset(6, 8, row(6, fixed(glyph(historyIcon, 15, muted)), grow(name)))
 	}, open)
 	more := d.button("layout:recent-actions:" + key)
 	return d.menuRow(nil, more, dir, nil, reopen, func(g C) []contextAction {
-		forget := func() { d.manage(link.Request{Op: "workspace.forget", Path: dir}) }
-		if client == nil || client != d.client || d.busy || d.disconnected {
+		e := d.connectionFor(client)
+		forget := func() { d.startManagement(e.selected, link.Request{Op: "workspace.forget", Path: dir}, false) }
+		if e == nil || client != d.endpointClient(endpoint) || d.busy || d.disconnected {
 			open, forget = nil, nil
 		}
 		return []contextAction{

@@ -273,22 +273,13 @@ func TestHostCallInterrupted(t *testing.T) {
 	}
 }
 
-func TestRepositoryDeadline(t *testing.T) {
-	for _, tc := range []struct {
-		op, path string
-		want     time.Duration
-	}{
-		{"install", "https://example.invalid/plugin", 2 * time.Minute},
-		{"update", "unsupported://example.invalid/plugin", 2 * time.Minute},
-		{"update", "git+ssh://example.invalid/plugin", 2 * time.Minute},
-		{"install", "/tmp/plugin", 15 * time.Second},
-		{"install", "/tmp/pkg://plugin", 15 * time.Second},
-		{"update", "~/pkg://plugin", 15 * time.Second},
-		{"install", "local/pkg://plugin", 15 * time.Second},
-		{"workspace.open", "https://example.invalid/plugin", 15 * time.Second},
-	} {
-		if got := requestTimeout(Request{Op: tc.op, Path: tc.path}); got != tc.want {
-			t.Fatalf("%s %s: got %s, want %s", tc.op, tc.path, got, tc.want)
+func TestRejectPathInstall(t *testing.T) {
+	client, _ := fakeCore(t)
+	for _, op := range []string{"install", "update"} {
+		for _, path := range []string{"/tmp/plugin", "https://example.invalid/plugin.git"} {
+			if _, err := client.Update(t.Context(), Request{Op: op, ID: "demo", Path: path}); err == nil || !strings.Contains(err.Error(), "UpdateArchive") {
+				t.Fatalf("%s %s: %v", op, path, err)
+			}
 		}
 	}
 }

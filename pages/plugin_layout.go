@@ -12,7 +12,7 @@ import (
 )
 
 type uiBars struct {
-	tabs, right, bottom, status, toolbar uiBar
+	tabs, shells, left, right, bottom, status, toolbar uiBar
 }
 
 type uiBar struct {
@@ -43,7 +43,7 @@ func (d *Desktop) uiStrip(bar *uiBar, entries []*uiEntry, selected string) W {
 			list.ScrollTo(index)
 		}
 		view := d.themedList(list)
-		if bar == &d.uiBars.tabs {
+		if bar == &d.uiBars.tabs || bar == &d.uiBars.shells {
 			view.AnchorStrategy = material.Overlay
 		}
 		view.Track.MinorPadding, view.Indicator.MinorWidth = 1, 3
@@ -79,6 +79,9 @@ func (d *Desktop) panelStrip(bar *uiBar, entries []*uiEntry, selected string) W 
 			return strip(g)
 		}
 		region := entries[0].region
+		if bar == &d.uiBars.shells {
+			region = "shell"
+		}
 		step := func(delta int, id, title string, icon *widget.Icon) W {
 			return d.navButton(string(region)+id, title, false, inset(3, 5, glyph(icon, 16, d.colors.Muted)), func() {
 				i := -1
@@ -115,21 +118,26 @@ func (d *Desktop) tabColors(region UIRegion, selected bool, fg color.NRGBA) (col
 func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
 	caption := e.Title
 	switch {
+	case e.key == terminalTabKey:
+		caption = d.tr("终端", "Terminal")
 	case e.pinnedFiles() && e.Title == "文件":
 		caption = d.tr("文件", "Files")
 	case e.owner == "acp" && e.ID == "chat-right" && e.Title == "AI 对话":
 		caption = d.tr("AI 对话", "AI chat")
 	}
 	title := caption
+	var custom string
 	if e.scope != "" {
 		title = e.owner + " · " + caption
+		custom = d.pluginIcon(d.active, e.owner)
 	}
 	id := "ui:" + e.key
 	activate := func() { d.activateUI(e) }
 	switch e.region {
 	case UISidebar:
 		return d.listButton(id, title, selected, func(c listText) W {
-			return inset(10, 8, row(9, fixed(glyph(toolIcons["apla.plugins"], 16, c.normal)), grow(d.singleLine(title, c.normal))))
+			icon := d.pluginIcons.widget(custom, 16, glyph(toolIcons["apla.plugins"], 16, c.normal))
+			return inset(10, 8, row(9, fixed(icon), grow(d.singleLine(title, c.normal))))
 		}, activate)
 	case UIStatus:
 		return d.navControl(id, title, selected, func(hot bool) W {
@@ -155,11 +163,33 @@ func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
 		label = d.singleLine(caption, fg)
 	}
 	switch e.region {
-	case UITab:
-		if e.page != nil && e.page.registration.Kind == "editor" {
-			label = row(5, fixed(glyph(treeFileIcon, 15, fg)), fixed(d.singleLine(caption, fg)))
+	case UITab, UILeft, UIRight:
+		switch {
+		case e.shellTab():
+			label = d.shellLabel(e, selected, fg)
+		case e.pinnedFiles(), e.key == terminalTabKey:
+			icon := shellGlyph(fg)
+			if e.pinnedFiles() {
+				icon = d.pluginIcons.widget(custom, 16, glyph(treeFileIcon, 16, fg))
+			}
+			text := d.label(caption, 14, fg, false)
+			label = row(6, fixed(icon), fixed(func(g C) D { return layout.Inset{Top: 4}.Layout(g, text) }))
+		default:
+			var fallback W
+			if e.page != nil && e.page.registration.Kind == "editor" {
+				fallback = glyph(treeFileIcon, 15, fg)
+				label = d.singleLine(caption, fg)
+			}
+			if icon := d.pluginIcons.widget(custom, 15, fallback); icon != nil {
+				label = row(5, fixed(icon), fixed(label))
+			}
 		}
-		label = inset(9, 5, label)
+		if e.region == UITab {
+			content := inset(10, 3, label)
+			label = func(g C) D { return layout.Center.Layout(g, content) }
+		} else {
+			label = inset(9, 5, label)
+		}
 	case UIBottom:
 		icon := collapseIcon
 		if selected {
@@ -170,15 +200,20 @@ func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
 		label = inset(9, 5, label)
 	}
 	button := d.navButton(id, title, selected, label, activate)
-	if !e.pinnedFiles() {
+	pinned := e.pinnedFiles() || e.key == terminalTabKey
+	if !pinned && (!e.shellTab() || selected) {
 		selectTab := button
-		closeTab := d.navButton("ui-close:"+e.key, d.tr("关闭 ", "Close ")+title, false, inset(4, 5, glyph(closeIcon, 14, fg)), func() { d.closeUI(e) })
+		action := d.tr("关闭 ", "Close ")
+		if e.canBackground() {
+			action = d.tr("转入后台 ", "Move to background ")
+		}
+		closeTab := d.navButton("ui-close:"+e.key, action+title, false, inset(4, 5, glyph(closeIcon, 14, fg)), func() { d.closeUI(e) })
 		button = row(0, fixed(func(g C) D {
 			g.Constraints.Max.X = max(0, min(g.Dp(200), g.Constraints.Max.X)-g.Dp(22))
 			return selectTab(g)
 		}), fixed(closeTab))
 	}
-	if selected && !e.pinnedFiles() {
+	if selected && !pinned && !e.shellTab() {
 		tab := button
 		button = func(g C) D {
 			dim := tab(g)
@@ -215,6 +250,13 @@ func (d *Desktop) uiPane(region UIRegion, entries []*uiEntry) W {
 		selected = active.key
 		d.rightPanel = selected
 	}
+	var shells []*uiEntry
+	if region == UITab {
+		entries, shells = d.centerTabs(entries)
+		if active.shellTab() && len(shells) > 0 {
+			selected = terminalTabKey
+		}
+	}
 	strip := d.panelStrip(bar, entries, selected)
 	draw := d.page("apla.workspace").Draw
 	if active != nil {
@@ -232,27 +274,15 @@ func (d *Desktop) uiPane(region UIRegion, entries []*uiEntry) W {
 	}
 	if region == UITab {
 		tabs := strip
-		strip = box(d.color("editorGroupHeader.tabsBackground", d.colors.Surface), 0, func(g C) D {
-			h := min(g.Constraints.Max.Y, max(g.Dp(30), g.Sp(30)))
+		strip = box(d.color("editorGroupHeader.tabsBackground", d.colors.Background), 0, func(g C) D {
+			h := min(g.Constraints.Max.Y, max(g.Dp(34), g.Sp(30)))
 			g.Constraints.Min.Y, g.Constraints.Max.Y = h, h
 			return d.workspaceHeader(g, tabs, active)
 		})
-		stack := col(0, fixed(strip), grow(body))
-		if len(entries) == 1 && active.pinnedFiles() && active.page.editor != nil && len(d.uiItems(UIToolbar)) == 0 {
-			p := active.page.editor
-			return func(g C) D {
-				// A single pinned Files tab has no siblings to switch to. The
-				// editor or tree toolbar can host the pane controls directly.
-				if g.Constraints.Max.X >= g.Dp(480) && p.discard == nil &&
-					(p.active != nil || p.tree.root != nil && p.tree.mode == "") {
-					p.inlineHeader = active
-					defer func() { p.inlineHeader = nil }()
-					return body(g)
-				}
-				return stack(g)
-			}
+		if selected == terminalTabKey {
+			return col(0, fixed(strip), fixed(d.rule), grow(d.terminalPane(shells, active, body)))
 		}
-		return stack
+		return col(0, fixed(strip), fixed(d.rule), grow(body))
 	}
 	strip = box(d.color("panel.background", d.colors.Surface), 0, inset(7, 3, strip))
 	return col(0, fixed(strip), fixed(d.rule), grow(body))

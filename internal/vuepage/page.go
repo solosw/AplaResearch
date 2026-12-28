@@ -21,7 +21,7 @@ import (
 // Vue's global build compiles templates using new Function. Inline scripts,
 // external dependencies, workers and framing remain disabled.
 const policy = "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'self'; " +
-	"style-src 'unsafe-inline'; img-src data:; worker-src 'none'; base-uri 'none'; " +
+	"style-src 'unsafe-inline'; font-src 'self'; img-src data:; worker-src 'none'; base-uri 'none'; " +
 	"form-action 'none'; frame-ancestors 'none'; sandbox allow-scripts allow-same-origin"
 
 const maxBytes = 1 << 20
@@ -40,9 +40,11 @@ var (
 
 // Page owns a single listener. Its URL is valid until Close.
 type Page struct {
-	url   string
-	theme *themeFeed
-	close func()
+	url    string
+	theme  *themeFeed
+	drag   *dragFeed
+	leases *pageLeases
+	close  func()
 }
 
 // URL returns the page's absolute URL including its random path and trailing slash.
@@ -92,7 +94,9 @@ func Open(source string, methods []string, call func(context.Context, string, js
 	h := &handler{
 		host: listener.Addr().String(), path: "/" + rand.Text() + "/",
 		source: source, allowed: allowed, call: call, slots: make(chan struct{}, 8),
-		theme: themeFeed{current: defaultTheme, changed: make(chan struct{})},
+		theme:  themeFeed{current: defaultTheme, changed: make(chan struct{})},
+		drag:   dragFeed{key: rand.Text()},
+		leases: pageLeases{ctx: ctx, active: make(map[string]context.CancelFunc)},
 	}
 	srv := &http.Server{
 		Handler: h, BaseContext: func(net.Listener) context.Context { return ctx },
@@ -101,10 +105,13 @@ func Open(source string, methods []string, call func(context.Context, string, js
 	}
 	go srv.Serve(listener)
 	return &Page{
-		url:   "http://" + h.host + h.path,
-		theme: &h.theme,
+		url:    "http://" + h.host + h.path,
+		theme:  &h.theme,
+		drag:   &h.drag,
+		leases: &h.leases,
 		close: sync.OnceFunc(func() {
 			cancel()
+			h.drag.disconnect(nil)
 			listener.Close()
 			go srv.Close()
 		}),
@@ -117,6 +124,8 @@ type handler struct {
 	call               func(context.Context, string, json.RawMessage) (json.RawMessage, error)
 	slots              chan struct{}
 	theme              themeFeed
+	drag               dragFeed
+	leases             pageLeases
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -140,12 +149,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origins := r.Header.Values("Origin")
 	site := r.Header.Get("Sec-Fetch-Site")
 	validOrigin := len(origins) == 1 && origins[0] == "http://"+h.host
-	if (len(origins) != 0 || file == "call") && !validOrigin ||
+	rpc := file == "call" || file == "lease"
+	if (len(origins) != 0 || rpc) && !validOrigin ||
 		site != "" && site != "none" && site != "same-origin" {
 		fail(w, http.StatusForbidden, "页面来源无效")
 		return
 	}
-	if file == "call" {
+	if rpc {
 		// Bound the browser's wait even if the plugin is slow to acknowledge
 		// cancellation. Its slot stays occupied until the callback returns.
 		http.TimeoutHandler(http.HandlerFunc(h.invoke), 10*time.Second, `{"error":"插件调用超时"}`).ServeHTTP(w, r)
@@ -157,12 +167,17 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	headers.Set("Content-Type", "text/javascript; charset=utf-8")
 	switch file {
-	case "":
+	case "", "embed-" + h.drag.key:
 		headers.Set("Content-Type", "text/html; charset=utf-8")
 		theme, _ := h.theme.snapshot()
-		io.WriteString(w, strings.NewReplacer("$themeKind", theme.kind, "$themeCSS", theme.css).Replace(index))
+		region := h.drag.regionName()
+		io.WriteString(w, strings.NewReplacer("$themeKind", theme.kind, "$themeCSS", theme.css, "$dragRegion", region).Replace(index))
 	case "theme":
-		h.theme.stream(w, r)
+		h.theme.stream(w, r, nil)
+	case "theme-" + h.drag.key:
+		events := h.drag.connect(r.Context())
+		defer h.drag.disconnect(events)
+		h.theme.stream(w, r, events)
 	case "vue.js":
 		io.WriteString(w, "/*\n"+license+"*/\n")
 		io.WriteString(w, vue)
@@ -171,6 +186,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "page.js":
 		io.WriteString(w, h.source)
 	default:
+		if font, ok := bundledFonts[file]; ok {
+			headers.Set("Content-Type", "font/ttf")
+			w.Write(font)
+			return
+		}
 		fail(w, http.StatusNotFound, "资源不存在")
 	}
 }
@@ -195,6 +215,14 @@ func (h *handler) invoke(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		fail(w, http.StatusRequestEntityTooLarge, "请求超过 1 MiB")
+		return
+	}
+	if r.RequestURI == h.path+"lease" {
+		if err != nil || len(body) > 8192 || !utf8.Valid(body) {
+			fail(w, http.StatusBadRequest, "无效的保活请求")
+			return
+		}
+		h.lease(w, body)
 		return
 	}
 	var req struct {

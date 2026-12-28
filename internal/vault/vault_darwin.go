@@ -7,8 +7,8 @@ package vault
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 
-// Restrict migration to entries in the default file-based keychain.
-static OSStatus sshQuery(_GoString_ account, CFMutableDictionaryRef *out) {
+// Keep automatic logins separate from legacy migration in the local keychain.
+static OSStatus sshQuery(_GoString_ account, int automatic, CFMutableDictionaryRef *out) {
     SecKeychainRef keychain = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -35,7 +35,7 @@ static OSStatus sshQuery(_GoString_ account, CFMutableDictionaryRef *out) {
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (query) {
         CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
-        CFDictionarySetValue(query, kSecAttrService, CFSTR("app.aplaresearch.desktop.ssh"));
+        CFDictionarySetValue(query, kSecAttrService, automatic ? CFSTR("app.aplaresearch.desktop.ssh.auto") : CFSTR("app.aplaresearch.desktop.ssh"));
         CFDictionarySetValue(query, kSecAttrAccount, name);
         CFDictionarySetValue(query, kSecMatchSearchList, list);
     }
@@ -45,9 +45,9 @@ static OSStatus sshQuery(_GoString_ account, CFMutableDictionaryRef *out) {
     return query ? errSecSuccess : errSecAllocate;
 }
 
-static OSStatus sshGet(_GoString_ account, CFDataRef *data) {
+static OSStatus sshGet(_GoString_ account, int automatic, CFDataRef *data) {
     CFMutableDictionaryRef query;
-    OSStatus status = sshQuery(account, &query);
+    OSStatus status = sshQuery(account, automatic, &query);
     if (status != errSecSuccess) return status;
     CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
     CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
@@ -59,6 +59,32 @@ static OSStatus sshGet(_GoString_ account, CFDataRef *data) {
     }
     if (status == errSecSuccess) *data = (CFDataRef)result;
     else if (result) CFRelease(result);
+    return status;
+}
+// Each write uses a fresh account. Never overwrite an item referenced by another window.
+static OSStatus sshAdd(_GoString_ account, const UInt8 *bytes, CFIndex length) {
+    CFMutableDictionaryRef query;
+    OSStatus status = sshQuery(account, 1, &query);
+    if (status != errSecSuccess) return status;
+    CFArrayRef list = CFDictionaryGetValue(query, kSecMatchSearchList);
+    CFDictionarySetValue(query, kSecUseKeychain, CFArrayGetValueAtIndex(list, 0));
+    CFDictionaryRemoveValue(query, kSecMatchSearchList);
+    CFDataRef data = CFDataCreate(NULL, bytes, length);
+    if (data) {
+        CFDictionarySetValue(query, kSecValueData, data);
+        status = SecItemAdd(query, NULL);
+        CFRelease(data);
+    } else status = errSecAllocate;
+    CFRelease(query);
+    return status;
+}
+
+static OSStatus sshDelete(_GoString_ account) {
+    CFMutableDictionaryRef query;
+    OSStatus status = sshQuery(account, 1, &query);
+    if (status != errSecSuccess) return status;
+    status = SecItemDelete(query);
+    CFRelease(query);
     return status;
 }
 */
@@ -84,11 +110,26 @@ func statusError(status C.OSStatus) error {
 }
 
 func get(account string) (string, error) {
+	value, err := keychainRead(account, 0)
+	defer clear(value)
+	return string(value), err
+}
+
+func keychainRead(account string, automatic C.int) ([]byte, error) {
 	var data C.CFDataRef
-	if err := statusError(C.sshGet(account, &data)); err != nil {
-		return "", err
+	if err := statusError(C.sshGet(account, automatic, &data)); err != nil {
+		return nil, err
 	}
 	defer C.CFRelease(C.CFTypeRef(data))
-	bytes := unsafe.Slice((*byte)(unsafe.Pointer(C.CFDataGetBytePtr(data))), C.CFDataGetLength(data))
-	return string(bytes), nil
+	return C.GoBytes(unsafe.Pointer(C.CFDataGetBytePtr(data)), C.int(C.CFDataGetLength(data))), nil
 }
+
+const DeviceAvailable = true
+
+func DeviceGet(account string) ([]byte, error) { return keychainRead(account, 1) }
+
+func DevicePut(account string, value []byte) error {
+	return statusError(C.sshAdd(account, (*C.UInt8)(unsafe.Pointer(unsafe.SliceData(value))), C.CFIndex(len(value))))
+}
+
+func DeviceDelete(account string) error { return statusError(C.sshDelete(account)) }

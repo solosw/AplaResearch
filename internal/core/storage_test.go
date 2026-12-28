@@ -5,10 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +12,7 @@ import (
 
 	"aplaresearch/internal/link"
 	"aplaresearch/internal/store"
+	"aplaresearch/internal/testplugin"
 )
 
 func setTestHome(t *testing.T, home string) {
@@ -65,33 +62,9 @@ func startStorageCore(t *testing.T) (*link.Client, func()) {
 }
 
 func TestStorageDemo(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds the system plugin")
-	}
-	home := storageHome(t)
+	storageHome(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-
-	pkg := t.TempDir()
-	entry := "bin/" + store.Platform + "/system"
-	if runtime.GOOS == "windows" {
-		entry += ".exe"
-	}
-	build := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-o", filepath.Join(pkg, entry), "../../plugins/system")
-	build.Env = []string{"HOME=" + home, "USERPROFILE=" + home, "GOCACHE=" + filepath.Join(home, "go-build"),
-		"GOENV=off", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "CGO_ENABLED=0"}
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build system: %v: %s", err, out)
-	}
-	data, err := os.ReadFile("../../plugins/system/plugin.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var manifest map[string]any
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	manifest["entries"] = map[string]string{store.Platform: entry}
 
 	client, stop := startStorageCore(t)
 	update := func(req link.Request) {
@@ -103,15 +76,11 @@ func TestStorageDemo(t *testing.T) {
 	}
 	// Install the same executable twice so only the core knows which ID is calling.
 	for _, id := range []string{"system", "other"} {
-		manifest["id"] = id
-		data, err := json.Marshal(manifest)
-		if err != nil {
-			t.Fatal(err)
+		pkg := t.TempDir()
+		testplugin.WriteSystem(t, pkg, id)
+		if snap, err := client.UpdateArchive(ctx, link.Request{Op: "install", ID: id}, testplugin.Archive(t, pkg)); err != nil || snap.Warning != "" {
+			t.Fatalf("install %s: %+v %v", id, snap, err)
 		}
-		if err := os.WriteFile(filepath.Join(pkg, "plugin.json"), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		update(link.Request{Op: "install", Path: pkg})
 		update(link.Request{Op: "enable", ID: id, Enabled: true})
 	}
 

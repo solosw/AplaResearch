@@ -114,8 +114,20 @@ func (d *Desktop) callHost(ctx context.Context, client *link.Client, pluginID, m
 	}
 }
 
-func (d *Desktop) processHostCalls() {
-	// Leave new arrivals for the next frame. A canceled caller cannot block the UI.
+// ProcessHostCalls drains callbacks on the window event loop. Gio may wake an
+// inactive window without a FrameEvent, so callbacks cannot depend on Layout.
+func (d *Desktop) ProcessHostCalls() {
+	for _, w := range d.sessions {
+		select {
+		case err := <-w.terminal.opening:
+			w.terminal.opening = nil
+			if err != nil && w.ctx.Err() == nil {
+				d.notify(w.path+" · "+err.Error(), true)
+			}
+		default:
+		}
+	}
+	// Leave new arrivals for the next event. A canceled caller cannot block the UI.
 	for range len(d.hostCalls) {
 		call := <-d.hostCalls
 		result, err := d.dispatchHost(call)

@@ -47,7 +47,26 @@ func main() {
 	case "noop":
 	case "fail":
 		os.Exit(1)
-	case "test", "ok", "where", "info", "inspect":
+	case "resident":
+		out := json.NewEncoder(os.Stdout)
+		for in.Scan() {
+			var req struct {
+				ID     int
+				Method string
+			}
+			if json.Unmarshal(in.Bytes(), &req) != nil {
+				os.Exit(14)
+			}
+			var result any = map[string]any{"pid": os.Getpid(), "workspace": workspace, "sequence": req.ID}
+			switch req.Method {
+			case "plugin.initialize":
+				result = map[string]any{"methods": []string{"probe", "probe.poll", "crash"}}
+			case "crash":
+				os.Exit(42)
+			}
+			out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+	case "test", "ok", "where", "info", "inspect", "system":
 		if name == "test" {
 			if os.Getenv("APLA_TEST_SECRET") != "" {
 				os.Exit(9)
@@ -65,7 +84,11 @@ func rpc(in *bufio.Scanner, name, workspace string) {
 	if !in.Scan() {
 		return
 	}
-	out.Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"methods": []string{name}}})
+	methods := []string{name}
+	if name == "system" {
+		methods = []string{"info", "hostInfo", "storageDemo", "sidebar.items", "sidebar.activate", "folderDemo", "uiDemo"}
+	}
+	out.Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"methods": methods}})
 	if !in.Scan() {
 		return
 	}
@@ -78,6 +101,13 @@ func rpc(in *bufio.Scanner, name, workspace string) {
 	}
 	var result any = 42
 	switch name {
+	case "system":
+		var failure map[string]any
+		result, failure = system(in.Bytes(), workspace, call)
+		if failure != nil {
+			out.Encode(map[string]any{"jsonrpc": "2.0", "id": 2, "error": failure})
+			return
+		}
 	case "info":
 		result = []json.RawMessage{call(11, "workspace.current", `{"id":"other"}`), call(12, "workspace.current", "{}")}
 	case "where":

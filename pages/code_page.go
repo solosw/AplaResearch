@@ -31,18 +31,20 @@ type codePage struct {
 	tree                   fileTree
 	tabs                   widget.List
 	tabWidth               int
-	inlineHeader           *uiEntry
 	editMenu               contextMenu
 	docs                   []*codeDocument
 	active, discard        *codeDocument
 	busy, mutating, hidden bool
 	completed              chan func()
+	dropped                []string
 }
 
 type codeDocument struct {
 	name, language, saved, revision string
 	ed                              *gvcode.Editor
-	dirty, focus, wrap              bool
+	dirty, focus, wrap, preview     bool
+	edited                          bool
+	restore                         *editorPosition
 	saveAt                          time.Time
 	saving                          chan func()
 	saveError                       string
@@ -76,12 +78,34 @@ func (d *Desktop) codePages(yield func(*codePage) bool) {
 	}
 }
 
+func (p *codePage) onDrag(e DragEvent) bool {
+	if p.discard != nil || p.page.closing {
+		return false
+	}
+	if e.Phase == "drop" {
+		before := len(p.dropped)
+		for _, item := range e.Items {
+			if item.Kind == "file" {
+				p.dropped = append(p.dropped, item.Path)
+			}
+		}
+		if len(p.dropped) == before {
+			p.d.notify(p.d.tr("请拖入文件以打开编辑器", "Drop files to open them in the editor"), false)
+		}
+	}
+	return true
+}
+
 func (d *Desktop) pollCodePages(g C) {
 	for p := range d.codePages {
 		select {
 		case complete := <-p.completed:
 			complete()
 		default:
+		}
+		for !p.busy && len(p.dropped) > 0 {
+			p.openFile(p.dropped[0], 0, 0)
+			p.dropped = p.dropped[1:]
 		}
 		// A save can close its own tab.
 		for _, doc := range slices.Backward(p.docs) {
@@ -157,8 +181,36 @@ func (p *codePage) activePath() string {
 	return ""
 }
 
+type editorPosition struct {
+	start, end int
+	scroll     image.Point
+}
+
+// gvcode holds positions and glyphs for the entire file. Only discard the
+// view of a never-edited document: even saved edits can have undo history.
+func (p *codePage) suspendEditor() {
+	doc := p.active
+	if doc == nil || doc.edited || doc.restore != nil || doc.dirty || doc.saving != nil || len(doc.saved) < largeDocument || doc.ed.Text() != doc.saved {
+		return
+	}
+	start, end := doc.ed.Selection()
+	doc.restore = &editorPosition{start, end, doc.ed.TextView().ScrollOff()}
+	doc.ed = newCodeEditor(p.d, doc.name, doc.ed.PrepareForSave(doc.saved))
+	doc.ed.WithOptions(gvcode.WrapLine(doc.wrap))
+	doc.pending = true
+}
+
 func (p *codePage) selectDoc(doc *codeDocument, line, column int) {
 	p.editMenu.close()
+	if p.active != doc {
+		p.suspendEditor()
+	}
+	if p.active != doc || line > 0 {
+		p.closePreview()
+	}
+	if line > 0 {
+		doc.preview = false
+	}
 	p.active, p.discard = doc, nil
 	doc.focus, doc.line, doc.column = true, line, column
 	p.tabs.ScrollTo(slices.Index(p.docs, doc))
@@ -193,6 +245,7 @@ func (p *codePage) openFile(name string, line, column int) {
 }
 
 func (doc *codeDocument) changed() {
+	doc.edited = true
 	doc.dirty = doc.saving != nil || doc.ed.Text() != doc.saved
 	doc.pending, doc.closeAfterSave = true, false
 	doc.saveAt = time.Time{}
@@ -320,6 +373,7 @@ func (p *codePage) removeDoc(doc *codeDocument) {
 	}
 	if p.active == doc {
 		p.editMenu.close()
+		p.closePreview()
 		p.active = nil
 		if len(p.docs) > 0 {
 			p.selectDoc(p.docs[min(i, len(p.docs)-1)], 0, 0)
@@ -351,6 +405,12 @@ func (p *codePage) renamed(from, to string) {
 	for _, doc := range p.docs {
 		if underFile(doc.name, from) {
 			doc.name = to + strings.TrimPrefix(doc.name, from)
+			if doc.preview && !markdownFile(doc.name) {
+				if p.active == doc {
+					p.closePreview()
+				}
+				doc.preview = false
+			}
 			if lang := codeLanguage(doc.name); lang != doc.language {
 				doc.language = lang
 				doc.ed = newCodeEditor(p.d, doc.name, doc.ed.PrepareForSave(doc.saved))
@@ -560,6 +620,19 @@ func (p *codePage) keys(g C, doc *codeDocument) {
 	}
 }
 
+func (doc *codeDocument) updateEditor(g C) {
+	for {
+		ev, ok := doc.ed.Update(g)
+		if !ok {
+			break
+		}
+		if _, ok := ev.(gvcode.ChangeEvent); ok {
+			doc.changed()
+			g.Execute(op.InvalidateCmd{})
+		}
+	}
+}
+
 func (p *codePage) editor(g C) D {
 	d, doc := p.d, p.active
 	if doc == nil {
@@ -570,8 +643,21 @@ func (p *codePage) editor(g C) D {
 	if g.Constraints.Max.X < g.Dp(65) || g.Constraints.Max.Y < g.Dp(24) {
 		return D{Size: g.Constraints.Max}
 	}
+	if doc.preview {
+		doc.focus = false
+		return p.drawMarkdown(g, doc)
+	}
 	if ed.ReadOnly() != p.mutating {
 		ed.WithOptions(gvcode.ReadOnlyMode(p.mutating))
+	}
+	position := doc.restore
+	if position != nil || doc.focus && len(doc.saved) >= largeDocument {
+		v := ed.TextView()
+		v.Layout(g, d.Theme.Shaper)
+		if position != nil {
+			v.SetCaret(position.start, position.end)
+			doc.restore = nil
+		}
 	}
 	if doc.focus {
 		g.Execute(key.FocusCmd{Tag: ed})
@@ -585,16 +671,7 @@ func (p *codePage) editor(g C) D {
 		}
 	}
 	p.keys(g, doc)
-	for {
-		ev, ok := ed.Update(g)
-		if !ok {
-			break
-		}
-		if _, ok := ev.(gvcode.ChangeEvent); ok {
-			doc.changed()
-			g.Execute(op.InvalidateCmd{})
-		}
-	}
+	doc.updateEditor(g)
 	doc.highlightCode(d)
 	// gvcode 0.8.2 resets the caret's half-width to 1dp on every Update.
 	// Input has already been consumed above. Suppress just its drawing pass
@@ -604,6 +681,14 @@ func (p *codePage) editor(g C) D {
 		ed.WithOptions(gvcode.ReadOnlyMode(true))
 	}
 	dims := ed.Layout(g, d.Theme.Shaper)
+	// SetText scrolls to the caret on its first frame. Restore a viewport
+	// scrolled away from the selection only after that initial adjustment.
+	if position != nil && doc.line == 0 {
+		v := ed.TextView()
+		delta := position.scroll.Sub(v.ScrollOff())
+		v.ScrollRel(delta.X, delta.Y)
+		g.Execute(op.InvalidateCmd{})
+	}
 	if caret {
 		ed.WithOptions(gvcode.ReadOnlyMode(false))
 		if ed.SelectionLen() == 0 {
@@ -628,25 +713,29 @@ func (p *codePage) editor(g C) D {
 	return dims
 }
 
-// Keep the tree and document tabs on the same baseline as the pane controls.
-func (p *codePage) fileHeader(g C, content W, controls bool) D {
+// Keep the tree and document tabs on the same baseline.
+func fileHeader(g C, content W) D {
 	h := min(g.Constraints.Max.Y, max(g.Dp(32), g.Sp(19)+g.Dp(10)))
 	g.Constraints.Min.Y, g.Constraints.Max.Y = h, h
-	if controls && p.inlineHeader != nil {
-		return p.d.workspaceHeader(g, content, p.inlineHeader)
-	}
 	return content(g)
 }
 
 func (p *codePage) tools(g C) D {
 	d := p.d
-	return p.fileHeader(g, func(g C) D {
+	return fileHeader(g, func(g C) D {
 		menu := d.fileMenuButton(p.prefix+"edit:menu", d.tr("编辑器菜单", "Editor menu"), true, p.editMenu.visible, func() {
 			p.tree.menu.close()
 			p.editMenu.openAt(g, image.Pt(g.Constraints.Max.X, 0))
 		})
-		return row(2, grow(p.tabBar), fixed(inset(3, 2, menu)))(g)
-	}, true)
+		parts := []layout.FlexChild{grow(p.tabBar)}
+		if doc := p.active; doc != nil && markdownFile(doc.name) {
+			parts = append(parts, fixed(p.markdownButton(doc)))
+		}
+		if p.active == nil || !p.active.preview {
+			parts = append(parts, fixed(inset(3, 2, menu)))
+		}
+		return row(2, parts...)(g)
+	})
 }
 
 func (p *codePage) draw(g C) D {
@@ -665,7 +754,7 @@ func (p *codePage) draw(g C) D {
 		p.applyFilePreferences(p.active)
 		pane := func(g C) D {
 			parts := []layout.FlexChild{fixed(p.tools), fixed(d.rule)}
-			if doc := p.active; doc != nil && doc.find.mode != "" {
+			if doc := p.active; doc != nil && !doc.preview && doc.find.mode != "" {
 				parts = append(parts, fixed(func(g C) D { return doc.find.draw(g, d, doc.ed, p.prefix, doc.changed) }))
 			}
 			parts = append(parts, grow(p.editor))
@@ -719,6 +808,9 @@ func (p *codePage) draw(g C) D {
 			location := fmt.Sprintf("%d:%d", line+1, column+1)
 			if g.Constraints.Max.X >= g.Sp(220) {
 				location += "    " + doc.language + "    " + ending
+			}
+			if doc.preview {
+				location = d.tr("Markdown 预览", "Markdown preview")
 			}
 			return row(12, grow(d.treeLabel(doc.name, fg, false)), fixed(d.treeLabel(location, fg, false)))(g)
 		}

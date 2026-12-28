@@ -1,6 +1,7 @@
 package link
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -67,6 +68,19 @@ func (c *Client) UpdateArchive(ctx context.Context, req Request, zipPath string)
 	if !os.SameFile(info, opened) || opened.Size() != info.Size() {
 		return nil, errors.New("ZIP 文件已更改，请重新选择")
 	}
+	return c.uploadArchive(ctx, header, f)
+}
+
+// UpdateArchiveData sends the exact bytes verified against a local drop preview.
+func (c *Client) UpdateArchiveData(ctx context.Context, req Request, data []byte) (*Snapshot, error) {
+	header := Request{Version: Version, Op: ArchiveOp, Method: req.Op, ID: req.ID, ArchiveVersion: req.ArchiveVersion, ArchiveSize: int64(len(data))}
+	if err := header.ValidateArchive(); err != nil {
+		return nil, err
+	}
+	return c.uploadArchive(ctx, header, bytes.NewReader(data))
+}
+
+func (c *Client) uploadArchive(ctx context.Context, header Request, f io.Reader) (*Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, ArchiveTimeout)
 	defer cancel()
 	// Opening a yamux stream can itself block on the transport before we

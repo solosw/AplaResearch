@@ -19,6 +19,7 @@ type UIRegion string
 
 const (
 	UISidebar  UIRegion = "sidebar"
+	UILeft     UIRegion = "left"
 	UIToolbar  UIRegion = "toolbar"
 	UITab      UIRegion = "tab"
 	UIRight    UIRegion = "right"
@@ -30,13 +31,14 @@ const (
 // UIItem is a view, a button pointing at a view, or a settings section.
 // Only built-in Go plugins supply native callbacks. Vue pages register separately.
 type UIItem struct {
-	ID      string              `json:"id"`
-	Title   string              `json:"title"`
-	Text    string              `json:"text,omitempty"`
-	Target  string              `json:"target,omitempty"`
-	Fields  []SettingField      `json:"fields,omitempty"`
-	Draw    func(C, *Desktop) D `json:"-"`
-	OnClick func(*Desktop)      `json:"-"`
+	ID      string               `json:"id"`
+	Title   string               `json:"title"`
+	Text    string               `json:"text,omitempty"`
+	Target  string               `json:"target,omitempty"`
+	Fields  []SettingField       `json:"fields,omitempty"`
+	Draw    func(C, *Desktop) D  `json:"-"`
+	OnClick func(*Desktop)       `json:"-"`
+	OnDrag  func(DragEvent) bool `json:"-"`
 }
 
 type uiEntry struct {
@@ -44,6 +46,7 @@ type uiEntry struct {
 	region            UIRegion
 	key, owner, scope string
 	closed, selected  bool
+	background        bool // Hidden from the tab strip, with the page and its worker still mounted.
 	page              *pluginPage
 	settingsLanguage  string
 	form              settingForm
@@ -60,6 +63,12 @@ func (e *uiEntry) label() string {
 
 func (e *uiEntry) pinnedFiles() bool {
 	return e != nil && e.owner == "files" && e.ID == "files" && e.page != nil && e.page.registration.Kind == "editor"
+}
+
+func (e *uiEntry) canBackground() bool {
+	return (e.owner == "acp" || e.owner == "terminal") && e.scope != "" &&
+		(e.region == UITab || e.region == UIRight || e.region == UIBottom) &&
+		e.page != nil && !e.page.closing && e.page.server != nil && e.page.server.KeepingAlive()
 }
 
 func (e *uiEntry) prefKey() string { return e.scope + e.key }
@@ -146,6 +155,9 @@ func (d *Desktop) registerUI(w *workspaceSession, owner string, region UIRegion,
 	if old != nil && old.region != region {
 		return errors.New("该标识已用于其他界面区域")
 	}
+	if item.OnDrag != nil && dragRegion(region) == "" {
+		return errors.New("只能在左、中、右栏注册拖拽处理函数")
+	}
 	if region != UISettings && item.Fields != nil {
 		return errors.New("仅设置分类可以注册配置项")
 	}
@@ -163,7 +175,7 @@ func (d *Desktop) registerUI(w *workspaceSession, owner string, region UIRegion,
 				return errors.New("按钮目标必须是本插件已注册的面板、标签页或设置分类")
 			}
 		}
-	case UITab, UIRight, UIBottom:
+	case UILeft, UITab, UIRight, UIBottom:
 		if page != nil {
 			break
 		}
@@ -233,6 +245,7 @@ func (d *Desktop) registerUI(w *workspaceSession, owner string, region UIRegion,
 		e = old
 	}
 	if e.page != nil && !e.page.matches(page) {
+		e.background = false
 		e.page.close()
 		e.page = nil
 	}
@@ -268,6 +281,10 @@ func (d *Desktop) OpenUI(owner, id string) error {
 }
 
 func (d *Desktop) activateUI(e *uiEntry) {
+	if e != nil && d.active != nil && e == d.active.terminal.tab {
+		d.selectTerminal()
+		return
+	}
 	if d.uiEntry(e.key) != e {
 		return
 	}
@@ -292,14 +309,17 @@ func (d *Desktop) activateUI(e *uiEntry) {
 }
 
 func (d *Desktop) openUI(e *uiEntry) {
-	e.closed = false
-	if d.settings && (e.region == UIRight || e.region == UIBottom) {
+	e.closed, e.background = false, false
+	if d.settings && (e.region == UILeft || e.region == UIRight || e.region == UIBottom) {
 		d.show(d.tool)
 	}
 	switch e.region {
 	case UISettings:
 		d.show(e.key)
 	case UITab:
+		if e.shellTab() {
+			d.active.terminal.selected = e.key
+		}
 		d.clearPicker()
 		if !slices.Contains(d.tabs, e.key) {
 			d.tabs = append(d.tabs, e.key)
@@ -307,6 +327,12 @@ func (d *Desktop) openUI(e *uiEntry) {
 		d.show(e.key)
 		if d.prefs.HideCenter {
 			d.prefs.HideCenter = false
+			d.savePrefs()
+		}
+	case UILeft:
+		d.leftPanel = e.key
+		if d.prefs.HideLeft {
+			d.prefs.HideLeft = false
 			d.savePrefs()
 		}
 	case UIRight:
@@ -336,23 +362,60 @@ func (d *Desktop) closeUI(e *uiEntry) {
 		d.openUI(e)
 		return
 	}
+	if e.canBackground() {
+		d.hideUI(e, true)
+		d.tree.current = "" // Reveal the task under its folder on the next frame.
+		d.notify(d.tr("已转入后台，可在工作区的「后台任务」中恢复或结束。", "Moved to Background tasks. Reopen or end it under its workspace."), false)
+		return
+	}
+	d.dismissUI(d.active, e)
+}
+
+func (d *Desktop) dismissUI(w *workspaceSession, e *uiEntry) {
 	// Standalone RPC panels are registered on demand. Keep views targeted
 	// by buttons so they can reopen without another plugin call.
-	if e.scope != "" && (e.region == UITab || e.region == UIRight || e.region == UIBottom) && (e.page == nil || e.page.registration.Kind != "editor") {
-		if !slices.ContainsFunc(d.active.ui, func(item *uiEntry) bool {
+	if e.scope != "" && (e.region == UILeft || e.region == UITab || e.region == UIRight || e.region == UIBottom) && (e.page == nil || e.page.registration.Kind != "editor") {
+		if !slices.ContainsFunc(w.ui, func(item *uiEntry) bool {
 			return item.owner == e.owner && item.Target == e.ID
 		}) {
-			d.unregisterUI(d.active, e.owner, e.ID)
+			d.unregisterUI(w, e.owner, e.ID)
 			return
 		}
 	}
-	d.hideUI(e)
+	if w == d.active {
+		d.hideUI(e, false)
+	} else {
+		e.background = false
+		e.page.close()
+	}
 }
 
-func (d *Desktop) hideUI(e *uiEntry) {
+// Drop finished workers even when their workspace or the sidebar is hidden.
+func (d *Desktop) pruneBackground() bool {
+	live := false
+	for _, w := range d.sessions {
+		// Dismissing a standalone page removes it from w.ui.
+		for _, e := range slices.Backward(w.ui) {
+			if !e.background {
+				continue
+			}
+			if e.canBackground() {
+				live = true
+			} else {
+				d.dismissUI(w, e)
+			}
+		}
+	}
+	return live
+}
+
+func (d *Desktop) hideUI(e *uiEntry, background bool) {
+	e.background = background
+	if !background {
+		e.page.close()
+	}
 	switch e.region {
 	case UITab:
-		e.page.close()
 		e.closed = true
 		if i := slices.Index(d.tabs, e.key); i >= 0 {
 			d.tabs = slices.Delete(d.tabs, i, i+1)
@@ -361,8 +424,19 @@ func (d *Desktop) hideUI(e *uiEntry) {
 				if len(d.tabs) > 0 {
 					d.tool = d.tabs[min(i, len(d.tabs)-1)]
 				}
+				if e.shellTab() {
+					d.active.terminal.selected = d.tool
+					if next := d.selectedShell(); next != nil {
+						d.tool, d.active.terminal.selected = next.key, next.key
+					}
+				}
 			}
 		}
+	case UILeft:
+		if d.leftPanel == e.key {
+			d.leftPanel = ""
+		}
+		e.closed = true
 	case UIRight, UIBottom:
 		selected := &d.rightPanel
 		if e.region == UIBottom {
@@ -378,10 +452,8 @@ func (d *Desktop) hideUI(e *uiEntry) {
 				*selected = items[i-1].key
 			}
 		}
-		e.page.close()
 		e.closed = true
 	case UISettings:
-		e.page.close()
 		if d.section == e.key {
 			d.show("apla.settings")
 		}
@@ -403,9 +475,10 @@ func (d *Desktop) unregisterUI(w *workspaceSession, owner, id string) {
 			continue
 		}
 		if w == nil || w == d.active {
-			d.hideUI(e)
+			d.hideUI(e, false)
 			d.clearUIButtons(e.key)
 		} else {
+			e.background = false
 			e.page.close()
 		}
 	}
@@ -453,11 +526,24 @@ func (d *Desktop) syncSessionUI(w *workspaceSession, s *link.Snapshot, changed b
 		}
 	}
 	w.uiSources.Store(&next)
+	if w.path != "" && next["files"] != nil {
+		page := &pageRegistration{ID: "files", Title: "文件", Region: UITab, Kind: "editor"}
+		if err := d.registerUI(w, "files", UITab, UIItem{ID: page.ID, Title: page.Title}, page); err != nil {
+			d.notify(err.Error(), true)
+		}
+	}
+	if previous["terminal"] != next["terminal"] {
+		w.terminal = terminalTabs{}
+		if w.path != "" && next["terminal"] != nil {
+			w.terminal.tab = &uiEntry{UIItem: UIItem{ID: "terminal", Title: "终端"}, owner: "terminal", key: terminalTabKey, region: UITab}
+		}
+	}
 }
 
 func (d *Desktop) resetUI() {
 	d.tool = "apla.workspace"
 	d.tabs = nil
+	d.leftPanel = ""
 	d.rightPanel, d.bottomPanel = "", ""
 	for _, e := range d.uiItems(UITab) {
 		if e.pinnedFiles() {
@@ -478,6 +564,10 @@ func (d *Desktop) switchUI() {
 	}
 	if strings.HasPrefix(d.tool, "rpc:") {
 		d.tool = "apla.workspace"
+	}
+	d.uiBars.left.count = -1
+	if strings.HasPrefix(d.leftPanel, "rpc:") {
+		d.leftPanel = ""
 	}
 	if strings.HasPrefix(d.rightPanel, "rpc:") {
 		d.rightPanel = ""
@@ -501,6 +591,8 @@ func (d *Desktop) switchUI() {
 			switch e.region {
 			case UITab:
 				d.tool = e.key
+			case UILeft:
+				d.leftPanel = e.key
 			case UIRight:
 				d.rightPanel = e.key
 			case UIBottom:

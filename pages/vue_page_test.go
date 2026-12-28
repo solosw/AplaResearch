@@ -39,7 +39,7 @@ func TestVueThemeFollowsWindow(t *testing.T) {
 		}
 		return p
 	}
-	check := func(url, want string) {
+	check := func(url, want string, font ...string) {
 		t.Helper()
 		resp, err := http.Get(url)
 		if err != nil {
@@ -50,13 +50,26 @@ func TestVueThemeFollowsWindow(t *testing.T) {
 		if err != nil || !strings.Contains(string(body), "--vscode-editor-background:"+want+";") {
 			t.Fatalf("page did not receive color %q", want)
 		}
+		for _, value := range font {
+			if !strings.Contains(string(body), value) {
+				t.Fatalf("page did not receive %q", value)
+			}
+		}
 	}
 	a, b := open("a"), open("b")
 	first, second := a.server.URL(), b.server.URL()
 	if !localPage(first) || !localPage(second) {
 		t.Fatal("refused local plugin pages")
 	}
-	check(first, "#242424")
+	check(first, "#242424", "--vscode-font-size:14px;")
+	d.prefs.FontFamily, d.prefs.FontSize, d.prefs.FontStyle = "Go Mono", 22, "bold-italic"
+	d.syncTheme()
+	for _, url := range []string{first, second, open("with-font").server.URL()} {
+		check(url, "#242424", `--apla-family:"Go Mono";`, "--vscode-font-size:22px;", "--vscode-font-weight:700;", "--apla-font-style:italic;")
+	}
+	d.prefs.textPreferences = textPreferences{}
+	d.syncTheme()
+	check(first, "#242424", "--vscode-font-size:14px;")
 	d.appearance.overrides = `{"editor.background":"#123"}`
 	d.syncTheme()
 	check(first, "#112233")

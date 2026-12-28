@@ -156,7 +156,7 @@ func copyPackage(src, dst string) error {
 	})
 }
 
-// Install installs a new package or upgrades an older version, leaving it disabled.
+// Install disables new installations and preserves the setting on upgrades.
 func (s *Store) Install(path string) error { return s.putPackage("", path, nil) }
 
 // InstallWithLock lets the core pin the ID from the staged manifest while
@@ -217,7 +217,7 @@ func (s *Store) putPackage(id, path string, lock func(string) (func(), error)) e
 
 type packageChange struct {
 	update bool // Require an existing installation.
-	sync   bool // Preserve remote preferences when upgrading an idle plugin.
+	sync   bool // Only a first-time sync can opt in during installation.
 	enable bool // Initial preference for a new synced installation only.
 }
 
@@ -295,7 +295,7 @@ func (s *Store) stagePackage(ctx context.Context, base string, change packageCha
 	installed := packageVersion(current.Version)
 	if installed == "" {
 		if !change.update {
-			return fmt.Errorf("插件 %s 的已装版本无法比较，请停用后通过「更新」升级到 %s", p.ID, p.Version)
+			return fmt.Errorf("插件 %s 的已装版本无法比较，请通过「更新」升级到 %s", p.ID, p.Version)
 		}
 	} else {
 		switch semver.Compare(version, installed) {
@@ -305,9 +305,9 @@ func (s *Store) stagePackage(ctx context.Context, base string, change packageCha
 			return fmt.Errorf("插件 %s 已安装 %s，所选版本 %s 更低，不支持降级", p.ID, current.Version, p.Version)
 		}
 	}
-	// Sync never toggles an existing installation. The exclusive run lock
-	// still prevents replacement while another core is using the plugin.
-	pin, err := s.pinInactive(p.ID, !change.sync && enabled[p.ID])
+	// Upgrades leave the existing preference untouched. Check actual use again
+	// under the registry lock, including workers and pages on other connections.
+	pin, err := s.lock(".run-"+p.ID, true, true)
 	if err != nil {
 		return err
 	}
@@ -333,16 +333,9 @@ func replacePackage(dest, next, old string) (cleanup bool, err error) {
 	return true, nil
 }
 
-func (s *Store) lockInactive(dir, id string, enabled map[string]bool) (*os.File, error) {
+func (s *Store) lockInactive(dir, id string) (*os.File, error) {
 	if _, err := readPackage(dir, id); err != nil {
 		return nil, err
-	}
-	return s.pinInactive(id, enabled[id])
-}
-
-func (s *Store) pinInactive(id string, mustDisable bool) (*os.File, error) {
-	if mustDisable {
-		return nil, errors.New("请先停用插件")
 	}
 	return s.lock(".run-"+id, true, true)
 }
@@ -352,7 +345,7 @@ func (s *Store) CheckUpdate(id string) error {
 	if !externalID(id) {
 		return fmt.Errorf("invalid plugin ID: %q", id)
 	}
-	registry, enabled, err := s.registry(false)
+	registry, _, err := s.registry(false)
 	if err != nil {
 		return err
 	}
@@ -361,7 +354,7 @@ func (s *Store) CheckUpdate(id string) error {
 	if err != nil {
 		return err
 	}
-	pin, err := s.lockInactive(filepath.Join(base, id), id, enabled)
+	pin, err := s.lockInactive(filepath.Join(base, id), id)
 	if err != nil {
 		return err
 	}
@@ -382,7 +375,10 @@ func (s *Store) Uninstall(id string) error {
 	if err != nil {
 		return err
 	}
-	pin, err := s.lockInactive(filepath.Join(base, id), id, enabled)
+	if enabled[id] {
+		return errors.New("请先停用插件")
+	}
+	pin, err := s.lockInactive(filepath.Join(base, id), id)
 	if err != nil {
 		return err
 	}

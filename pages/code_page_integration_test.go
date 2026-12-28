@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
+	"aplaresearch/internal/testplugin"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/layout"
@@ -62,30 +63,49 @@ func TestCodeLineCommands(t *testing.T) {
 	}
 }
 
-func TestFilesPluginEditor(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds the files plugin")
-	}
+func buildPluginArchive(t *testing.T, id string) string {
+	t.Helper()
 	pkg := t.TempDir()
-	manifest, err := os.ReadFile("../plugins/files/plugin.json")
+	dir := filepath.Join("..", "plugins", id)
+	manifest, err := os.ReadFile(filepath.Join(dir, "plugin.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var plugin struct{ Entries map[string]string }
+	var plugin struct {
+		Entries map[string]string
+		Icon    string
+	}
 	if err := json.Unmarshal(manifest, &plugin); err != nil {
 		t.Fatal(err)
 	}
 	entry := plugin.Entries[runtime.GOOS+"-"+runtime.GOARCH]
 	if entry == "" {
-		t.Skip("files plugin has no entry for this platform")
+		t.Skipf("%s plugin has no entry for this platform", id)
 	}
-	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(pkg, entry), "../plugins/files")
+	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(pkg, entry), dir)
 	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build files: %v: %s", err, out)
+		t.Fatalf("build %s: %v: %s", id, err, out)
 	}
 	if err := os.WriteFile(filepath.Join(pkg, "plugin.json"), manifest, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if plugin.Icon != "" {
+		icon, err := os.ReadFile(filepath.Join(dir, plugin.Icon))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkg, plugin.Icon), icon, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return testplugin.Archive(t, pkg)
+}
+
+func TestFilesPluginEditor(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the files plugin")
+	}
+	archive := buildPluginArchive(t, "files")
 
 	setTestHome(t, t.TempDir())
 	workspace := t.TempDir()
@@ -114,8 +134,8 @@ func TestFilesPluginEditor(t *testing.T) {
 	})
 	defer d.Close()
 	d.setClient(desktopCore(t))
+	installTestArchive(t, d, archive)
 	for _, req := range []link.Request{
-		{Op: "install", Path: pkg},
 		{Op: "enable", ID: "files", Enabled: true},
 		{Op: "workspace.open", Path: workspace},
 	} {
@@ -200,7 +220,7 @@ func TestFilesPluginEditor(t *testing.T) {
 	// Check positions against the 1280dp-wide reference, including splitter gaps.
 	size = image.Pt(1280, 544)
 	draw()
-	var fileRow, treeHeader, hide image.Rectangle
+	var fileRow, treeHeader, hide, filesTab image.Rectangle
 	for _, node := range router.AppendSemantics(nil) {
 		switch node.Desc.Description {
 		case name:
@@ -209,12 +229,18 @@ func TestFilesPluginEditor(t *testing.T) {
 			treeHeader = node.Desc.Bounds
 		case "隐藏中间内容区":
 			hide = node.Desc.Bounds
-		case "工作区", tab.label(), "关闭 " + tab.label(), "文件树":
+		case tab.label():
+			filesTab = node.Desc.Bounds
+		case "工作区", "关闭 " + tab.label(), "文件树":
 			t.Fatalf("unexpected tab control %q", node.Desc.Description)
 		}
 	}
-	if treeHeader.Min.Y < 8 || treeHeader.Min.Y > 14 || treeHeader.Min.X < 265 || treeHeader.Min.X > 275 || fileRow.Min.Y < 41 || fileRow.Min.Y > 46 || fileRow.Max.X < hide.Max.X-10 || fileRow.Max.X > hide.Max.X+10 || hide.Max.X < size.X-25 || hide.Max.X > size.X {
-		t.Fatalf("misaligned single-row workbench at %v: header=%v first row=%v hide=%v", size, treeHeader, fileRow, hide)
+	if filesTab.Empty() || filesTab.Max.Y > treeHeader.Min.Y || treeHeader.Min.X < 265 || treeHeader.Min.X > 275 || fileRow.Min.Y < treeHeader.Min.Y+26 || fileRow.Min.Y > treeHeader.Min.Y+40 || fileRow.Max.X < hide.Max.X-10 || fileRow.Max.X > hide.Max.X+10 || hide.Max.X < size.X-25 || hide.Max.X > size.X {
+		t.Fatalf("misaligned workbench at %v: files=%v header=%v first row=%v hide=%v", size, filesTab, treeHeader, fileRow, hide)
+	}
+	dragFileRow(t, d, &router, draw, await, fileRow, name)
+	if p.active != nil {
+		t.Fatal("file drag also opened the source row")
 	}
 	click(tree + "node:" + name)
 	await("read file", func() bool { return !p.busy })
@@ -379,6 +405,13 @@ func TestFilesPluginEditor(t *testing.T) {
 	if q.hidden || q.active != nil || len(q.tree.rows()) != 1 {
 		t.Fatal("closing the only document did not restore the workspace tree")
 	}
+	d.queueNativeDrag("drop", size.X/2, size.Y/2, []string{filepath.Join(other, name)})
+	draw()
+	await("open dropped file in editor", func() bool { return q.active != nil && !q.busy })
+	if q.activePath() != name || q.active.ed.Text() != "" || len(q.docs) != 1 {
+		t.Fatal("drop opened the wrong document")
+	}
+	click(q.prefix + "tab-close:" + name)
 	drawAt(doc.saveAt)
 	await("background conflict", func() bool { return doc.saving == nil })
 	checkDisk(external)

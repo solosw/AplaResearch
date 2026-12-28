@@ -1,4 +1,4 @@
-package store
+package workerlock
 
 import (
 	"os"
@@ -6,7 +6,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func lockFile(f *os.File, exclusive, try bool) error {
+func LockFile(f *os.File, exclusive, try bool) error {
 	var flags uint32
 	if exclusive {
 		flags = windows.LOCKFILE_EXCLUSIVE_LOCK

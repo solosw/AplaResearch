@@ -12,18 +12,20 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"syscall"
 	"time"
+
+	"aplaresearch/internal/pluginworker"
 )
 
-// The workbench makes one short-lived plugin invocation per call. Only
-// the worker for a mounted document holds its ACP pipes.
+// The RPC process can be recycled. Only the document worker owns ACP pipes.
 type endpoint struct {
 	Port  int
 	Token string
 }
 type request struct {
-	Token, Method string
-	Params        params
+	Token, Method, Owner string
+	Params               params
 }
 type response struct {
 	Result json.RawMessage
@@ -63,6 +65,19 @@ func relay(workspace, method string, p params) (any, error) {
 	}
 	conn, err := connect()
 	if err != nil {
+		// A timeout or unreadable endpoint does not prove the worker exited.
+		// Starting a replacement would orphan it and overwrite its address.
+		if !os.IsNotExist(err) && !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if method == "chat.ping" {
+			return false, nil
+		}
+		if method == "chat.poll" {
+			// Only a missing worker, not a transport error, warrants replacing
+			// the connection. The page may have missed the end of a turn.
+			return json.RawMessage(`{"events":[],"busy":false,"dead":true,"expired":true}`), nil
+		}
 		if method == "chat.reset" {
 			return true, nil
 		}
@@ -77,13 +92,9 @@ func relay(workspace, method string, p params) (any, error) {
 			return nil, err
 		}
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err = json.NewEncoder(conn).Encode(request{ep.Token, method, p}); err != nil {
-		return nil, err
-	}
+	req := request{ep.Token, method, os.Getenv("APLA_OWNER"), p}
 	var reply response
-	if err = json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&reply); err != nil {
+	if err = pluginworker.Exchange(conn, req, &reply, 1<<20); err != nil {
 		return nil, err
 	}
 	if reply.Error != "" {
@@ -92,15 +103,34 @@ func relay(workspace, method string, p params) (any, error) {
 	return reply.Result, nil
 }
 
+const workerIdle = 15 * time.Minute
+const workerLifetimeWithoutCalls = 8 * time.Hour
+
+func (c *chat) busy() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.running != nil && c.running.busy
+}
+
 func serveSession(id string) error {
+	c := &chat{workspace: os.Getenv("APLA_WORKSPACE")}
+	lease := pluginworker.Lease{Idle: workerIdle, MaxBusy: workerLifetimeWithoutCalls, Busy: c.busy}
+	return pluginworker.Run("acp", "acp", lease, func(w *pluginworker.Worker) error {
+		c.worker = w
+		return c.serve(id)
+	})
+}
+
+func (c *chat) serve(id string) error {
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
 	ep := endpoint{listener.Addr().(*net.TCPAddr).Port, rand.Text()}
-	c := &chat{workspace: os.Getenv("APLA_WORKSPACE")}
 	defer c.close()
+	ctx := c.worker.Context()
+	defer context.AfterFunc(ctx, func() { listener.Close() })()
 	file := endpointFile(c.workspace, id)
 	data, _ := json.Marshal(ep)
 	if err = writePrivate(file, data); err != nil {
@@ -111,31 +141,33 @@ func serveSession(id string) error {
 			os.Remove(file)
 		}
 	}()
-	ready()
-	// Bound idle time if the user closes a host tab without resetting it.
+	if err = pluginworker.Ready(true); err != nil {
+		return err
+	}
 	for {
-		idle := 15 * time.Minute
-		c.mu.Lock()
-		if c.running != nil && c.running.busy {
-			idle = 90 * time.Second
-		}
-		c.mu.Unlock()
-		listener.SetDeadline(time.Now().Add(idle))
 		conn, err := listener.AcceptTCP()
 		if err != nil {
-			if os.IsTimeout(err) {
+			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
+		closeOnStop := context.AfterFunc(ctx, func() { conn.Close() })
 		conn.SetDeadline(time.Now().Add(5 * time.Second))
 		var req request
 		in := io.LimitReader(conn, 1<<20)
 		if json.NewDecoder(in).Decode(&req) != nil || req.Token != ep.Token || req.Params.Window != id {
+			closeOnStop()
 			conn.Close()
 			continue
 		}
-		result, err := c.call(context.Background(), req.Method, req.Params)
+		if !c.worker.Accept(req.Owner, req.Method == "chat.reset") {
+			json.NewEncoder(conn).Encode(response{Error: "对话已由其他连接接管或正在关闭"})
+			closeOnStop()
+			conn.Close()
+			continue
+		}
+		result, err := c.call(ctx, req.Method, req.Params)
 		reply := response{}
 		if err != nil {
 			reply.Error = err.Error()
@@ -144,7 +176,8 @@ func serveSession(id string) error {
 		}
 		// A failed first send (for example, a missing executable) never
 		// created an agent. Do not leave an idle worker for an empty page.
-		retire := req.Method == "chat.reset" || (req.Method == "chat.send" || req.Method == "chat.connect") && err != nil && c.running == nil
+		retire := req.Method == "chat.reset" || req.Method == "chat.ping" && result == false ||
+			(req.Method == "chat.send" || req.Method == "chat.connect") && err != nil && c.running == nil
 		if retire {
 			// Retire the endpoint before acknowledging, so the next turn can
 			// create a fresh worker without racing this worker's cleanup.
@@ -152,6 +185,7 @@ func serveSession(id string) error {
 			file = ""
 		}
 		json.NewEncoder(conn).Encode(reply)
+		closeOnStop()
 		conn.Close()
 		if retire {
 			return nil

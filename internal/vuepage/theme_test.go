@@ -20,6 +20,7 @@ func TestThemeInitialStyle(t *testing.T) {
 	colors := map[string]string{
 		"sideBar.background": "#FF0066a0",
 		"editor.foreground":  "#00ff00",
+		"font.family":        "#badbad",
 		"bad;</style>":       "#111111",
 		"bad":                "#123456;}</style><script>",
 		"url":                "url(https://invalid)",
@@ -40,6 +41,21 @@ func TestThemeInitialStyle(t *testing.T) {
 		}
 		if strings.Contains(html, "bad") || strings.Contains(html, "invalid") || strings.Contains(html, "$theme") {
 			t.Fatal("invalid CSS or placeholder survived")
+		}
+	}
+}
+
+func TestFontSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		font Font
+		want string
+	}{
+		{Font{"Go Mono", 22, "bold-italic"}, `--vscode-font-size:22px;--apla-family:"Go Mono";--vscode-editor-font-family:var(--apla-family), Menlo, Consolas, monospace;--vscode-font-weight:700;--apla-font-style:italic;}`},
+		{Font{"微软雅黑", 12, "italic"}, `--vscode-font-size:12px;--apla-family:"微软雅黑";--apla-font-style:italic;}`},
+		{Font{`x";}</style><script>`, 128, "bold;"}, "--vscode-font-size:14px;}"},
+	} {
+		if css := defaultTheme.WithFont(tc.font).css; !strings.HasSuffix(css, tc.want) {
+			t.Fatalf("invalid font CSS: %s", css)
 		}
 	}
 }

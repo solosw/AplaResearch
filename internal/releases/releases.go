@@ -31,6 +31,7 @@ type Plugin struct {
 	Name        string `json:"name"`
 	Version     string `json:"version"`
 	Description string `json:"description"`
+	Icon        string `json:"icon,omitempty"`
 	Asset       string `json:"asset"`
 	SHA256      string `json:"sha256"`
 }

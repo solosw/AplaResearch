@@ -111,7 +111,7 @@ func (d *Desktop) textSettings(open *string, add func(string, string, string, W)
 		fonts = append(fonts, choice{name, name})
 	}
 	title := d.tr("界面字体", "Font family")
-	desc := d.tr("选择界面字体。代码编辑器保持等宽。", "Choose a UI font. Code stays monospaced.")
+	desc := d.tr("工作台和插件页面共用界面字体。代码和终端保持等宽。", "Applies to the workbench and plugin pages. Code and terminals stay monospaced.")
 	if p.FontFamily != "" && !slices.Contains(families, p.FontFamily) {
 		desc = d.tr("所选字体不可用，已使用默认字体。", "The selected font is unavailable. Using the default.")
 	}

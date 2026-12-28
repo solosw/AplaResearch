@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"aplaresearch/internal/link"
 	"gioui.org/layout"
@@ -17,7 +18,8 @@ import (
 // Endpoint and session collections are owned by the window goroutine.
 // A client, path and context are immutable once published to page callers.
 type desktopEndpoint struct {
-	name              string
+	name, fingerprint string
+	lostAt            atomic.Pointer[time.Time]
 	client            *link.Client
 	snapshot          *link.Snapshot
 	themes            []themeChoice
@@ -33,6 +35,7 @@ type workspaceSession struct {
 	folders        folderRegistry
 	ui             []*uiEntry
 	uiSources      atomic.Pointer[uiSources]
+	terminal       terminalTabs
 	sidebarSynced  bool
 	*consoleState
 	workspacePage, pluginsPage Page
@@ -108,7 +111,18 @@ func (d *Desktop) sessionPlugins(w *workspaceSession) []link.Plugin {
 func (d *Desktop) rpcBusy() bool { return d.active != nil && d.active.rpcProgress != "" }
 
 func (d *Desktop) sessionRunning(w *workspaceSession) bool {
-	return w != nil && w.ctx.Err() == nil && (w.rpcProgress != "" || w.calls.Load() > 0 || d.sidebarRunning(w))
+	if w == nil || w.ctx.Err() != nil {
+		return false
+	}
+	if w.rpcProgress != "" || w.calls.Load() > 0 || d.sidebarRunning(w) {
+		return true
+	}
+	for _, e := range w.ui {
+		if p := e.page; p != nil && p.server != nil && p.server.KeepingAlive() {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Desktop) liveEndpoints() []string {
@@ -262,14 +276,18 @@ func (d *Desktop) display(e *desktopEndpoint, w *workspaceSession) {
 		d.pluginModal = nil
 		if d.active != nil {
 			for _, entry := range d.active.ui {
-				entry.selected = entry.key == d.tool || entry.key == d.rightPanel || entry.key == d.bottomPanel
+				entry.selected = entry.key == d.tool || entry.key == d.leftPanel || entry.key == d.rightPanel || entry.key == d.bottomPanel
 				if page := entry.page; page != nil {
+					if page.editor != nil {
+						page.editor.suspendEditor()
+					}
 					if page.visible {
 						page.view.show("", image.Rectangle{})
 					}
 					page.drawn, page.visible = false, false
 				}
 			}
+			d.active.terminal.menu.close()
 			d.active.events = d.events
 		}
 		d.events = sidebarState{}
@@ -392,11 +410,12 @@ func (d *Desktop) adopt(r response) {
 			if r.focusVersion != d.focusVersion && e.selected != nil {
 				selectedPath = e.selected.path
 			}
+			d.closeWorkers(func(p *pluginPage) bool { return p.session.client == e.client })()
 			d.detach(e)
 			break
 		}
 	}
-	e := &desktopEndpoint{name: endpoint, client: client}
+	e := &desktopEndpoint{name: endpoint, client: client, fingerprint: r.fingerprint}
 	d.endpoints = append(d.endpoints, e)
 	client.SetHostHandler(func(ctx context.Context, pluginID, method string, params json.RawMessage) (json.RawMessage, error) {
 		return d.callHost(ctx, client, pluginID, method, params)
@@ -405,6 +424,7 @@ func (d *Desktop) adopt(r response) {
 		d.display(e, d.addSession(e, ""))
 	} else {
 		d.updateSnapshot(e, s, r)
+		d.restoreOffline(e)
 		// A click during an explicit reconnect takes precedence over the list
 		// fetched by the candidate before the old connection was replaced.
 		if selectedPath != "" && selectedPath != s.Workspace {
@@ -419,6 +439,8 @@ func (d *Desktop) adopt(r response) {
 	go func() {
 		select {
 		case <-client.Done():
+			now := time.Now()
+			e.lostAt.Store(&now)
 			d.invalidate()
 		case <-d.ctx.Done():
 		}
@@ -443,14 +465,24 @@ func (d *Desktop) detach(e *desktopEndpoint) {
 }
 
 func (d *Desktop) checkConnections() {
+	for endpoint, pending := range d.offline {
+		if !time.Now().Before(pending.until) {
+			d.discardOffline(endpoint)
+		}
+	}
 	for _, e := range slices.Clone(d.endpoints) {
 		select {
 		case <-e.client.Done():
+			d.keepOffline(e)
 			d.detach(e)
 			if len(d.endpoints) == 0 {
 				d.warning = d.tr("内核已断开，可前往设置中的 SSH 服务器重新连接。", "Core disconnected. Reconnect in Settings → SSH servers.")
 			}
-			d.notify(d.connectionLabel(e.name)+d.tr(" 已断开", " disconnected"), true)
+			message := d.connectionLabel(e.name) + d.tr(" 已断开", " disconnected")
+			if d.offline[e.name] != nil {
+				message += d.tr("，请在 5 分钟内重新连接以恢复仍在运行的任务。", ". Reconnect within 5 minutes to resume running tasks.")
+			}
+			d.notify(message, true)
 		default:
 		}
 	}
@@ -463,9 +495,17 @@ func (d *Desktop) checkConnections() {
 
 // The window can change focus while a page call is in progress. Link both
 // lifetimes without retaining callbacks after a completed call or stream.
-func (d *Desktop) pageCall(ctx context.Context) (*link.Client, context.Context, func()) {
+// A nil owner selects the foreground session for a new workbench action.
+// Mounted pages always supply their original session, even while hidden.
+func (d *Desktop) pageCall(ctx context.Context, w *workspaceSession) (*link.Client, context.Context, func()) {
 	d.clientMu.RLock()
-	client, w := d.client, d.active
+	if w == nil {
+		w = d.active
+	}
+	client := d.client
+	if w != nil {
+		client = w.client
+	}
 	if d.sessionChanging(w) {
 		client, w = nil, nil
 	}

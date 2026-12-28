@@ -255,12 +255,6 @@ func TestFolderPicker(t *testing.T) {
 		size := image.Pt(382, 422)
 		ops.Reset()
 		g := layout.Context{Ops: &ops, Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(size)}
-		if d.settings {
-			if d.pickingPackage() && d.packageBrowser(g).Size != size {
-				t.Fatal("package picker did not fill the plugin view")
-			}
-			return
-		}
 		if got := d.page("apla.workspace").Draw(g, d); got.Size != size {
 			t.Fatalf("picker size %v", got.Size)
 		}
@@ -319,34 +313,14 @@ func TestFolderPicker(t *testing.T) {
 		t.Fatalf("opened %q instead of %q", d.workspace, project)
 	}
 
-	d.show("apla.plugins")
-	var selected []string
-	fill := func(folder string) {
-		if d.pickingPackage() || !d.settings || d.section != "apla.plugins" {
-			t.Fatal("selection must return to the plugin form")
-		}
-		selected = append(selected, folder)
-	}
-	d.pickPackage(fill)
-	wait()
-	if !d.pickingPackage() || d.picker.dir.Path != desktop {
-		t.Fatalf("remote package folder %q", d.picker.dir.Path)
-	}
 	frame()
-	click("layout:picker:folder:" + project)
-	click("picker:parent")
-	click("picker:open")
-	if len(selected) != 1 || selected[0] != desktop || d.workspace != project || d.busy {
-		t.Fatalf("package selection %v affected workspace %q", selected, d.workspace)
-	}
-	d.pickPackage(fill)
-	wait()
-	retryPath := filepath.Join(desktop, "插件目录")
+	click("workspace:open")
+	retryPath := filepath.Join(desktop, "新目录")
 	d.browseFolder(retryPath)
 	wait()
 	frame()
 	if d.picker.problem == "" {
-		t.Fatal("missing package directory was not reported")
+		t.Fatal("missing directory was not reported")
 	}
 	if err := os.Mkdir(retryPath, 0700); err != nil {
 		t.Fatal(err)
@@ -356,34 +330,12 @@ func TestFolderPicker(t *testing.T) {
 		t.Fatal("retry did not reopen the requested directory")
 	}
 	click("picker:cancel")
-	if len(selected) != 1 || d.pickingPackage() {
+	if d.picker.client != nil || d.workspace != project {
 		t.Fatal("cancel submitted a remote directory")
 	}
 
 	d.attach("本机", desktopCore(t), &link.Snapshot{Workspace: project, OpenWorkspaces: []string{project}})
-	nativeFolder = func(context.Context) (string, error) { return desktop, nil }
-	d.pickPackage(fill)
-	frame()
-	wait()
-	if len(selected) != 2 || selected[1] != desktop || d.workspace != project || d.busy {
-		t.Fatal("native package selection did not just fill the form")
-	}
-	for _, page := range []string{"apla.connection", "apla.workspace"} {
-		d.show("apla.plugins")
-		d.pickPackage(fill)
-		d.show(page)
-		d.processPicker()
-		if len(selected) != 2 || d.picker.client != nil {
-			t.Fatal("selection survived leaving the plugin page")
-		}
-	}
 	nativeFolder = func(context.Context) (string, error) { return "", nil }
-	d.show("apla.plugins")
-	d.pickPackage(fill)
-	wait()
-	if len(selected) != 2 || d.pickingPackage() || !d.settings || d.workspace != project {
-		t.Fatal("native cancellation modified the form or workspace")
-	}
 	d.show("apla.workspace")
 	d.pickFolder()
 	wait()
@@ -397,8 +349,8 @@ func TestFolderPicker(t *testing.T) {
 	if d.workspace != desktop {
 		t.Fatal("native selection was not applied")
 	}
-	for _, page := range []string{"apla.workspace", "apla.plugins"} {
-		d.show(page)
+	for _, reason := range []string{"settings", "switch client"} {
+		d.show("apla.workspace")
 		started := make(chan struct{})
 		canceled := make(chan struct{})
 		nativeFolder = func(ctx context.Context) (string, error) {
@@ -407,25 +359,26 @@ func TestFolderPicker(t *testing.T) {
 			close(canceled)
 			return project, nil
 		}
-		if d.settings {
-			d.pickPackage(fill)
-		} else {
-			d.pickFolder()
-		}
+		d.pickFolder()
 		select {
 		case <-started:
 		case <-time.After(3 * time.Second):
 			t.Fatal("picker did not launch")
 		}
-		d.setClient(desktopCore(t))
+		if reason == "settings" {
+			d.show("apla.plugins")
+			d.processPicker()
+		} else {
+			d.setClient(desktopCore(t))
+		}
 		select {
 		case <-canceled:
 		case <-time.After(3 * time.Second):
 			t.Fatal("old picker was not canceled")
 		}
 		d.processPicker()
-		if d.busy || d.picker.client != nil || d.pickingPackage() || len(selected) != 2 {
-			t.Fatal("old selection leaked across clients")
+		if d.busy || d.picker.client != nil {
+			t.Fatalf("old selection leaked after %s", reason)
 		}
 	}
 }

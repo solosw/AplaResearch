@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"os"
+	"runtime/debug"
 
 	"aplaresearch/pages"
 	"gioui.org/app"
@@ -12,6 +13,11 @@ import (
 )
 
 func main() {
+	// Large font tables and the active text layout raise the heap baseline.
+	// Leave less room for transient glyph and document buffers between GCs.
+	if _, set := os.LookupEnv("GOGC"); !set {
+		debug.SetGCPercent(50)
+	}
 	go func() {
 		if err := run(); err != nil {
 			log.Fatal(err)
@@ -37,9 +43,12 @@ func run() error {
 			return e.Err
 		case app.ViewEvent:
 			desktop.ViewEvent(w, e)
+			desktop.ProcessHostCalls()
 		case app.FrameEvent:
 			desktop.Layout(app.NewContext(&ops, e))
 			e.Frame(&ops)
+		default:
+			desktop.ProcessHostCalls()
 		}
 	}
 }

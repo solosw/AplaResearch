@@ -112,11 +112,14 @@ func TestArchiveLifecycle(t *testing.T) {
 		}
 	}
 	enable(true)
-	reject(update, v2, "停用")
+	if err := other.CheckUpdate("demo"); err != nil {
+		t.Fatal(err)
+	}
 	_, release, err := other.Acquire("demo")
 	if err != nil {
 		t.Fatal(err)
 	}
+	reject(update, v2, "运行")
 	enable(false)
 	reject(update, v2, "运行")
 	reject(link.Request{Op: "install"}, v2, "运行")
@@ -228,6 +231,10 @@ func TestArchiveRejectedBeforeUpload(t *testing.T) {
 		{Version: link.Version, Op: link.ArchiveOp, Method: "install", ArchiveSize: link.MaxArchiveSize + 1},
 		{Version: link.Version, Op: link.ArchiveOp, Method: "install", Path: "/unexpected", ArchiveSize: 1},
 		{Version: link.Version, Op: "install", Path: "/unexpected", ArchiveSize: 1},
+		{Version: link.Version, Op: "install", Path: "/tmp/plugin"},
+		{Version: link.Version, Op: "install", Path: "https://example.invalid/plugin.git"},
+		{Version: link.Version, Op: "update", ID: "demo", Path: "/tmp/plugin"},
+		{Version: link.Version, Op: "update", ID: "demo", Path: "https://example.invalid/plugin.git"},
 		{Version: link.Version, Op: link.ArchiveOp, Method: "update", ArchiveSize: 1},
 		{Version: link.Version, Op: link.ArchiveOp, Method: "sync", ID: "demo", ArchiveSize: 1},
 		{Version: link.Version, Op: link.ArchiveOp, Method: "sync", ArchiveVersion: "1", ArchiveSize: 1},

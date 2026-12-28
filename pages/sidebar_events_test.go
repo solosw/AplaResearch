@@ -76,7 +76,7 @@ func TestSidebarBackgroundSessions(t *testing.T) {
 		for !done() {
 			select {
 			case <-wake:
-				d.processHostCalls()
+				d.ProcessHostCalls()
 				d.processSidebar()
 			case <-deadline:
 				t.Fatal("background sidebar did not finish")

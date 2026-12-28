@@ -7,9 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +53,7 @@ func TestPageTitleUpdate(t *testing.T) {
 }
 
 func TestVuePageRegions(t *testing.T) {
-	for _, region := range []string{"", "tab", "right", "bottom", "settings", "toolbar", "status", "sidebar", "unknown"} {
+	for _, region := range []string{"", "left", "tab", "right", "bottom", "settings", "toolbar", "status", "sidebar", "unknown"} {
 		for _, editor := range []bool{false, true} {
 			m := map[string]any{"id": "test", "title": "Test"}
 			if region != "" {
@@ -70,7 +67,7 @@ func TestVuePageRegions(t *testing.T) {
 			}
 			raw, _ := json.Marshal(m)
 			req, err := decodeUIRequest(registerPage, raw)
-			valid := region == "" || region == "tab" || !editor && (region == "right" || region == "bottom" || region == "settings")
+			valid := region == "" || region == "tab" || !editor && (region == "left" || region == "right" || region == "bottom" || region == "settings")
 			if (err == nil) != valid {
 				t.Errorf("editor=%v region=%q: %v", editor, region, err)
 				continue
@@ -169,11 +166,6 @@ func TestVueSettingsPage(t *testing.T) {
 		t.Fatal("settings covered modal")
 	}
 	d.pluginModal = nil
-	d.picker.onPackage = func(string) {}
-	if d.pageVisible(first) {
-		t.Fatal("settings covered package picker")
-	}
-	d.picker.onPackage = nil
 	if !frame().Empty() || d.pageVisible(first) {
 		t.Fatal("detail selection leaked to the plugin list")
 	}
@@ -233,27 +225,7 @@ func TestEmbeddedACP(t *testing.T) {
 	}
 	packages := map[string]string{}
 	for _, id := range []string{"files", "acp"} {
-		pkg := t.TempDir()
-		manifest, err := os.ReadFile("../plugins/" + id + "/plugin.json")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var m struct{ Entries map[string]string }
-		if err := json.Unmarshal(manifest, &m); err != nil {
-			t.Fatal(err)
-		}
-		entry := m.Entries[runtime.GOOS+"-"+runtime.GOARCH]
-		if entry == "" {
-			t.Skip("platform not in manifest")
-		}
-		cmd := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(pkg, entry), "../plugins/"+id)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		if err := os.WriteFile(filepath.Join(pkg, "plugin.json"), manifest, 0600); err != nil {
-			t.Fatal(err)
-		}
-		packages[id] = pkg
+		packages[id] = buildPluginArchive(t, id)
 	}
 	setTestHome(t, t.TempDir())
 	wake := make(chan struct{}, 1)
@@ -275,7 +247,7 @@ func TestEmbeddedACP(t *testing.T) {
 		}
 	}
 	for _, id := range []string{"files", "acp"} {
-		manage(link.Request{Op: "install", Path: packages[id]})
+		installTestArchive(t, d, packages[id])
 		manage(link.Request{Op: "enable", ID: id, Enabled: true})
 	}
 	manage(link.Request{Op: "workspace.open", Path: t.TempDir()})
@@ -338,11 +310,17 @@ func TestEmbeddedACP(t *testing.T) {
 	}
 	invoke := func(pageURL, method string, params map[string]any) json.RawMessage {
 		t.Helper()
-		body, err := json.Marshal(map[string]any{"method": method, "params": params})
+		route := "call"
+		payload := map[string]any{"method": method, "params": params}
+		if method == "chat.ping" {
+			route = "lease"
+			payload["close"] = "chat.reset"
+		}
+		body, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req, err := http.NewRequestWithContext(t.Context(), "POST", pageURL+"call", strings.NewReader(string(body)))
+		req, err := http.NewRequestWithContext(t.Context(), "POST", pageURL+route, strings.NewReader(string(body)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -520,7 +498,10 @@ func TestEmbeddedACP(t *testing.T) {
 		}
 		params["after"] = poll.After
 	}
-	invoke(recordURL, "chat.reset", params)
+	invoke(recordURL, "chat.ping", map[string]any{"window": params["window"], "instance": params["instance"]})
+	if !d.sessionRunning(d.active) {
+		t.Fatal("idle page lost the live ACP worker")
+	}
 	// Changing desktop text preferences must not replace a mounted conversation
 	// or translate its user-supplied title.
 	d.show("apla.settings")
@@ -532,8 +513,17 @@ func TestEmbeddedACP(t *testing.T) {
 	if d.sidebarItemTitle(items()[0]) != "New chat" || d.sidebarItemTitle(items()[1]) != items()[1].Title {
 		t.Fatal("unexpected localized chat labels", d.sidebarItemTitle(items()[0]), items()[1])
 	}
+	record := d.uiEntry(d.rightPanel)
+	d.closeUI(record)
+	frame()
+	if !record.background || d.pageVisible(record) || !d.sessionRunning(d.active) {
+		t.Fatal("closing the conversation did not leave its worker in the background")
+	}
 	d.activateSessionItem(d.active, items()[1])
 	await(func() bool { return !d.events.activating() })
+	if d.uiEntry(d.rightPanel) != record || record.background || !d.pageVisible(record) {
+		t.Fatal("history did not reopen the original conversation")
+	}
 	page := d.uiEntry(d.rightPanel).page
 	if page.server.URL() != recordURL || !strings.Contains(page.registration.Source, sent.Thread) || d.tool != editor {
 		t.Fatal("selected chat not opened alongside files")
@@ -542,14 +532,19 @@ func TestEmbeddedACP(t *testing.T) {
 	if !strings.Contains(string(result), "收到") || !strings.Contains(string(result), "验证工作区历史") {
 		t.Fatal(string(result))
 	}
+	d.closeUI(record)
 	manage(link.Request{Op: "enable", ID: "acp", Enabled: false})
 	frame()
-	if right.server != nil || bottom.page.server != nil || d.rightPanel != "" || d.bottomPanel != "" || d.tool != editor {
+	if page.server != nil || right.server != nil || bottom.page.server != nil || d.rightPanel != "" || d.bottomPanel != "" || d.tool != editor {
 		t.Fatal("disabled plugin left active views")
 	}
 
 	// Reconstruct the sidebar and chat from disk with no relay or live view.
 	manage(link.Request{Op: "enable", ID: "acp", Enabled: true})
+	var alive bool
+	if err := d.client.Call(d.active.bind(t.Context()), "acp", "chat.ping", params, &alive); err != nil || alive {
+		t.Fatal("page closure left its ACP worker running", err)
+	}
 	await(func() bool { return len(items()) == 2 })
 	if items()[1].ID != sent.Thread {
 		t.Fatal("lost conversation after re-enabling", items())

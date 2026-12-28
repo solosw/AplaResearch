@@ -2,11 +2,36 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <meta name="apla-drag-region" content="$dragRegion">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style id="workbench-theme">$themeCSS</style>
   <title>AplaResearch</title>
   <style>
-    body { margin: 0; background: var(--vscode-editor-background, #fff); color: var(--vscode-editor-foreground, #25272b); font: 14px/1.5 system-ui, sans-serif; }
+    @font-face { font-family: "Go"; src: url(./goregular.ttf); }
+    @font-face { font-family: "Go"; src: url(./goitalic.ttf); font-style: italic; }
+    @font-face { font-family: "Go"; src: url(./gobold.ttf); font-weight: 700; }
+    @font-face { font-family: "Go"; src: url(./gobolditalic.ttf); font-weight: 700; font-style: italic; }
+    @font-face { font-family: "Go Medium"; src: url(./gomedium.ttf); }
+    @font-face { font-family: "Go Medium"; src: url(./gomediumitalic.ttf); font-style: italic; }
+    @font-face { font-family: "Go Mono"; src: url(./gomono.ttf); }
+    @font-face { font-family: "Go Mono"; src: url(./gomonoitalic.ttf); font-style: italic; }
+    @font-face { font-family: "Go Mono"; src: url(./gomonobold.ttf); font-weight: 700; }
+    @font-face { font-family: "Go Mono"; src: url(./gomonobolditalic.ttf); font-weight: 700; font-style: italic; }
+    @font-face { font-family: "Go Smallcaps"; src: url(./gosmallcaps.ttf); }
+    @font-face { font-family: "Go Smallcaps"; src: url(./gosmallcapsitalic.ttf); font-style: italic; }
+    html {
+      --vscode-font-family: var(--apla-family, system-ui), sans-serif;
+      --vscode-font-size: 14px;
+      --vscode-font-weight: 400;
+      --apla-font-style: normal;
+      --vscode-editor-font-family: Menlo, Consolas, monospace;
+      --vscode-editor-font-size: var(--vscode-font-size);
+      --vscode-editor-font-weight: var(--vscode-font-weight);
+      font: var(--apla-font-style) var(--vscode-font-weight) var(--vscode-font-size)/1.5 var(--vscode-font-family);
+    }
+    body { margin: 0; background: var(--vscode-editor-background, #fff); color: var(--vscode-editor-foreground, #25272b); }
+    button, input, textarea, select { font: inherit; }
+    pre, code, kbd, samp { font-family: var(--vscode-editor-font-family); }
     #error { color: var(--vscode-errorForeground, inherit); margin: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   </style>
   <script src="./vue.js"></script>

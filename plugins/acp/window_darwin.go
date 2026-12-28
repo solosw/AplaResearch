@@ -7,6 +7,7 @@ package main
 #cgo LDFLAGS: -framework AppKit -framework WebKit
 #include <stdlib.h>
 void acpRunWindow(const char *address);
+void acpCloseWindow(void);
 */
 import "C"
 
@@ -17,6 +18,8 @@ import (
 )
 
 const nativeWindow = true
+
+func closeWindow() { C.acpCloseWindow() }
 
 // The window process calls this on its locked main thread.
 func showWindow(address string) error {

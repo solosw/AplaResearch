@@ -1,15 +1,15 @@
 .attachment-input[hidden] { display: none }
 .attachment-chips { display: flex; gap: 5px; overflow-x: auto; padding: 0 3px 5px; scrollbar-width: thin; min-width: 0; align-items: center }
-.attachment-chips button { flex: none; max-width: 88%; background: var(--fill); border: 1px solid var(--thin); border-radius: 7px; color: var(--dim); font-size: 12px; padding: 3px 6px; gap: 7px }
+.attachment-chips button { flex: none; max-width: 88%; background: var(--fill); border: 1px solid var(--thin); border-radius: 7px; color: var(--dim); font-size: calc(12rem / 14); padding: 3px 6px; gap: 7px }
 .attachment-chips button:hover { background: var(--hover); color: var(--ink) }
 .attachment-chips button span, .attachment-list b, .attachment-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .attachment-chips img { width: 34px; height: 29px; object-fit: cover; border-radius: 4px }
 .attachment-chips small { flex: none; color: var(--dim) }
-.menu.attachment-list { width: min(600px,100%); padding: 4px; max-height: min(250px,calc(100vh - 100% - 22px)); font-size: 12px }
+.menu.attachment-list { width: min(600px,100%); padding: 4px; max-height: min(250px,calc(100vh - 100% - 22px)); font-size: calc(12rem / 14) }
 .attachment-list button { height: 30px; gap: 9px; padding: 0 7px }
-.attachment-list b { font-weight: 500; flex-shrink: 0; max-width: 72% }
-.attachment-list span { font-size: 11px; opacity: .72 }
-.attachment-drop { position: absolute; inset: 0; pointer-events: none; display: grid; place-items: center; background: var(--fill); color: var(--focus); border: 1px dashed currentColor; border-radius: 12px; font-size: 13px; z-index: 3 }
+.attachment-list b { font-weight: max(500, var(--vscode-font-weight, 400)); flex-shrink: 0; max-width: 72% }
+.attachment-list span { font-size: calc(11rem / 14); opacity: .72 }
+.attachment-drop { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 24px); padding: 5px 10px; pointer-events: none; background: var(--fill); color: var(--ink); border: 1px dashed var(--focus); border-radius: 8px; font-size: calc(12rem / 14); z-index: 4 }
 @media (max-height: 205px) {
   .attachment-chips { max-width: 25%; padding: 0; flex: 0 0 auto }
   .attachment-chips img { width: 20px; height: 19px }

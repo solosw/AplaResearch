@@ -18,12 +18,23 @@ import (
 	"github.com/oligo/gvcode/widget"
 )
 
+const largeDocument = 16 << 10
+
 func newCodeEditor(d *Desktop, name, text string) *gvcode.Editor {
 	ed := widget.NewEditor(d.Theme)
-	// SetText remembers the original line ending and detects existing indentation.
-	ed.SetText(text)
-	lang := codeLanguage(name)
 	v := ed.TextView()
+	if len(text) < largeDocument {
+		ed.SetText(text)
+	} else {
+		// gvcode.SetText places the caret immediately, laying out every rune
+		// with fake glyphs before the viewport exists. Seed only the original
+		// line ending and defer shaping the real text to the first frame.
+		ed.SetText(string(gvcode.DetectLineEnding(text)))
+		indent, _, size := gvcode.GuessIndentation(text)
+		v.SoftTab, v.TabWidth = indent == gvcode.Spaces, size
+		v.SetText(gvcode.StripLineEnding(text))
+	}
+	lang := codeLanguage(name)
 	if !v.SoftTab && !strings.HasPrefix(text, "\t") && !strings.Contains(text, "\n\t") {
 		switch lang {
 		case "JSON", "YAML", "JavaScript", "TypeScript", "HTML", "CSS", "Ruby":

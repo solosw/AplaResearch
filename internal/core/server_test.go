@@ -65,7 +65,13 @@ func TestBrowseAndSidebarSnapshot(t *testing.T) {
 	// The GUI's home must never affect remote browsing.
 	setTestHome(t, t.TempDir())
 	server, gui := net.Pipe()
-	go core.Serve(server, s)
+	done := make(chan error, 1)
+	go func() { done <- core.Serve(server, s) }()
+	t.Cleanup(func() {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
 	c, err := link.New(gui)
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +179,10 @@ func TestExternalLifecycle(t *testing.T) {
 		testplugin.Write(t, filepath.Join(src, name+".exe"))
 	}
 	prepare("1.0.0", "jsonrpc", "test")
-	snap = update(link.Request{Op: "install", Path: src})
+	snap, err = client.UpdateArchive(ctx, link.Request{Op: "install"}, testplugin.Archive(t, src))
+	if err != nil || snap.Warning != "" {
+		t.Fatalf("install: %+v %v", snap, err)
+	}
 	if len(snap.Plugins) != 1 || snap.Plugins[0].Version != "1.0.0" || snap.Plugins[0].Enabled {
 		t.Fatalf("install: %+v", snap)
 	}
@@ -190,14 +199,16 @@ func TestExternalLifecycle(t *testing.T) {
 		t.Fatalf("workspace in RPC: %s %v", b, err)
 	}
 	prepare("2.0.0", "stream", "workspace")
-	reject(link.Request{Op: "update", Path: src, ID: "demo"})
+	archive := testplugin.Archive(t, src)
+	upgrade := link.Request{Op: "update", ID: "demo"}
 	reject(link.Request{Op: "uninstall", ID: "demo"})
-	update(link.Request{Op: "enable", ID: "demo"})
-	snap = update(link.Request{Op: "update", ID: "demo", Path: src})
-	if len(snap.Plugins) != 1 || snap.Plugins[0].Version != "2.0.0" || snap.Plugins[0].Enabled {
+	snap, err = client.UpdateArchive(ctx, upgrade, archive)
+	if err != nil || snap.Warning != "" {
+		t.Fatalf("update: %+v %v", snap, err)
+	}
+	if len(snap.Plugins) != 1 || snap.Plugins[0].Version != "2.0.0" || !snap.Plugins[0].Enabled {
 		t.Fatalf("update: %+v", snap)
 	}
-	update(link.Request{Op: "enable", ID: "demo", Enabled: true})
 	ch, err := client.OpenStream(ctx, "demo")
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +216,9 @@ func TestExternalLifecycle(t *testing.T) {
 	data := make([]byte, len(project))
 	if _, err := io.ReadFull(ch, data); err != nil || string(data) != project {
 		t.Fatalf("workspace in stream: %q %v", data, err)
+	}
+	if _, err := client.UpdateArchive(ctx, upgrade, archive); err == nil || err.Error() != store.ErrRunning.Error() {
+		t.Fatalf("active stream did not block update: %v", err)
 	}
 	update(link.Request{Op: "enable", ID: "demo"})
 	reject(link.Request{Op: "uninstall", ID: "demo"})
@@ -258,7 +272,13 @@ func TestHostCallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	server, desktop := net.Pipe()
-	go core.Serve(server, s)
+	done := make(chan error, 1)
+	go func() { done <- core.Serve(server, s) }()
+	t.Cleanup(func() {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
 	session, err := yamux.Client(desktop, nil)
 	if err != nil {
 		t.Fatal(err)

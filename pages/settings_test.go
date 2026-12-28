@@ -378,7 +378,7 @@ func TestSettingsSearchLayout(t *testing.T) {
 		{"左栏", "layout:settings:pane:left"}, {"中栏", "layout:settings:pane:center"}, {"显示右侧面板", "layout:settings:pane:right"},
 		{"通知", "settings:open:apla.notification"}, {"  sSh ", "settings:open:apla.connection"},
 		{"连接管理", "settings:open:apla.connection"}, {"安装", "settings:open:apla.plugins"},
-		{"Git仓库", "settings:open:apla.plugins"}, {"https git 仓库", "settings:open:apla.plugins"},
+		{"官方", "settings:open:apla.plugins"}, {"远程 ZIP", "settings:open:apla.plugins"},
 	} {
 		clear(d.buttons)
 		d.search.SetText(tc.query)
@@ -598,9 +598,6 @@ func TestSettingsPluginModal(t *testing.T) {
 		return D{Size: size}
 	}
 	draw()
-	d.picker.onPackage = func(string) {}
-	draw()
-	d.clearPicker()
 	draw()
 	modal := d.pluginModal
 	d.show("apla.settings")

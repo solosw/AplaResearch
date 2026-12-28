@@ -2,6 +2,8 @@
 package testplugin
 
 import (
+	"archive/zip"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +39,51 @@ func Binary(t *testing.T, system, arch, version string) []byte {
 	}
 	binaries[key] = b
 	return b
+}
+
+// Archive packages a fixture for the same ZIP upload path as the desktop.
+func Archive(t *testing.T, dir string) string {
+	t.Helper()
+	name := filepath.Join(t.TempDir(), "plugin.zip")
+	f, err := os.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := zip.NewWriter(f)
+	if err := w.AddFS(os.DirFS(dir)); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// WriteSystem packages the same host-callback fixture under any plugin ID.
+func WriteSystem(t *testing.T, dir, id string) {
+	t.Helper()
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	entry := "bin/" + platform + "/system"
+	if runtime.GOOS == "windows" {
+		entry += ".exe"
+	}
+	Write(t, filepath.Join(dir, entry))
+	manifest, err := json.Marshal(map[string]any{
+		"id": id, "name": "系统信息", "version": "1.0.0",
+		"entries": map[string]string{platform: entry},
+		"sidebar": map[string]bool{"folders": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func Write(t *testing.T, path string) {

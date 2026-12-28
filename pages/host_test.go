@@ -252,7 +252,7 @@ func TestHostCancellation(t *testing.T) {
 				want = net.ErrClosed
 			case "disable":
 				d.plugins[0].Enabled = false
-				d.processHostCalls()
+				d.ProcessHostCalls()
 				want = nil
 			}
 			select {
@@ -263,7 +263,7 @@ func TestHostCancellation(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("callback still waiting for a frame")
 			}
-			d.processHostCalls()
+			d.ProcessHostCalls()
 			if len(d.notices.history) != 0 {
 				t.Fatal("late notification published")
 			}

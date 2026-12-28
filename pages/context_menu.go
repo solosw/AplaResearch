@@ -38,6 +38,7 @@ func secondaryPress(g C, tag event.Tag, size image.Point) (image.Point, bool) {
 type contextAction struct {
 	id, title, shortcut string
 	icon                *widget.Icon
+	pluginIcon          string
 	danger              bool
 	run                 func()
 }
@@ -217,7 +218,7 @@ func (m *contextMenu) draw(g C, d *Desktop, items []contextAction) {
 					if hot || a.danger {
 						tint = fg
 					}
-					cells = append(cells, fixed(glyph(a.icon, 16, tint)))
+					cells = append(cells, fixed(d.pluginIcons.widget(a.pluginIcon, 16, glyph(a.icon, 16, tint))))
 				}
 				cells = append(cells, grow(d.singleLine(a.title, fg)))
 				if a.shortcut != "" && size.X >= g.Sp(228) {

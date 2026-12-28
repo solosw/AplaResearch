@@ -74,6 +74,7 @@ func (u *pluginSourceUI) frame() {
 		u.t.Fatalf("unexpected page size %v", got)
 	}
 	window.Pop()
+	u.d.finishDrag(g, 0)
 	u.router.Frame(&u.ops)
 }
 
@@ -92,7 +93,7 @@ func (u *pluginSourceUI) click(id string) {
 func (u *pluginSourceUI) wait() {
 	u.t.Helper()
 	deadline := time.After(3 * time.Second)
-	for u.m.catalog.done != nil || u.m.zipPicker.done != nil {
+	for u.m.catalog.done != nil || u.m.pending != nil {
 		select {
 		case <-u.wake:
 			u.frame()
@@ -101,6 +102,16 @@ func (u *pluginSourceUI) wait() {
 		}
 	}
 	u.frame()
+}
+
+func (u *pluginSourceUI) drop(paths ...string) {
+	u.t.Helper()
+	u.d.queueNativeDrag("drop", 460, 265, paths)
+	u.frame()
+	u.wait()
+	if u.d.busy || u.d.pluginModal == nil || u.m.source != "drop" || u.m.form.Path != "" {
+		u.t.Fatalf("drop did not wait for confirmation: source=%q form=%+v problem=%s", u.m.source, u.m.form, u.m.problem)
+	}
 }
 
 func (u *pluginSourceUI) expect(words ...string) {
@@ -177,14 +188,16 @@ func TestPluginOfficialSources(t *testing.T) {
 		}
 	}
 	u.click("plugin.pick:one")
-	u.expect("请先停用插件再更新或卸载。", "更新", "卸载")
+	u.expect("空闲时可直接更新，卸载前需停用。", "更新", "卸载")
 	u.click("plugin.usage")
 	u.expect("打开示例面板。")
 	u.click("plugin.settings")
 	u.click("plugin.update:one")
+	u.expect("更新插件 · one", "远程 ZIP")
+	u.click("plugin.cancel")
 	u.click("plugin.remove:one")
 	if d.pluginModal != nil || d.busy || m.catalog.done != nil {
-		t.Fatal("enabled plugin allowed management or implicit check")
+		t.Fatal("enabled plugin allowed uninstall or implicit check")
 	}
 	u.click("plugin.back")
 	u.click("plugin.pick:two")
@@ -215,12 +228,11 @@ func TestPluginOfficialSources(t *testing.T) {
 	plugins := []releases.Plugin{{ID: "new", Name: "New", Version: "1.0.0", Description: "新插件", Asset: "new.zip"}, {ID: "one", Name: "One", Version: "2.0.0"}, {ID: "two", Name: "Two", Version: "0.9.0"}}
 	results <- releaseResult{plugins: plugins}
 	u.wait()
-	u.expect("新插件", "可安装", "请先停用再更新", "无更新")
+	u.expect("新插件", "可安装", "可更新 · 已装", "无更新")
 	u.click("plugin.release:one")
 	u.click("plugin.release:two")
-	u.click("plugin.confirm:install:")
-	if m.selectedRelease != nil || d.busy {
-		t.Fatal("enabled or older release was selectable")
+	if m.selectedRelease != &plugins[1] || d.busy {
+		t.Fatal("enabled plugin update was blocked or older release was selectable")
 	}
 	u.click("plugin.release:new")
 	u.expect("已选择")
@@ -250,7 +262,7 @@ func TestPluginOfficialSources(t *testing.T) {
 	u.click("plugin.pick:two")
 	u.click("plugin.update:two")
 	u.expect("更新插件 · two", "已选择", "可更新")
-	if m.form.ID != "two" || m.selectedRelease == nil || m.selectedRelease.ID != "two" || m.form.Path != "" {
+	if m.source != "official" || m.form.ID != "two" || m.selectedRelease == nil || m.selectedRelease.ID != "two" || m.form.Path != "" {
 		t.Fatal("update did not target the card's ID")
 	}
 }
@@ -340,10 +352,12 @@ func TestPluginDownloadLifecycle(t *testing.T) {
 	}
 	const base = "https://github.com/solosw/AplaResearch/releases/latest/download/"
 	const source = "https://plugins.invalid/demo.zip"
+	const newer = "https://plugins.invalid/newer.zip"
 	update := archive(2)
 	original := http.DefaultTransport
 	http.DefaultTransport = pluginDownloadFixtures{
 		source:                archive(1),
+		newer:                 archive(3),
 		base + "plugins.json": fmt.Appendf(nil, `{"plugins":[{"id":"demo","name":"Demo","asset":"demo.zip","version":"2","sha256":"%x"}]}`, sha256.Sum256(update)),
 		base + "demo.zip":     update,
 	}
@@ -354,7 +368,7 @@ func TestPluginDownloadLifecycle(t *testing.T) {
 		completeOperation(t, u.d)
 		u.frame()
 		p := installedPlugin(u.d.plugins, "demo")
-		if u.d.pluginModal != nil || p.Version != version || p.Enabled || (p.ID == "") != (version == "") {
+		if u.d.pluginModal != nil || p.Version != version || p.Enabled != (action == "update:demo") || (p.ID == "") != (version == "") {
 			t.Fatalf("%s: %+v %s", action, p, u.m.problem)
 		}
 	}
@@ -362,7 +376,22 @@ func TestPluginDownloadLifecycle(t *testing.T) {
 	u.click("plugin.install")
 	u.click("plugin.source:remote")
 	u.m.path.SetText(source)
+	busy := &uiEntry{owner: "demo", page: &pluginPage{editor: &codePage{busy: true}}}
+	w := u.d.active
+	previous := w.ui
+	w.ui = append(w.ui, busy)
+	u.click("plugin.confirm:install:")
+	completeOperation(t, u.d)
+	u.frame()
+	if !strings.Contains(u.m.problem, "保存修改") || installedPlugin(u.d.plugins, "demo").ID != "" {
+		t.Fatal("anonymous ZIP bypassed the editor check", u.m.problem)
+	}
+	busy.owner = "unrelated"
 	confirm("install:", "1")
+	w.ui = previous
+	u.click("plugin.enable:demo")
+	completeOperation(t, u.d)
+	u.frame()
 	u.click("plugin.check")
 	u.wait()
 	u.expect("1 → 2")
@@ -370,6 +399,13 @@ func TestPluginDownloadLifecycle(t *testing.T) {
 	u.click("plugin.update:demo")
 	u.expect("已选择")
 	confirm("update:demo", "2")
+	u.click("plugin.update:demo")
+	u.click("plugin.source:remote")
+	u.m.path.SetText(newer)
+	confirm("update:demo", "3")
+	u.click("plugin.enable:demo")
+	completeOperation(t, u.d)
+	u.frame()
 	u.click("plugin.remove:demo")
 	confirm("uninstall:demo", "")
 	u.click("plugin.install")
@@ -385,8 +421,15 @@ func TestPluginZIPSourceControls(t *testing.T) {
 	d.endpoint = "SSH test"
 	u.frame()
 	u.click("plugin.install")
-	u.click("plugin.source:remote")
-	u.expect("HTTPS", "远程 ZIP", "本机 ZIP", "目录 / Git")
+	u.expect("HTTPS", "远程 ZIP", "官方插件")
+	if m.source != "remote" || d.buttons["plugin.source:remote"] == nil || d.buttons["plugin.source:official"] == nil {
+		t.Fatal("expected ZIP URL by default and the official catalog as the other source")
+	}
+	for id := range d.buttons {
+		if strings.HasPrefix(id, "plugin.source:") && id != "plugin.source:remote" && id != "plugin.source:official" {
+			t.Fatalf("unexpected installation source %q", id)
+		}
+	}
 	for _, raw := range []string{filepath.Join(t.TempDir(), "local.zip"), "/tmp/local.zip", "http://example.invalid/plugin.zip", "https://user:secret@example.invalid/plugin.zip"} {
 		m.path.SetText(raw)
 		u.click("plugin.confirm:install:")
@@ -394,29 +437,9 @@ func TestPluginZIPSourceControls(t *testing.T) {
 			t.Fatal("insecure URL submitted or retained")
 		}
 	}
-	old := nativeZIP
-	t.Cleanup(func() { nativeZIP = old })
 	src := filepath.Join(t.TempDir(), "本机 插件.zip")
-	nativeZIP = func(context.Context) (string, error) { return src, nil }
-	u.click("plugin.source:local")
-	u.expect("本机", "绝对路径", "SSH", "浏览")
-	m.path.SetText("relative.zip")
-	u.click("plugin.confirm:install:")
-	if d.busy || !strings.Contains(m.problem, "绝对路径") {
-		t.Fatal("relative ZIP accepted")
-	}
-	u.click("plugin.zip.browse")
-	u.wait()
-	if m.path.Text() != src || d.pickingPackage() || d.busy || m.form.Path != "" {
-		t.Fatal("SSH did not choose a desktop file")
-	}
-	nativeZIP = func(context.Context) (string, error) { return "", nil }
-	u.click("plugin.zip.browse")
-	u.wait()
-	if m.path.Text() != src {
-		t.Fatal("cancel lost previous path")
-	}
-	write := func(id string, v int) {
+	write := func(id string, v int, accent string) {
+		t.Helper()
 		f, err := os.Create(src)
 		if err != nil {
 			t.Fatal(err)
@@ -426,7 +449,7 @@ func TestPluginZIPSourceControls(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fmt.Fprintf(manifest, `{"id":%q,"name":"Theme","protocol":"theme","version":"%d","colors":{"accent":"#ABCDEF"}}`, id, v); err != nil {
+		if _, err := fmt.Fprintf(manifest, `{"id":%q,"name":"Theme","protocol":"theme","version":"%d","colors":{"accent":%q}}`, id, v, accent); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.Close(); err != nil {
@@ -436,7 +459,23 @@ func TestPluginZIPSourceControls(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("sample", 1)
+	write("sample", 1, "#ABCDEF")
+	u.drop(src)
+	u.expect("Theme", "sample", "1", "当前内核")
+	if m.problem != "" || m.form.Op != "install" || m.form.ID != "" || len(d.plugins) != 0 {
+		t.Fatalf("unexpected install preview: %+v %s", m.form, m.problem)
+	}
+	// Keep the ID and version unchanged so only the ZIP digest can detect replacement.
+	write("sample", 1, "#FEDCBA")
+	u.click("plugin.confirm:install:")
+	if d.busy {
+		completeOperation(t, d)
+		u.frame()
+	}
+	if m.problem == "" || d.pluginModal == nil || len(d.plugins) != 0 {
+		t.Fatal("changed ZIP installed without a fresh preview")
+	}
+	u.drop(src)
 	u.click("plugin.confirm:install:")
 	completeOperation(t, d)
 	u.frame()
@@ -445,22 +484,28 @@ func TestPluginZIPSourceControls(t *testing.T) {
 	}
 	u.click("plugin.pick:sample")
 	u.click("plugin.update:sample")
-	u.click("plugin.source:local")
-	m.path.SetText(src)
 	for _, test := range []struct {
 		id      string
 		version int
-	}{{"other", 2}, {"sample", 1}, {"sample", 2}} {
-		write(test.id, test.version)
+	}{{"other", 2}, {"sample", 1}, {"sample", 0}} {
+		write(test.id, test.version, "#ABCDEF")
+		u.drop(src)
 		u.click("plugin.confirm:update:sample")
-		completeOperation(t, d)
-		u.frame()
-		if test.id == "other" || test.version == 1 {
-			if m.problem == "" || m.path.Text() != src || d.current().Version != "1" || m.form.ID != "sample" || m.form.Path != "" {
-				t.Fatalf("bad update changed target or draft: %s", m.problem)
-			}
-		} else if d.current().Version != "2" || d.pluginModal != nil {
-			t.Fatalf("local ZIP update failed: %s", m.problem)
+		if d.busy || m.problem == "" || d.current().Version != "1" || m.form.ID != "sample" || m.form.Op != "update" {
+			t.Fatalf("bad update accepted or changed target: %+v %s", m.form, m.problem)
 		}
+	}
+	u.click("plugin.cancel")
+	u.click("plugin.back")
+	write("sample", 2, "#ABCDEF")
+	u.drop(src)
+	if m.problem != "" || m.form.Op != "update" || m.form.ID != "sample" {
+		t.Fatalf("list drop did not recognize upgrade: %+v %s", m.form, m.problem)
+	}
+	u.click("plugin.confirm:update:sample")
+	completeOperation(t, d)
+	u.frame()
+	if d.current().Version != "2" || d.pluginModal != nil {
+		t.Fatalf("local ZIP update failed: %s", m.problem)
 	}
 }

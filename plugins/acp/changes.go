@@ -31,6 +31,7 @@ type changeSnapshot struct {
 	workspace, thread string
 	revision          int
 	root              os.FileInfo
+	initial           *changeTree
 }
 
 type changeContent struct {
@@ -45,6 +46,10 @@ type changeTree struct {
 	Limited        bool
 	entries, bytes int
 	deadline       time.Time
+	buf            []byte
+	hashes         map[string][sha256.Size]byte
+	previous       map[string][sha256.Size]byte
+	live           map[string]bool
 }
 
 func validChangePath(name string) bool {
@@ -92,7 +97,7 @@ func changeText(text string) string {
 
 // Pin directories and verify file identity again after open to reject link swaps.
 func (tree *changeTree) capture(dir *os.Root, name, rel string, info os.FileInfo, parent string) bool {
-	if info.Size() > changeMaxFile || info.Size() > int64(changeMaxBytes-tree.bytes) {
+	if info.Size() < 0 || info.Size() > changeMaxFile || info.Size() > int64(changeMaxBytes-tree.bytes) {
 		return false
 	}
 	f, err := dir.OpenFile(name, changeReadFlags, 0)
@@ -104,17 +109,34 @@ func (tree *changeTree) capture(dir *os.Root, name, rel string, info os.FileInfo
 	if err != nil || !os.SameFile(info, current) || !changeOpened(f, current) {
 		return false
 	}
-	data, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
-	if err != nil || int64(len(data)) != info.Size() {
+	// Probe one byte past the stat size so a concurrent grow is skipped too.
+	size := int(info.Size())
+	if cap(tree.buf) < size+1 {
+		tree.buf = make([]byte, min(changeMaxFile+1, max(size+1, 2*cap(tree.buf))))
+	}
+	n, err := io.ReadFull(f, tree.buf[:size+1])
+	if n != size || err != io.ErrUnexpectedEOF && err != io.EOF {
 		return false
 	}
-	tree.bytes += len(data)
-	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		tree.Files[rel] = changeContent{Text: fmt.Sprintf("%x", sha256.Sum256(data)), Binary: true}
-	} else {
-		if bytes.Contains(data, []byte("PRIVATE KEY-----")) {
-			return false
+	tree.bytes += n
+	data := tree.buf[:n]
+	binary := !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0
+	if !binary && bytes.Contains(data, []byte("PRIVATE KEY-----")) {
+		return false
+	}
+	var sum [sha256.Size]byte
+	if tree.hashes != nil || binary {
+		sum = sha256.Sum256(data)
+	}
+	if tree.hashes != nil {
+		tree.hashes[rel] = sum
+		if old, ok := tree.previous[rel]; ok && old == sum {
+			return true
 		}
+	}
+	if binary {
+		tree.Files[rel] = changeContent{Text: fmt.Sprintf("%x", sum), Binary: true}
+	} else {
 		content := changeContent{Text: changeText(string(data))}
 		if content.Text == string(data) && len(data) <= changeReviewLimit {
 			content.Stamp = changeFileStamp(f, current, parent)
@@ -191,21 +213,23 @@ func (tree *changeTree) absent(name string) bool {
 	return true
 }
 
-func (s *changeSnapshot) scan() (*changeTree, error) {
+func (s *changeSnapshot) scan(tree *changeTree) error {
 	dir, err := os.OpenRoot(s.workspace)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer dir.Close()
 	current, err := dir.Stat(".")
 	if err != nil || !os.SameFile(s.root, current) {
-		return nil, errors.New("工作区已被替换，无法比较变更")
+		return errors.New("工作区已被替换，无法比较变更")
 	}
-	tree := &changeTree{Files: make(map[string]changeContent), Ignored: make(map[string]bool), deadline: time.Now().Add(time.Second)}
+	tree.Files = make(map[string]changeContent)
+	tree.Ignored = make(map[string]bool)
+	tree.deadline = time.Now().Add(time.Second)
 	if !tree.walk(dir, "", 0) {
-		return nil, errors.New("无法读取工作区快照")
+		return errors.New("无法读取工作区快照")
 	}
-	return tree, nil
+	return nil
 }
 
 func changeDB(workspace string) (*sql.DB, error) {
@@ -252,7 +276,7 @@ func changeDB(workspace string) (*sql.DB, error) {
  CREATE TRIGGER IF NOT EXISTS delete_chat_changes AFTER DELETE ON chats BEGIN
  DELETE FROM change_files WHERE chat=OLD.id;
  DELETE FROM change_turns WHERE chat=OLD.id;
- END;` + changeReviewSchema)
+ END;` + changeReviewSchema + changeSummarySchema)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -277,16 +301,26 @@ func beginChanges(workspace, thread string, revision int) (*changeSnapshot, erro
 	if err = claimChangeReview(db, s); err != nil {
 		return nil, err
 	}
-	tree, err := s.scan()
-	if err != nil {
+	tree := &changeTree{hashes: make(map[string][sha256.Size]byte)}
+	if err = s.scan(tree); err != nil {
 		return nil, err
 	}
 	var baseline bytes.Buffer
 	writer, _ := flate.NewWriter(&baseline, flate.BestSpeed)
 	enc := json.NewEncoder(writer)
 	enc.SetEscapeHTML(false)
-	if err = enc.Encode(tree); err != nil {
+	// This temporary blob belongs to this turn only. Encode records separately
+	// so json never buffers the entire uncompressed workspace at once.
+	if err = enc.Encode(changeTree{Ignored: tree.Ignored, Limited: tree.Limited}); err != nil {
 		return nil, err
+	}
+	for name, content := range tree.Files {
+		if err = enc.Encode(name); err != nil {
+			return nil, err
+		}
+		if err = enc.Encode(content); err != nil {
+			return nil, err
+		}
 	}
 	if err = writer.Close(); err != nil {
 		return nil, err
@@ -300,6 +334,7 @@ func beginChanges(workspace, thread string, revision int) (*changeSnapshot, erro
 	if err != nil {
 		return nil, err
 	}
+	s.initial = &changeTree{hashes: tree.hashes, Ignored: tree.Ignored, Limited: tree.Limited}
 	return s, nil
 }
 
@@ -313,9 +348,49 @@ type changeFile struct {
 	CanUndo bool   `json:"canUndo"`
 }
 
+func (s *changeSnapshot) readBaseline(db *sql.DB, after *changeTree) (*changeTree, error) {
+	var raw []byte
+	if err := db.QueryRow("SELECT baseline FROM change_turns WHERE chat=? AND revision=? AND baseline IS NOT NULL", s.thread, s.revision).Scan(&raw); err != nil {
+		return nil, err
+	}
+	reader := flate.NewReader(bytes.NewReader(raw))
+	defer reader.Close()
+	dec := json.NewDecoder(io.LimitReader(reader, 128<<20))
+	var before changeTree
+	if err := dec.Decode(&before); err != nil {
+		return nil, err
+	}
+	before.Files = make(map[string]changeContent)
+	var skip json.RawMessage
+	for range s.initial.hashes {
+		var name string
+		if err := dec.Decode(&name); err != nil {
+			return nil, err
+		}
+		if _, ok := s.initial.hashes[name]; !ok {
+			return nil, errors.New("变更快照路径不匹配")
+		}
+		// Only live scans omit unchanged bodies. Reuse one buffer for those
+		// values. The final scan compares the original redacted strings.
+		if after.unchanged(name) {
+			if err := dec.Decode(&skip); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		var content changeContent
+		if err := dec.Decode(&content); err != nil {
+			return nil, err
+		}
+		before.Files[name] = content
+	}
+	return &before, nil
+}
+
 func (s *changeSnapshot) finish() error {
-	after, err := s.scan()
-	if err != nil {
+	// Always recapture full contents and undo stamps, independent of live samples.
+	after := &changeTree{}
+	if err := s.scan(after); err != nil {
 		return err
 	}
 	db, err := changeDB(s.workspace)
@@ -323,14 +398,8 @@ func (s *changeSnapshot) finish() error {
 		return err
 	}
 	defer db.Close()
-	var raw []byte
-	if err = db.QueryRow("SELECT baseline FROM change_turns WHERE chat=? AND revision=? AND baseline IS NOT NULL", s.thread, s.revision).Scan(&raw); err != nil {
-		return err
-	}
-	var before changeTree
-	reader := flate.NewReader(bytes.NewReader(raw))
-	defer reader.Close()
-	if err = json.NewDecoder(io.LimitReader(reader, 128<<20)).Decode(&before); err != nil {
+	before, err := s.readBaseline(db, after)
+	if err != nil {
 		return err
 	}
 	paths := make([]string, 0)

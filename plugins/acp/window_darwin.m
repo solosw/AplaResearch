@@ -72,6 +72,17 @@ static void installMenu(void) {
     NSApp.mainMenu = bar;
 }
 
+// The controller runs on a Go thread. Post an event so AppKit also wakes
+// when the window is hidden and no native input is pending.
+void acpCloseWindow(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp stop:nil];
+        [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+            location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+            subtype:0 data1:0 data2:0] atStart:YES];
+    });
+}
+
 void acpRunWindow(const char *address) {
     @autoreleasepool {
         [NSApplication sharedApplication];

@@ -126,10 +126,10 @@ func TestExternalLifecycle(t *testing.T) {
 	if err = s.SetEnabled(p.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if s.Update(p.ID, next) == nil || s.Uninstall(p.ID) == nil {
-		t.Fatal("changed an enabled plugin")
+	if s.Uninstall(p.ID) == nil {
+		t.Fatal("removed an enabled plugin")
 	}
-	if err = s.SetEnabled(p.ID, false); err != nil {
+	if err = s.CheckUpdate(p.ID); err != nil {
 		t.Fatal(err)
 	}
 	if s.Update(p.ID, externalPackage(t, "other", "2")) == nil {
@@ -147,11 +147,14 @@ func TestExternalLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps, err = s.Plugins()
-	if err != nil || len(ps) != 1 || ps[0].Version != "2" || s.Enabled(p.ID) {
+	if err != nil || len(ps) != 1 || ps[0].Version != "2" || !s.Enabled(p.ID) {
 		t.Fatal(ps, err)
 	}
 	expectTool(t, p.Executable, "2")
 	expectFile(t, filepath.Join(s.Root, "Plugins/demo/assets/icon"), "icon 2")
+	if err = s.SetEnabled(p.ID, false); err != nil {
+		t.Fatal(err)
+	}
 	if err = s.Uninstall(p.ID); err != nil {
 		t.Fatal(err)
 	}

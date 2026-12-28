@@ -3,7 +3,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	_ "embed"
@@ -12,14 +11,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
+	"aplaresearch/internal/pluginworker"
 	"aplaresearch/internal/vuepage"
 )
 
@@ -41,7 +39,7 @@ var settingsJS string
 //go:embed settings.css
 var settingsCSS string
 
-var methods = []string{"chat.info", "chat.save", "chat.history", "chat.read", "chat.state", "chat.action", "chat.open", "chat.connect", "chat.configure", "chat.extensions", "chat.saveExtensions", "chat.changes", "chat.reviewChange", "chat.references", "chat.send", "chat.poll", "chat.cancel", "chat.permission", "chat.reset"}
+var methods = []string{"chat.info", "chat.save", "chat.history", "chat.read", "chat.state", "chat.action", "chat.open", "chat.connect", "chat.configure", "chat.extensions", "chat.saveExtensions", "chat.changes", "chat.reviewChange", "chat.references", "chat.send", "chat.poll", "chat.ping", "chat.cancel", "chat.permission", "chat.reset"}
 
 func source(id, region string) string {
 	css, _ := json.Marshal(style + "\n" + attachmentCSS)
@@ -84,22 +82,31 @@ func main() {
 const maxWindowTheme = 128 << 10
 
 // An independent window has no desktop event stream. Only pass the current
-// palette to its private input pipe, never through the agent environment.
+// palette and font to its private input pipe, never through the agent environment.
 func windowTheme(r io.Reader) vuepage.Theme {
 	var snapshot struct {
 		Kind   string
 		Colors map[string]string
+		Font   vuepage.Font
 	}
 	if json.NewDecoder(io.LimitReader(r, maxWindowTheme)).Decode(&snapshot) != nil || len(snapshot.Colors) == 0 {
 		return vuepage.Theme{}
 	}
-	return vuepage.NewTheme(snapshot.Kind, snapshot.Colors)
+	return vuepage.NewTheme(snapshot.Kind, snapshot.Colors).WithFont(snapshot.Font)
 }
 
 func window() error {
 	c := &chat{workspace: os.Getenv("APLA_WORKSPACE")}
+	return pluginworker.Run("acp", "window", pluginworker.Lease{Busy: c.busy}, c.show)
+}
+
+func (c *chat) show(w *pluginworker.Worker) error {
+	c.worker = w
 	defer c.close()
 	page, err := vuepage.Open(source(rand.Text(), ""), methods, func(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
+		if !w.Accept("", false) {
+			return nil, context.Canceled
+		}
 		var p params
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -121,47 +128,23 @@ func window() error {
 	}
 	defer page.Close()
 	page.SetTheme(windowTheme(os.Stdin))
-	ready()
+	if err = pluginworker.Ready(true); err != nil {
+		return err
+	}
+	defer context.AfterFunc(w.Context(), closeWindow)()
 	return showWindow(page.URL())
 }
 
-// The core closes the plugin's pipes after each RPC. The child must never
-// inherit them. Its own startup pipe reports errors before the RPC returns.
 func startChild(theme json.RawMessage, args ...string) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
+	if len(theme) > maxWindowTheme {
+		theme = nil
 	}
-	cmd := exec.Command(exe, args...)
-	if len(theme) > 0 && len(theme) <= maxWindowTheme {
-		cmd.Stdin = bytes.NewReader(theme)
-	}
-	cmd.Env = agentEnv("")
-	cmd.Env = append(cmd.Env, "APLA_WORKSPACE="+os.Getenv("APLA_WORKSPACE"))
-	cmd.Stderr = os.Stderr
-	in, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	if err = cmd.Start(); err != nil {
-		return err
-	}
-	_ = in.(*os.File).SetReadDeadline(time.Now().Add(5 * time.Second))
-	line, err := bufio.NewReader(in).ReadString('\n')
-	if err != nil || line != "ready\n" {
-		cmd.Process.Kill()
-		cmd.Wait()
-		return errors.New("对话进程启动失败，请检查插件日志")
-	}
-	go cmd.Wait()
-	return nil
+	var ready bool
+	return pluginworker.Start(agentEnv(""), theme, &ready, args...)
 }
 
-func ready() { fmt.Fprintln(os.Stdout, "ready"); os.Stdout.Close() }
-
-// The plugin process receives only APLA_WORKSPACE. Use a small, deterministic
-// search path and the current account's home for agents with local sign-in.
+// Keep workspace and worker ownership metadata out of the Agent environment.
+// Use the current account's home for agents with local sign-in.
 func agentEnv(bin string) []string {
 	u, _ := user.Current()
 	var env, dirs []string
@@ -356,7 +339,7 @@ func serve(r io.Reader, w io.Writer) error {
 		case !slices.Contains(methods, req.Method):
 			code = -32601
 			err = errors.New("未知方法")
-		case req.Method == "chat.connect" || req.Method == "chat.configure" || req.Method == "chat.send" || req.Method == "chat.poll" || req.Method == "chat.permission" || req.Method == "chat.reset" || req.Method == "chat.cancel":
+		case req.Method == "chat.connect" || req.Method == "chat.configure" || req.Method == "chat.send" || req.Method == "chat.poll" || req.Method == "chat.ping" || req.Method == "chat.permission" || req.Method == "chat.reset" || req.Method == "chat.cancel":
 			result, err = relay(workspace, req.Method, p)
 			if err == nil && p.Refresh && (req.Method == "chat.send" || req.Method == "chat.poll" && pollFinished(result)) {
 				if req.Method == "chat.send" && p.Thread == "" && p.Draft != "" {

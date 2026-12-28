@@ -1,0 +1,199 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTerminalManifest(t *testing.T) {
+	data, err := os.ReadFile("plugin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Version string
+		Sidebar json.RawMessage
+	}
+	if json.Unmarshal(data, &manifest) != nil || manifest.Version != "1.3.0" || manifest.Sidebar != nil {
+		t.Fatal("expected terminal 1.3.0 without a sidebar")
+	}
+}
+
+func TestTerminalTabs(t *testing.T) {
+	workspace := t.TempDir()
+	var in, out bytes.Buffer
+	enc := json.NewEncoder(&in)
+	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "plugin.initialize"})
+	for _, id := range []int{2, 3} {
+		enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": "terminal.open", "params": struct{}{}})
+		enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "tab", "result": map[string]bool{"ok": true}})
+	}
+	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "terminal.open", "params": map[string]string{"folder": t.TempDir()}})
+	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 5, "method": "sidebar.activate"})
+	if err := serve(&in, &out, workspace, func() (string, error) { return pageJS, nil }); err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(&out)
+	var registration struct{ Result struct{ Methods []string } }
+	if dec.Decode(&registration) != nil || !slices.Equal(registration.Result.Methods, append([]string{"terminal.open"}, methods...)) {
+		t.Fatal("invalid methods")
+	}
+	var previous string
+	for range 2 {
+		var callback struct {
+			Method string
+			Params struct {
+				ID, Title, Source, Region string
+				Open                      bool
+				Methods                   []string
+			}
+		}
+		var result struct{ Result struct{ OK bool } }
+		if dec.Decode(&callback) != nil || dec.Decode(&result) != nil || callback.Method != "apla.layout.registerPage" ||
+			callback.Params.ID == previous || callback.Params.Region != "tab" || !callback.Params.Open || callback.Params.Source != pageJS ||
+			!strings.HasPrefix(callback.Params.ID, "shell-") || !sessionID.MatchString(strings.TrimPrefix(callback.Params.ID, "shell-")) ||
+			callback.Params.Title != filepath.Base(shellExecutable()) || !slices.Equal(callback.Params.Methods, methods) || !result.Result.OK {
+			t.Fatal("expected a fresh, selected terminal tab")
+		}
+		previous = callback.Params.ID
+	}
+	var denied struct{ Error *struct{ Code int } }
+	if dec.Decode(&denied) != nil || denied.Error == nil || denied.Error.Code != -32602 {
+		t.Fatal("opened a terminal for another workspace")
+	}
+	if dec.Decode(&denied) != nil || denied.Error == nil || denied.Error.Code != -32601 {
+		t.Fatal("accepted the removed sidebar method")
+	}
+}
+
+func TestSessionBounds(t *testing.T) {
+	id := rand.Text()
+	if !validParams("terminal.input", params{Session: id, Data: []byte{3}}) ||
+		validParams("terminal.input", params{Session: id, Data: make([]byte, 32769)}) ||
+		validParams("terminal.poll", params{Session: "../session"}) ||
+		validParams("terminal.poll", params{Session: id, After: -1}) ||
+		validParams("terminal.resize", params{Session: id, Rows: 0, Cols: 80}) ||
+		validParams("terminal.start", params{Rows: 24, Cols: 1001}) {
+		t.Fatal("invalid terminal request validation")
+	}
+	t.Chdir(t.TempDir())
+	raw, _ := json.Marshal(endpoint{Port: 1, Workspace: "other", Secret: rand.Text()})
+	if err := os.WriteFile(id+".json", raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forward("current", "terminal.poll", params{Session: id}); err == nil || !strings.Contains(err.Error(), "工作区") {
+		t.Fatal("did not reject mismatched workspace", err)
+	}
+}
+
+func TestPollAcknowledgement(t *testing.T) {
+	o := output{chunks: make(chan []byte, 2)}
+	o.chunks <- []byte{0xff, 0}
+	o.chunks <- []byte("文本")
+	close(o.chunks)
+	want := append([]byte{0xff, 0}, "文本"...)
+	for range 2 {
+		if r := o.poll(0); r.Done || !bytes.Equal(r.Data, want) {
+			t.Fatalf("lost or corrupt output: %+v", r)
+		}
+	}
+	if o.poll(1).Error == "" || !o.poll(int64(len(want))).Done {
+		t.Fatal("partial acknowledgement or missing EOF")
+	}
+}
+
+func TestCloseWithBackpressure(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a local PTY")
+	}
+	sh, err := startShell(t.TempDir(), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := output{chunks: make(chan []byte, 1)}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		o.pump(sh, stop)
+		close(done)
+	}()
+	command := "printf '%64000s' hello\r"
+	if runtime.GOOS == "windows" {
+		command = "for /L %n in (1,1,2000) do @echo hello\r"
+	}
+	_, err = io.WriteString(sh, command)
+	deadline := time.Now().Add(3 * time.Second)
+	for len(o.chunks) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil || len(o.chunks) == 0 {
+		t.Error("expected unread terminal output", err)
+	}
+	close(stop)
+	if err := sh.Close(); err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked terminal pump after close")
+	}
+	if !errors.Is(sh.Resize(40, 16), os.ErrClosed) || sh.Close() != nil {
+		t.Error("closed shell accepted resize or failed to close twice")
+	}
+}
+
+func TestShellLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a local PTY")
+	}
+	dir := t.TempDir()
+	s, err := startShell(dir, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Resize(93, 29); err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(io.LimitReader(s, 64<<10))
+		out <- string(data)
+	}()
+	wait := make(chan error, 1)
+	go func() { wait <- s.Wait() }()
+	command := "stty size; printf 'apla-%s\\n' ok; exit 0\r"
+	if runtime.GOOS == "windows" {
+		command = "echo apla-^ok & exit 0\r"
+	}
+	if _, err = io.WriteString(s, command); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-wait:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("shell did not exit")
+	}
+	time.AfterFunc(300*time.Millisecond, func() { s.Close() })
+	select {
+	case text := <-out:
+		if !strings.Contains(text, "apla-ok") || runtime.GOOS != "windows" && !strings.Contains(text, "29 93") {
+			t.Fatal("missing terminal output or incorrect size")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("close did not interrupt read")
+	}
+}

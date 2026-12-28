@@ -30,6 +30,10 @@ func (m *pluginManager) selectSection(section string) {
 		m.loading.cancel()
 		m.loading = nil
 	}
+	if m.processes != nil {
+		m.processes.cancel()
+		m.processes = nil
+	}
 	m.section = section
 	m.detailBody.Position = layout.Position{}
 }
@@ -44,8 +48,18 @@ func (m *pluginManager) detailPage(g C, d *Desktop, p link.Plugin, ready bool) D
 	back := d.pluginButton("plugin.back", d.tr("返回插件列表", "Back to plugins"), m.form.Op == "", inset(7, 8, glyph(pluginBackIcon, 20, d.colors.Text)), m.leaveDetail)
 	title := col(4, fixed(row(10, grow(d.pluginHeading(name)), fixed(m.versionStatus(d, p)))), fixed(d.singleLine(desc, d.colors.Muted)))
 	header := row(10, fixed(back), fixed(d.pluginBadge(p)), grow(title), fixed(m.toggle(d, p, ready)))
+	showProcesses := p.Persistent && p.Protocol == "jsonrpc"
+	if m.section == "processes" && !showProcesses {
+		m.selectSection("settings")
+	}
 	var tabs []layout.FlexChild
-	for _, tab := range []struct{ id, caption string }{{"settings", d.tr("设置", "Settings")}, {"usage", d.tr("使用指南", "Usage")}, {"advanced", d.tr("高级", "Advanced")}} {
+	for _, tab := range []struct{ id, caption string }{
+		{"settings", d.tr("设置", "Settings")}, {"usage", d.tr("使用指南", "Usage")},
+		{"processes", d.tr("进程", "Processes")}, {"advanced", d.tr("高级", "Advanced")},
+	} {
+		if tab.id == "processes" && !showProcesses {
+			continue
+		}
 		if tab.id == "advanced" && p.Protocol != "jsonrpc" && p.Protocol != "" {
 			continue
 		}
@@ -57,9 +71,13 @@ func (m *pluginManager) detailPage(g C, d *Desktop, p link.Plugin, ready bool) D
 		tabs = append(tabs, fixed(d.pluginButton("plugin."+tab.id, tab.caption, m.form.Op == "", body, func() { m.selectSection(tab.id) })))
 	}
 	actions := m.packageActions(d, p, ready)
-	bar := row(6, grow(row(4, tabs...)), fixed(actions))
-	if g.Constraints.Max.X < g.Sp(440) {
-		bar = col(4, fixed(row(4, tabs...)), fixed(actions))
+	nav := row(4, tabs...)
+	if showProcesses && g.Constraints.Max.X < g.Sp(360) {
+		nav = col(4, fixed(row(4, tabs[:2]...)), fixed(row(4, tabs[2:]...)))
+	}
+	bar := row(6, grow(nav), fixed(actions))
+	if g.Constraints.Max.X < g.Sp(440) || showProcesses && g.Constraints.Max.X < g.Sp(550) {
+		bar = col(4, fixed(nav), fixed(actions))
 	}
 	children := []layout.FlexChild{fixed(header), fixed(bar), fixed(d.rule)}
 	if d.warning != "" && d.warning != m.problem {
@@ -72,14 +90,16 @@ func (m *pluginManager) detailPage(g C, d *Desktop, p link.Plugin, ready bool) D
 		switch m.section {
 		case "advanced":
 			return d.console(g)
+		case "processes":
+			return m.processPage(g, d, p, ready)
 		case "usage":
 			return m.rows(g, d, m.guide(d, p, ready))
 		}
 		return m.settings(g, d, p, ready)
 	}))
 	footer := d.singleLine(d.pluginTarget(), d.colors.Muted)
-	if p.Enabled {
-		footer = row(10, grow(footer), fixed(d.sub(d.tr("请先停用插件再更新或卸载。", "Disable before updating or uninstalling."))))
+	if p.Enabled && (m.section != "processes" || g.Constraints.Max.X >= g.Sp(440)) {
+		footer = row(10, grow(footer), fixed(d.sub(d.tr("空闲时可直接更新，卸载前需停用。", "Update when idle. Disable before uninstalling."))))
 	}
 	children = append(children, fixed(footer))
 	return col(10, children...)(g)
@@ -119,13 +139,16 @@ func (m *pluginManager) guide(d *Desktop, p link.Plugin, ready bool) []W {
 		return rows
 	}
 	if d.active == nil || d.active.path == "" {
-		if p.SettingsPage || p.ID == "files" || d.events.sources[p.ID] != nil {
+		if p.SettingsPage || p.ID == "files" || p.ID == "terminal" || d.events.sources[p.ID] != nil {
 			rows = append(rows, d.action("plugin.folder", d.tr("打开文件夹", "Open folder"), true, ready, d.pickFolder))
 		}
 		return rows
 	}
 	if e := d.uiEntry(uiKey(d.active, p.ID, "files")); e.pinnedFiles() {
 		rows = append(rows, d.action("plugin.open:files", d.tr("打开文件", "Open Files"), true, ready, func() { d.openUI(e) }))
+	}
+	if p.ID == "terminal" && d.active.terminal.tab != nil {
+		rows = append(rows, d.action("plugin.open:terminal", d.tr("打开终端", "Open Terminal"), true, ready, d.selectTerminal))
 	}
 	for _, item := range d.sidebarButtons() {
 		if item.Plugin == p.ID {
@@ -224,7 +247,7 @@ func (m *pluginManager) settings(g C, d *Desktop, p link.Plugin, ready bool) D {
 // identity were checked on the window goroutine before reaching this method.
 func (m *pluginManager) loadSettings(d *Desktop, w *workspaceSession, id, language string) {
 	if m.loading == nil {
-		client, bound, release := d.pageCall(w.ctx)
+		client, bound, release := d.pageCall(w.ctx, w)
 		if client != w.client || sessionFromContext(bound) != w || !w.currentUISource(bound, id) {
 			release()
 			return

@@ -466,6 +466,7 @@ func (t *fileTree) node(g C, d *Desktop, p *codePage, n *fileNode) D {
 		}
 	}, func() { t.selectNode(p, n) })(g)
 	if t.mode == "" && !p.busy {
+		d.fileDragSource(g, &n.treeEntry, dims.Size, p, rel)
 		if _, ok := secondaryPress(g, n, dims.Size); ok {
 			t.pressed = n
 		}
@@ -593,7 +594,7 @@ func (t *fileTree) draw(g C, d *Desktop, p *codePage) D {
 			if t.mode == "delete" {
 				return t.confirmDelete(g, d, p)
 			}
-			return p.fileHeader(g, func(g C) D { return t.toolbar(g, d, p) }, p.active == nil)
+			return fileHeader(g, func(g C) D { return t.toolbar(g, d, p) })
 		}
 		list := func(g C) D {
 			nodes := t.rows()

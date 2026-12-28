@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
@@ -116,6 +118,9 @@ func execute(root *os.Root, method string, p params) (any, error) {
 }
 
 func operate(root *os.Root, method string, p params) (any, error) {
+	if method == "files.identify" {
+		return identify(root, p.Paths)
+	}
 	if method == "files.search" {
 		return search(root, p.Query)
 	}
@@ -197,6 +202,53 @@ func operate(root *os.Root, method string, p params) (any, error) {
 		return ok, nil
 	}
 	return nil, errors.New("未知文件操作")
+}
+
+type identifiedEntry struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Size int64  `json:"size"`
+	MIME string `json:"mime"`
+}
+
+func identify(root *os.Root, paths []string) (any, error) {
+	if len(paths) == 0 || len(paths) > 64 {
+		return nil, errors.New("请提供 1 至 64 个文件或目录")
+	}
+	items := make([]identifiedEntry, 0, len(paths))
+	for _, path := range paths {
+		if filepath.IsAbs(path) {
+			// Rel cleans its input. Never collapse a traversal through a link.
+			rel, err := filepath.Rel(root.Name(), path)
+			if err != nil || filepath.Clean(path) != filepath.FromSlash(path) || !filepath.IsLocal(rel) {
+				return nil, errors.New("只能识别当前工作区内的文件或目录")
+			}
+			path = filepath.ToSlash(rel)
+		}
+		dir, name, err := parentDir(root, path, nil)
+		if err != nil {
+			return nil, err
+		}
+		info, err := dir.Lstat(name)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		if !safeEntry(info) {
+			return nil, errors.New("不支持链接或特殊文件")
+		}
+		item := identifiedEntry{Path: path, Name: name, Kind: "directory", MIME: "inode/directory"}
+		if !info.IsDir() {
+			item.Kind, item.Size = "file", info.Size()
+			item.MIME, _, _ = strings.Cut(mime.TypeByExtension(filepath.Ext(name)), ";")
+			if item.MIME == "" {
+				item.MIME = "application/octet-stream"
+			}
+		}
+		items = append(items, item)
+	}
+	return map[string]any{"items": items}, nil
 }
 
 type entry struct {

@@ -3,6 +3,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/repository"
 	"aplaresearch/internal/rpc"
 	"aplaresearch/internal/store"
 	"github.com/hashicorp/yamux"
@@ -24,15 +24,19 @@ import (
 
 type workspaceTask struct {
 	path   string
+	pinID  string
 	cancel context.CancelFunc
 }
 
 type server struct {
-	store   *store.Store
-	fetch   func(context.Context, string) (string, func(), error)
-	mu      sync.Mutex
-	running map[string]int
-	tasks   map[*workspaceTask]struct{}
+	store    *store.Store
+	mu       sync.Mutex
+	running  map[string]int
+	tasks    map[*workspaceTask]struct{}
+	owner    string
+	pool     map[*resident]struct{}
+	exits    []link.ProcessInfo
+	monitors sync.WaitGroup
 }
 
 func Serve(conn io.ReadWriteCloser, s *store.Store) error {
@@ -42,11 +46,13 @@ func Serve(conn io.ReadWriteCloser, s *store.Store) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := &server{
-		store: s, fetch: repository.Fetch,
+		store: s.ForConnection(),
+		owner: rand.Text(), pool: make(map[*resident]struct{}),
 		running: make(map[string]int), tasks: make(map[*workspaceTask]struct{}),
 	}
 	var workers sync.WaitGroup
-	defer func() { cancel(); session.Close(); workers.Wait() }()
+	workers.Go(func() { srv.reap(ctx) })
+	defer func() { cancel(); session.Close(); workers.Wait(); srv.shutdown() }()
 	for {
 		stream, err := session.Accept()
 		if err != nil {
@@ -63,7 +69,7 @@ func snapshot(s *store.Store) *link.Snapshot {
 	ps, pluginErr := s.Plugins()
 	current, recent, opened, workspaceErr := s.WorkspaceSnapshot()
 	out := &link.Snapshot{
-		Platform: store.Platform, Root: s.Root, Workspace: current, Recent: recent, OpenWorkspaces: opened,
+		Platform: store.Platform, Root: s.Root, Workspace: current, Recent: recent, OpenWorkspaces: opened, PageLeases: true,
 	}
 	if err := errors.Join(pluginErr, workspaceErr); err != nil {
 		out.Warning = err.Error()
@@ -71,9 +77,9 @@ func snapshot(s *store.Store) *link.Snapshot {
 	for _, p := range ps {
 		enabled := p.Enabled
 		out.Plugins = append(out.Plugins, link.Plugin{
-			ID: p.ID, Name: p.Name, Description: p.Description, Protocol: p.Protocol,
+			ID: p.ID, Name: p.Name, Description: p.Description, Protocol: p.Protocol, Icon: p.Icon,
 			Executable: p.Executable, Version: p.Version, Enabled: enabled,
-			SettingsPage: p.SettingsPage, Usage: p.Usage, UsageEn: p.UsageEn,
+			SettingsPage: p.SettingsPage, Usage: p.Usage, UsageEn: p.UsageEn, Persistent: p.Persistent,
 		})
 		if enabled && p.Protocol == "theme" {
 			if out.Themes == nil {
@@ -131,15 +137,18 @@ func (srv *server) dispatch(ctx context.Context, stream net.Conn, req link.Reque
 		err = s.Workspace(req.Op, req.Path)
 	case "workspace.close":
 		err = srv.closeWorkspace(req.Path)
-	case "install", "update", "uninstall":
-		err = srv.changePackage(ctx, stream, req)
-	case "enable":
-		srv.mu.Lock()
-		if _, err = srv.find(req.ID); err == nil {
-			err = s.SetEnabled(req.ID, req.Enabled)
+	case "uninstall":
+		unlock, lockErr := srv.packageLock(ctx, req.ID)
+		if lockErr != nil {
+			return lockErr
 		}
-		srv.mu.Unlock()
-	case "call", "stream":
+		err = s.Uninstall(req.ID)
+		unlock()
+	case "enable":
+		err = srv.toggle(ctx, req.ID, req.Enabled)
+	case "processes", "process.stop":
+		return srv.processRequest(ctx, stream, req)
+	case "call", "stream", "pin":
 		return srv.execute(ctx, stream, req)
 	default:
 		return fmt.Errorf("不支持的操作 %q", req.Op)
@@ -151,23 +160,42 @@ func (srv *server) dispatch(ctx context.Context, stream net.Conn, req link.Reque
 }
 
 func (srv *server) closeWorkspace(path string) error {
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	// A legacy close has no explicit target on this connection.
-	if err := srv.store.Workspace("workspace.close", path); err != nil || path == "" {
+	path, closing, err := srv.closeWorkspaceTasks(path)
+	if err != nil || path == "" {
 		return err
 	}
+	closeResidents(closing)
+	srv.stopWorkers(path)
+	return nil
+}
+
+func (srv *server) closeWorkspaceTasks(path string) (string, []*resident, error) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	target := path
+	if path == "" {
+		current, _, err := srv.store.Workspaces()
+		if err != nil {
+			return "", nil, err
+		}
+		target = current
+	}
+	if err := srv.store.Workspace("workspace.close", path); err != nil || target == "" {
+		return "", nil, err
+	}
+	path = target
 	// The store accepts ~/ paths even when the directory has disappeared.
 	if path[0] == '~' {
 		path = filepath.Join(filepath.Dir(srv.store.Root), path[1:])
 	}
 	path = filepath.Clean(path)
+	closing := srv.retire(func(r *resident) bool { return r.info.Workspace == path })
 	for task := range srv.tasks {
 		if task.path == path {
 			task.cancel()
 		}
 	}
-	return nil
+	return path, closing, nil
 }
 
 // The single reader handles both callback replies and FIN. A local yamux Close
@@ -196,68 +224,17 @@ func watchStream(parent context.Context, stream net.Conn, replies chan<- link.Re
 
 var errRunning = store.ErrRunning
 
-func (srv *server) checkUpdate(id string) error {
+func (srv *server) packageLock(ctx context.Context, id string) (func(), error) {
 	srv.mu.Lock()
-	defer srv.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		srv.mu.Unlock()
+		return nil, err
+	}
 	if srv.running[id] != 0 {
-		return errRunning
+		srv.mu.Unlock()
+		return nil, errRunning
 	}
-	return srv.store.CheckUpdate(id)
-}
-
-func (srv *server) changePackage(ctx context.Context, stream net.Conn, req link.Request) error {
-	if link.IsRepository(req) {
-		stream.SetDeadline(time.Now().Add(2 * time.Minute))
-		var stop context.CancelFunc
-		ctx, stop = watchStream(ctx, stream, nil)
-		defer stop()
-		if req.Op == "update" {
-			if err := srv.checkUpdate(req.ID); err != nil {
-				return err
-			}
-		}
-		// Download without holding either lock. Both operations recheck
-		// the current version and enabled state before publication.
-		download, cancel := context.WithTimeout(ctx, 100*time.Second)
-		defer cancel()
-		dir, cleanup, err := srv.fetch(download, req.Path)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		if err := download.Err(); err != nil {
-			return err
-		}
-		req.Path = dir
-	}
-	lock := srv.packageLock(ctx)
-	if req.Op == "install" {
-		return srv.store.InstallWithLock(req.Path, lock)
-	}
-	unlock, err := lock(req.ID)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if req.Op == "update" {
-		return srv.store.Update(req.ID, req.Path)
-	}
-	return srv.store.Uninstall(req.ID)
-}
-
-func (srv *server) packageLock(ctx context.Context) func(string) (func(), error) {
-	return func(id string) (func(), error) {
-		srv.mu.Lock()
-		if err := ctx.Err(); err != nil {
-			srv.mu.Unlock()
-			return nil, err
-		}
-		if srv.running[id] != 0 {
-			srv.mu.Unlock()
-			return nil, errRunning
-		}
-		return srv.mu.Unlock, nil
-	}
+	return srv.mu.Unlock, nil
 }
 
 func (srv *server) find(id string) (store.Plugin, error) {
@@ -289,7 +266,7 @@ func (srv *server) execute(ctx context.Context, stream net.Conn, req link.Reques
 		return err
 	}
 	var task *workspaceTask
-	if req.Workspace != nil && workspace != "" {
+	if req.Op == "pin" || workspace != "" && (req.Workspace != nil || req.Op == "call") {
 		task = &workspaceTask{path: workspace}
 		ctx, task.cancel = context.WithCancel(ctx)
 		defer task.cancel()
@@ -311,7 +288,12 @@ func (srv *server) execute(ctx context.Context, stream net.Conn, req link.Reques
 	if err != nil {
 		return err
 	}
-	defer release()
+	// The first persistent call hands its pin to the process monitor.
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if req.Op == "stream" {
 		if p.Protocol != "stream" {
 			return errors.New("该插件没有声明原始流接口")
@@ -320,6 +302,30 @@ func (srv *server) execute(ctx context.Context, stream net.Conn, req link.Reques
 	}
 	if p.Protocol != "jsonrpc" {
 		return errors.New("该插件没有声明 JSON-RPC 接口")
+	}
+	if (req.Op == "pin" && p.Version != req.Path) || (req.PluginVersion != "" && p.Version != req.PluginVersion) {
+		return errors.New("插件版本已变更，请重新打开页面")
+	}
+	if req.Op == "pin" {
+		if p.Persistent {
+			srv.mu.Lock()
+			if !srv.store.Enabled(p.ID) {
+				srv.mu.Unlock()
+				return errors.New("插件已停用")
+			}
+			task.pinID = p.ID
+			srv.mu.Unlock()
+		}
+		if err := link.Write(stream, link.Reply{}); err != nil {
+			return err
+		}
+		stream.SetDeadline(time.Time{})
+		stop := context.AfterFunc(ctx, func() { stream.SetReadDeadline(time.Now()) })
+		defer stop()
+		// No data is expected. FIN, workspace closure or disconnect releases the lock.
+		var b [1]byte
+		_, _ = stream.Read(b[:])
+		return nil
 	}
 	var raw json.RawMessage
 	if len(req.Params) == 0 {
@@ -356,7 +362,18 @@ func (srv *server) execute(ctx context.Context, stream net.Conn, req link.Reques
 	}
 	callCtx, cancel := watchStream(ctx, stream, replies)
 	defer cancel()
-	if err := rpc.CallWithHost(callCtx, p.Executable, p.DataPath, p.LogPath, workspace, req.Method, req.Params, &raw, host); err != nil {
+	if p.Persistent {
+		callCtx, timeout := context.WithTimeout(callCtx, 12*time.Second)
+		defer timeout()
+		proc, done, err := srv.borrow(callCtx, p, workspace, req.Method, &release)
+		if err != nil {
+			return err
+		}
+		defer done()
+		if err := proc.Call(callCtx, req.Method, req.Params, &raw, host); err != nil {
+			return err
+		}
+	} else if err := rpc.CallWithHost(callCtx, p.Executable, p.DataPath, p.LogPath, workspace, req.Method, req.Params, &raw, host); err != nil {
 		return err
 	}
 	return link.Write(stream, link.Reply{Result: raw})

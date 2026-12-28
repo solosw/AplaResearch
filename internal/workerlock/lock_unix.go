@@ -1,6 +1,6 @@
 //go:build !windows
 
-package store
+package workerlock
 
 import (
 	"os"
@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func lockFile(f *os.File, exclusive, try bool) error {
+func LockFile(f *os.File, exclusive, try bool) error {
 	flags := unix.LOCK_SH
 	if exclusive {
 		flags = unix.LOCK_EX

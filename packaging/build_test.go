@@ -2,10 +2,14 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -53,6 +57,50 @@ func TestPluginManifests(t *testing.T) {
 	}
 }
 
+func TestPluginIcon(t *testing.T) {
+	t.Chdir(t.TempDir())
+	src := filepath.Join("plugins", "demo")
+	if err := os.MkdirAll(filepath.Join(src, "art"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var icon bytes.Buffer
+	if err := png.Encode(&icon, image.NewRGBA(image.Rect(0, 0, 32, 32))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "art", "test.png"), icon.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	entries := map[string]string{}
+	for _, system := range systems {
+		for _, arch := range architectures {
+			entries[system+"-"+arch] = target{system, arch}.pluginEntry("demo")
+		}
+	}
+	manifest, err := json.Marshal(map[string]any{"id": "demo", "name": "Demo", "version": "1", "icon": "art/test.png", "entries": entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "plugin.json"), manifest, 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := readManifest("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(info)
+	var indexed struct{ Icon string }
+	if err != nil || json.Unmarshal(data, &indexed) != nil || indexed.Icon != base64.StdEncoding.EncodeToString(icon.Bytes()) {
+		t.Fatalf("invalid index: %s, %v", data, err)
+	}
+	dir := t.TempDir()
+	if err := copyPluginAssets(src, dir, info); err != nil {
+		t.Fatal(err)
+	}
+	if copied, err := os.ReadFile(filepath.Join(dir, "art", "test.png")); err != nil || !bytes.Equal(copied, icon.Bytes()) {
+		t.Fatalf("packaged icon: %v", err)
+	}
+}
+
 func TestPluginArchive(t *testing.T) {
 	src, dir := t.TempDir(), t.TempDir()
 	assets := []string{"plugin.json", "page.js", "chat.css", "assets/icons/test.svg", "static/data.json"}
@@ -65,7 +113,7 @@ func TestPluginArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := copyPluginAssets(src, dir); err != nil {
+	if err := copyPluginAssets(src, dir, pluginInfo{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "runner"), []byte("test"), 0755); err != nil {

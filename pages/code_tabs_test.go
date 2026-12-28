@@ -36,6 +36,48 @@ func codeTabsFixture(names ...string) *codePage {
 	return p
 }
 
+func TestLargeDocumentSwitch(t *testing.T) {
+	p := codeTabsFixture("index.py", "other.txt")
+	a, b := p.docs[0], p.docs[1]
+	src := strings.Repeat("  print('文字')\r\n", 1800)
+	a.ed = newCodeEditor(p.d, a.name, src)
+	a.saved = a.ed.Text()
+	a.wrap = true
+	a.ed.TextView().SetWrapLine(true)
+	g := C{Ops: new(op.Ops), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(450, 250))}
+	p.editor(g)
+	old := a.ed
+	old.TextView().SetCaret(60, 33)
+	old.TextView().ScrollRel(0, 890)
+	scroll := old.TextView().ScrollOff()
+	p.selectDoc(b, 0, 0)
+	if a.ed == old || a.restore == nil || a.ed.Text() != a.saved {
+		t.Fatal("large read-only tab retained its layout or lost its buffer")
+	}
+	p.selectDoc(a, 0, 0)
+	g.Ops.Reset()
+	p.editor(g)
+	if x, y := a.ed.Selection(); x != 60 || y != 33 || scroll.Y == 0 || a.ed.TextView().ScrollOff() != scroll {
+		t.Fatalf("restore %d:%d %v want %v", x, y, a.ed.TextView().ScrollOff(), scroll)
+	}
+	if v := a.ed.TextView(); !v.WrapLine || !v.SoftTab || v.TabWidth != 2 || a.ed.PrepareForSave(a.ed.Text()) != src {
+		t.Fatal("lost wrap, indentation or CRLF")
+	}
+	old = a.ed
+	a.ed.Insert("draft")
+	a.changed()
+	p.selectDoc(b, 0, 0)
+	if a.ed != old || !a.dirty {
+		t.Fatal("draft lost")
+	}
+	p.selectDoc(a, 0, 0)
+	a.saved, a.dirty = a.ed.Text(), false
+	p.selectDoc(b, 0, 0)
+	if _, ok := a.ed.TextView().Undo(); !ok || a.ed.PrepareForSave(a.ed.Text()) != src {
+		t.Fatal("lost undo after save")
+	}
+}
+
 func TestCodeDocumentTabs(t *testing.T) {
 	p := codeTabsFixture("a/main.go", "b/main.go", "file.json", strings.Repeat("long", 24)+".go")
 	a, b, c, long := p.docs[0], p.docs[1], p.docs[2], p.docs[3]

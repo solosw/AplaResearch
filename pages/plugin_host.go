@@ -62,9 +62,9 @@ func decodeUIRequest(method string, params json.RawMessage) (*uiRequest, error) 
 		switch page.Region {
 		case "":
 			page.Region = UITab
-		case UITab, UIRight, UIBottom, UISettings:
+		case UILeft, UITab, UIRight, UIBottom, UISettings:
 		default:
-			return nil, errors.New("页面位置必须为 tab、right、bottom 或 settings")
+			return nil, errors.New("页面位置必须为 left、tab、right、bottom 或 settings")
 		}
 		if page.Kind == "editor" {
 			if page.Region != UITab || page.Entry != "" || page.Source != "" || page.Methods != nil {

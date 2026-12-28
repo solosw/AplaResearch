@@ -1,6 +1,7 @@
 package pages
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"aplaresearch/internal/transport"
 	"aplaresearch/internal/vault"
 	"gioui.org/layout"
+	"gioui.org/widget"
 	"gioui.org/widget/material"
 )
 
@@ -26,6 +28,10 @@ func (p sshProfile) passwordAccount() string {
 	if p.Auth == "key" {
 		return "key:" + account
 	}
+	if p.DeviceID != "" {
+		// Bind an opaque, per-write keychain item to the exact pinned identity.
+		return fmt.Sprintf("device:%x", sha256.Sum256([]byte(account+"\x00"+p.DeviceID)))
+	}
 	return account
 }
 
@@ -39,40 +45,73 @@ type sshVault struct {
 type sshPasswords struct {
 	writeMu   sync.Mutex
 	store     *sshVault
+	device    *sshVault
 	legacyGet func(string) (string, error)
 	saving    sshProfile // Non-sensitive identity survives a form reset by a concurrent preferences update.
 	deleting  map[string]*passwordDeletion
 }
 
-func (p *sshPasswords) backend() sshVault {
+func (p *sshPasswords) deviceBackend() sshVault {
+	if p.device != nil {
+		return *p.device
+	}
+	return sshVault{available: vault.DeviceAvailable, get: vault.DeviceGet, remove: vault.DeviceDelete,
+		prepareWrite: func(account string) (func([]byte) error, error) {
+			return func(value []byte) error { return vault.DevicePut(account, value) }, nil
+		},
+	}
+}
+
+func (p *sshPasswords) database() sshVault {
 	if p.store != nil {
 		return *p.store
 	}
 	return sshVault{available: true, remove: vault.DeleteStored}
 }
 
+// Close also uses this path to discard a pending save before UI adoption.
+func (p *sshPasswords) backend() sshVault {
+	return p.forProfile(p.saving)
+}
+
+func (p *sshPasswords) forProfile(profile sshProfile) sshVault {
+	if profile.DeviceID != "" {
+		return p.deviceBackend()
+	}
+	return p.database()
+}
+
+func (d *Desktop) useDevice(p sshProfile) bool {
+	return p.Auth == "password" && (p.DeviceID != "" || !p.Remember && d.passwords.deviceBackend().available)
+}
+
 func (d *Desktop) passwordFields(p sshProfile) []layout.FlexChild {
 	s := &d.ssh
 	var fields []layout.FlexChild
-	check := func(label string) layout.FlexChild {
+	check := func(value *widget.Bool, label string) layout.FlexChild {
 		return fixed(func(g C) D {
-			box := material.CheckBox(d.Theme, &s.remember, label)
+			box := material.CheckBox(d.Theme, value, label)
 			box.TextSize = 13
 			box.Font = d.textFont(box.Font)
 			return box.Layout(g)
 		})
 	}
+	device := d.useDevice(p)
+	available := d.passwords.forProfile(p).available
 	if p.Remember {
 		label := d.tr("更换凭据", "Replace credential")
 		if s.manual {
 			label = d.tr("使用已存凭据", "Use saved credential")
+		} else if device {
+			fields = append(fields, fixed(d.sub(d.tr("使用本机系统凭据库中的密码。", "Use the password in this computer’s credential store."))))
 		} else {
 			fields = append(fields, fixed(d.sub(d.tr("使用应用数据库中加密保存的凭据。", "Use the encrypted credential in the app database."))))
 		}
 		fields = append(fields, fixed(row(6,
-			fixed(d.action("connection.replace", label, false, !d.busy, func() {
+			fixed(d.action("connection.replace", label, false, !d.busy && available, func() {
 				d.clearSSHSecrets()
 				s.manual, s.remember.Value, s.problem = !s.manual, true, ""
+				s.movePassword.Value = false
 				d.connectionError = ""
 			})),
 			fixed(d.action("connection.forget", d.tr("忘记凭据", "Forget credential"), false, !d.busy, func() {
@@ -91,7 +130,7 @@ func (d *Desktop) passwordFields(p sshProfile) []layout.FlexChild {
 		fields = append(fields, fixed(row(0, fixed(d.action("connection.import", label, false, !d.busy, func() {
 			d.clearSSHSecrets()
 			s.importLegacy = !s.importLegacy
-			s.remember.Value = s.importLegacy
+			s.remember.Value = s.importLegacy || device && !p.SkipPassword
 			s.problem = ""
 		})))))
 	}
@@ -105,14 +144,20 @@ func (d *Desktop) passwordFields(p sshProfile) []layout.FlexChild {
 		} else {
 			fields = append(fields, fixed(d.field(s.secret, d.tr("登录密码", "Password"))))
 		}
-		if d.passwords.backend().available {
-			fields = append(fields, check(label))
+		if device {
+			label = d.tr("保存到本机系统凭据库，下次自动登录", "Save in the system credential store for automatic sign-in")
 		}
-		if !s.remember.Value && p.Remember {
+		if available {
+			fields = append(fields, check(&s.remember, label))
+		}
+		if !s.remember.Value && p.Remember && available {
 			fields = append(fields, fixed(d.sub(d.tr("连接成功后将忘记已存凭据。", "The saved credential will be removed after you connect."))))
 		}
 	}
-	if s.remember.Value && d.passwords.store == nil {
+	if p.Remember && !s.manual && p.Auth == "password" && !device && d.passwords.deviceBackend().available {
+		fields = append(fields, check(&s.movePassword, d.tr("连接成功后移至本机系统凭据库，下次自动登录", "Move to the system credential store after connecting for automatic sign-in")))
+	}
+	if s.remember.Value && !device && d.passwords.store == nil {
 		if s.createVault {
 			fields = append(fields, fixed(d.sub(d.tr("首次保存请设置主密码。忘记后无法恢复已存凭据。", "Create a master password. Lost passwords cannot be recovered."))), fixed(d.field(s.master, d.tr("设置主密码", "Create master password"))), fixed(d.field(s.repeat, d.tr("再次输入主密码", "Confirm master password"))))
 		} else {
@@ -126,8 +171,11 @@ func (d *Desktop) setRemember(i int, remember bool) bool {
 	old := d.prefs.Servers[i]
 	d.prefs.Servers[i].Remember = remember
 	d.prefs.Servers[i].LegacyPassword = false
+	d.prefs.Servers[i].SkipPassword = old.Auth == "password" && !remember
+	d.prefs.Servers[i].DeviceID = ""
 	if remember {
 		d.prefs.Servers[i].KeyPath = ""
+		d.prefs.Servers[i].DeviceID = d.passwords.saving.DeviceID
 	}
 	if !d.savePrefs() {
 		return false
@@ -142,7 +190,7 @@ type passwordDeletion struct {
 }
 
 func (d *Desktop) passwordCleanupWarning() string {
-	return d.tr("无法确认已从应用数据库删除 SSH 凭据。", "Could not confirm SSH credential removal from the app database.")
+	return d.tr("无法确认已从本机删除 SSH 凭据。", "Could not confirm SSH credential removal from this computer.")
 }
 
 func remembersPassword(servers []sshProfile, account string) bool {
@@ -183,8 +231,12 @@ func (store sshVault) removeUnused(account string) (bool, error) {
 // account must wait for this deletion, but the window must never wait for it.
 func (d *Desktop) retirePassword(old sshProfile) {
 	account := old.passwordAccount()
-	store := d.passwords.backend()
-	if !old.Remember || account == "" || !store.available || remembersPassword(d.prefs.Servers, account) {
+	store := d.passwords.forProfile(old)
+	if !old.Remember || account == "" || remembersPassword(d.prefs.Servers, account) {
+		return
+	}
+	if !store.available {
+		d.notify(d.passwordCleanupWarning(), true)
 		return
 	}
 	if d.passwords.deleting == nil {
@@ -228,33 +280,43 @@ func (d *Desktop) passwordMessages() passwordMessages {
 	}
 }
 
-func (store sshVault) read(account string, messages passwordMessages, legacy func(string) (string, error)) ([]byte, error) {
-	// A still-open window may show an opt-in that has since been revoked.
+func (q sshCredentialRequest) checkAccess(messages passwordMessages) error {
 	dir, err := prefsDir(false)
 	if err != nil {
-		return nil, errors.New(messages.config)
+		return errors.New(messages.config)
 	}
+	defer dir.Close()
 	latest, err := readPrefs(dir)
-	dir.Close()
 	if err != nil {
-		return nil, errors.New(messages.config)
+		return errors.New(messages.config)
 	}
-	if legacy != nil {
+	if q.legacy != nil {
 		if !slices.ContainsFunc(latest.Servers, func(p sshProfile) bool {
-			return p.LegacyPassword && !p.Remember && p.Auth == "password" && p.passwordAccount() == account
+			return p.LegacyPassword && !p.Remember && p.Auth == "password" && p.passwordAccount() == q.account
 		}) {
-			return nil, errors.New(messages.permission)
+			return errors.New(messages.permission)
 		}
-		password, err := legacy(account)
+	} else if !remembersPassword(latest.Servers, q.account) {
+		return errors.New(messages.permission)
+	}
+	return nil
+}
+
+func (store sshVault) read(q sshCredentialRequest, messages passwordMessages) ([]byte, error) {
+	if err := q.checkAccess(messages); err != nil {
+		return nil, err
+	}
+	if q.legacy != nil {
+		password, err := q.legacy(q.account)
 		if err != nil || password == "" {
 			return nil, errors.New(messages.legacy)
 		}
 		return []byte(password), nil
 	}
-	if !remembersPassword(latest.Servers, account) {
-		return nil, errors.New(messages.permission)
+	password, err := store.get(q.account)
+	if err != nil {
+		clear(password)
 	}
-	password, err := store.get(account)
 	if errors.Is(err, vault.ErrNotFound) || err == nil && len(password) == 0 {
 		return nil, errors.New(messages.missing)
 	}
@@ -272,17 +334,26 @@ type savedSSHKey struct {
 
 type sshCredentialRequest struct {
 	account, master   string
+	device, move      bool
 	create, read, key bool
 	legacy            func(string) (string, error)
 }
 
 func (q sshCredentialRequest) prepare(cfg *transport.Config, store sshVault, messages passwordMessages) ([]byte, error) {
 	if q.read || q.legacy != nil {
-		value, err := store.read(q.account, messages, q.legacy)
+		value, err := store.read(q, messages)
 		if err != nil {
 			return nil, err
 		}
-		if q.legacy != nil {
+		// The system store may have waited for an OS prompt while another
+		// window forgot or replaced this password. Recheck before dialing.
+		if q.device || q.legacy != nil {
+			if err := q.checkAccess(messages); err != nil {
+				clear(value)
+				return nil, err
+			}
+		}
+		if q.legacy != nil || q.move {
 			cfg.Password = string(value)
 			return value, nil
 		}

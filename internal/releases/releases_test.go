@@ -56,6 +56,11 @@ func TestReleaseDownload(t *testing.T) {
 		t.Fatalf("list: %+v, %v", plugins, err)
 	}
 	p := plugins[0]
+	const icon = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	withIcon, err := parseIndex(strings.Replace(index, `"asset":`, `"icon":"`+icon+`","asset":`, 1))
+	if err != nil || len(withIcon) != 1 || withIcon[0].Icon != icon || p.Icon != "" {
+		t.Fatalf("optional plugin icon: %+v, %v", withIcon, err)
+	}
 	if !p.NewerThan("v1.9.9") || !p.NewerThan("1.10.0-rc.1") || p.NewerThan("v1.10.0") || p.NewerThan("2.0.0") {
 		t.Fatal("incorrect version ordering")
 	}

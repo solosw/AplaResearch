@@ -8,6 +8,11 @@ import (
 	"gioui.org/app"
 )
 
+type nativeDrop struct{}
+
+func (*nativeDrop) event(*app.Window, app.ViewEvent, func(string, int, int, []string)) {}
+func (*nativeDrop) close()                                                             {}
+
 type vueView struct{}
 
 func (*vueView) failure() string                  { return "" }

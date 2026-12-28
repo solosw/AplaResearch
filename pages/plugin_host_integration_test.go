@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"image"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
+	"aplaresearch/internal/testplugin"
 	"gioui.org/f32"
 	"gioui.org/io/input"
 	"gioui.org/io/pointer"
@@ -22,29 +22,8 @@ import (
 )
 
 func TestPluginHostUIDemo(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds the system plugin")
-	}
 	pkg := t.TempDir()
-	manifest, err := os.ReadFile("../plugins/system/plugin.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plugin struct{ Entries map[string]string }
-	if err := json.Unmarshal(manifest, &plugin); err != nil {
-		t.Fatal(err)
-	}
-	entry := plugin.Entries[runtime.GOOS+"-"+runtime.GOARCH]
-	if entry == "" {
-		t.Skip("system plugin has no entry for this platform")
-	}
-	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(pkg, entry), "../plugins/system")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build system: %v: %s", err, out)
-	}
-	if err := os.WriteFile(filepath.Join(pkg, "plugin.json"), manifest, 0600); err != nil {
-		t.Fatal(err)
-	}
+	testplugin.WriteSystem(t, pkg, "system")
 	setTestHome(t, t.TempDir())
 	wake := make(chan struct{}, 1)
 	d := newDesktop(t.Context(), func() {
@@ -63,7 +42,7 @@ func TestPluginHostUIDemo(t *testing.T) {
 			t.Fatalf("%s: %s", req.Op, d.warning)
 		}
 	}
-	manage(link.Request{Op: "install", Path: pkg})
+	installTestArchive(t, d, testplugin.Archive(t, pkg))
 	manage(link.Request{Op: "enable", ID: "system", Enabled: true})
 	workspace := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(workspace, "子目录", "下级"), 0700); err != nil {

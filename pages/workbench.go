@@ -26,6 +26,7 @@ type pluginManager struct {
 	section            string
 	detailBody         widget.List
 	loading            *settingsRequest
+	processes          *processView
 	filter             int
 	focusPath          bool
 	form               link.Request
@@ -35,7 +36,9 @@ type pluginManager struct {
 	catalog            releaseCatalog
 	selectedRelease    *releases.Plugin
 	releaseList        widget.List
-	zipPicker          zipPicker
+	pending            <-chan archivePreview
+	preview            archivePreview
+	hoverZIP           bool
 }
 
 func Plugins() Page {
@@ -45,15 +48,12 @@ func Plugins() Page {
 }
 
 func (m *pluginManager) draw(g C, d *Desktop) D {
-	if d.pickingPackage() {
-		m.focusPath = true
-		return d.packageBrowser(g)
-	}
+	d.pluginDrop = m
 	if m.form.Op != "" && d.pluginModal == nil {
 		m.closeForm(d)
 	}
 	m.catalog.receive()
-	m.receiveZIP()
+	m.receiveDrop(d)
 	if m.serial != d.packageSerial {
 		m.serial = d.packageSerial
 		if m.form.Op != "" && m.submitted == d.packageOp {
@@ -133,7 +133,7 @@ func (m *pluginManager) content(g C, d *Desktop) D {
 	header := row(10, grow(d.title(d.tr("插件管理", "Plugins"))), fixed(m.catalog.checkButton(d, ready)), fixed(install))
 	heading := col(4, fixed(header), fixed(d.singleLine(d.pluginTarget(), d.colors.Muted)))
 	footer := row(10, grow(m.catalog.summary(d)), fixed(d.action("plugin.scan", d.tr("重新扫描", "Rescan"), false, ready, d.Refresh)))
-	return col(14, fixed(heading), fixed(toolbar), grow(m.list(d, ready)), fixed(d.rule), fixed(footer))(g)
+	return col(14, fixed(heading), fixed(toolbar), fixed(m.dropHint(d)), grow(m.list(d, ready)), fixed(d.rule), fixed(footer))(g)
 }
 
 func (d *Desktop) pluginButton(id, desc string, enabled bool, child W, click func()) W {
@@ -187,7 +187,7 @@ func (m *pluginManager) openForm(d *Desktop, op, id string) {
 		})
 	}
 	m.form = link.Request{Op: op, ID: id}
-	source := "directory"
+	source := "remote"
 	if op == "update" {
 		p := installedPlugin(d.plugins, id)
 		if r := m.catalog.find(id); r != nil && r.NewerThan(p.Version) {
@@ -209,13 +209,13 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 	}
 	if id != "" {
 		p := installedPlugin(d.plugins, id)
-		accept = ready && p.ID != "" && !p.Enabled
+		accept = ready && p.ID != "" && (op == "update" || !p.Enabled)
 	}
 	children := []layout.FlexChild{fixed(d.title(title)), fixed(d.singleLine(d.pluginTarget(), d.colors.Muted))}
 	if op == "uninstall" {
 		children = append(children, fixed(d.label(d.tr("将从当前内核所在的主机移除插件包，保留数据和日志。", "This removes the plugin from the current core host. Data and logs are kept."), 13, d.colors.Danger, false)))
 	} else {
-		children = append(children, fixed(m.sourceTabs(d, ready)))
+		children = append(children, fixed(m.sourceTabs(d, ready)), fixed(m.dropHint(d)))
 		if m.source == "official" {
 			g.Constraints.Min.Y = g.Constraints.Max.Y
 			children = append(children, grow(m.officialSource(d, ready)))
@@ -223,15 +223,23 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 			if r := m.selectedRelease; r != nil && installedPlugin(d.plugins, r.ID).ID != "" {
 				caption = d.tr("更新", "Update")
 			}
+		} else if m.source == "drop" {
+			accept = accept && m.pending == nil && m.preview.plugin.ID != "" && m.preview.owner == d.active
+			if m.pending != nil {
+				children = append(children, fixed(d.sub(d.tr("正在检查 ZIP…", "Checking ZIP…"))))
+			} else if p := m.preview.plugin; p.ID != "" {
+				info := col(4, fixed(d.singleLine(p.Name, d.colors.Text)), fixed(d.singleLine(p.ID+" · "+p.Version, d.colors.Muted)))
+				children = append(children, fixed(row(12, fixed(d.pluginBadge(p)), grow(info))), fixed(d.sub(d.tr("请确认插件来源可信，安装包将传给当前内核。", "Only install trusted plugins. The ZIP will be sent to this core."))))
+			}
 		} else {
 			editor := g
-			if !ready || m.zipPicker.done != nil {
+			if !ready {
 				editor = g.Disabled()
 			}
 			for _, more := m.path.Update(editor); more; _, more = m.path.Update(editor) {
 			}
-			accept = accept && m.zipPicker.done == nil && strings.TrimSpace(m.path.Text()) != ""
-			children = append(children, fixed(m.sourceInput(d, ready)))
+			accept = accept && strings.TrimSpace(m.path.Text()) != ""
+			children = append(children, fixed(m.sourceInput(d)))
 		}
 	}
 	if m.problem != "" {
@@ -260,7 +268,7 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 
 func (m *pluginManager) packageActions(d *Desktop, p link.Plugin, ready bool) W {
 	return row(6,
-		fixed(d.action("plugin.update:"+p.ID, d.tr("更新", "Update"), false, ready && !p.Enabled, func() { m.openForm(d, "update", p.ID) })),
+		fixed(d.action("plugin.update:"+p.ID, d.tr("更新", "Update"), false, ready, func() { m.openForm(d, "update", p.ID) })),
 		fixed(d.action("plugin.remove:"+p.ID, d.tr("卸载", "Uninstall"), false, ready && !p.Enabled, func() { m.openForm(d, "uninstall", p.ID) })),
 	)
 }
@@ -284,7 +292,9 @@ func (d *Desktop) pluginBadge(p link.Plugin) W {
 	case p.ID == "files":
 		icon, tint, bg = folderIcon, 0x276ac0, 0xe0eeff
 	}
-	return box(d.colors.shade(bg, d.colors.Selection), 11, inset(10, 10, glyph(icon, 22, d.colors.shade(tint, d.colors.Text))))
+	fallback := box(d.colors.shade(bg, d.colors.Selection), 11, inset(10, 10, glyph(icon, 22, d.colors.shade(tint, d.colors.Text))))
+	// Cards are built for the entire list, but only visible rows need images.
+	return func(g C) D { return d.pluginIcons.widget(p.Icon, 42, fallback)(g) }
 }
 
 func (d *Desktop) pluginCopy(p link.Plugin) (string, string) {
@@ -325,7 +335,7 @@ func (m *pluginManager) list(d *Desktop, ready bool) W {
 		}
 		hint := d.tr("尝试其他关键词或切换筛选条件。", "Try another search or filter.")
 		if len(d.plugins) == 0 {
-			hint = d.tr("点击「安装插件」查看官方插件或选择本机 ZIP。", "Choose Install to browse the catalog or select a local ZIP.")
+			hint = d.tr("点击「安装插件」查看官方插件或输入远程 ZIP 地址。", "Choose Install for the catalog or a ZIP URL.")
 		}
 		rows = append(rows, box(d.colors.Panel, 12, inset(20, 24, row(14, fixed(glyph(toolIcons["apla.plugins"], 30, d.colors.Muted)), grow(col(5, fixed(d.label(message, 15, d.colors.Text, true)), fixed(d.sub(hint))))))))
 	} else {

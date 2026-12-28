@@ -52,13 +52,13 @@ type agentAction struct {
 type agentResume struct {
 	SessionID    string
 	Context      string
+	OnProcess    func(int)
+	OnExit       func(int, error)
 	OnSession    func(string)
 	Servers      []map[string]any
 	SystemPrompt string
 	Override     bool
 }
-
-const agentCancelTimeout = 3 * time.Second
 
 // Retain only a bounded first line of diagnostics. Never log stderr or expose
 // command arguments from usage output in a saved transcript.
@@ -121,9 +121,15 @@ func runAgent(ctx context.Context, cmd *exec.Cmd, actions <-chan agentAction, em
 		output.Close()
 		return err
 	}
+	if resume != nil && resume.OnProcess != nil {
+		resume.OnProcess(cmd.Process.Pid)
+	}
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		err := cmd.Wait()
+		if resume != nil && resume.OnExit != nil {
+			resume.OnExit(cmd.Process.Pid, err)
+		}
 		if err == nil {
 			err = io.ErrUnexpectedEOF
 		}
@@ -213,8 +219,13 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 		priorID, prefix = resume.SessionID, resume.Context
 	}
 	var queued *agentAction
-	var cancelled <-chan time.Time
-	permissions := make(map[string]acpMessage)
+	var cancelling bool
+	// Never pin a potentially multi-MiB tool payload while awaiting approval.
+	type permission struct {
+		id      json.RawMessage
+		choices []string
+	}
+	permissions := make(map[string]permission)
 	var sendErr error
 	send := func(msg map[string]any) {
 		msg["jsonrpc"] = "2.0"
@@ -239,14 +250,14 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 			return
 		}
 		outcome := map[string]string{"outcome": "cancelled"}
-		for _, o := range msg.Params.Options {
-			if choice != "" && choice == o.OptionID {
+		for _, optionID := range msg.choices {
+			if choice != "" && choice == optionID {
 				outcome = map[string]string{"outcome": "selected", "optionId": choice}
 				break
 			}
 		}
 		delete(permissions, id)
-		send(map[string]any{"id": msg.ID, "result": map[string]any{"outcome": outcome}})
+		send(map[string]any{"id": msg.id, "result": map[string]any{"outcome": outcome}})
 	}
 	request("initialize", map[string]any{
 		"protocolVersion": 1,
@@ -307,8 +318,6 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 			send(reply)
 		case <-setupTimeout:
 			return fmt.Errorf("%s 超时，请检查 Agent 连接与登录状态", method)
-		case <-cancelled:
-			return errors.New("Agent 未响应取消请求，已超时")
 		case a, ok := <-actions:
 			if !ok {
 				return nil
@@ -332,17 +341,19 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 				}
 			case "cancel":
 				if queued != nil {
-					// No session ID yet. Drop the unsent turn and bound the
-					// wait for a stalled handshake before reusing the process.
-					if cancelled == nil {
-						cancelled = time.After(agentCancelTimeout)
-					}
+					// No prompt went out. The handshake keeps its own deadline.
 					queued = nil
 					emit(event{Kind: "done", Text: "cancelled"})
-				} else if method == "session/prompt" && cancelled == nil {
-					cancelled = time.After(agentCancelTimeout)
-					closeClient()
+				} else if method == "session/prompt" && !cancelling {
+					// Cancellation is a notification. Keep routing output until the
+					// matching prompt response, even while the peer finishes a tool.
+					cancelling = true
 					send(map[string]any{"method": "session/cancel", "params": map[string]string{"sessionId": session}})
+					// The peer may be waiting for a client permission or terminal.
+					for id := range client.waiting {
+						send(clientError(json.RawMessage(id), "本轮已请求取消"))
+					}
+					closeClient()
 					for id := range permissions {
 						answer(id, "")
 					}
@@ -381,7 +392,7 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 					continue
 				}
 				if strings.HasPrefix(msg.Method, "fs/") || strings.HasPrefix(msg.Method, "terminal/") {
-					if !active || cancelled != nil || msg.Params.SessionID != session {
+					if !active || cancelling || msg.Params.SessionID != session {
 						send(clientError(msg.ID, "请求不属于当前主会话"))
 					} else {
 						client.request(cwd, msg, autoApprove, emit, send)
@@ -399,8 +410,24 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 				if _, exists := permissions[id]; exists || strings.HasPrefix(id, "client-") {
 					return errors.New("Agent 重复请求权限")
 				}
-				permissions[id] = acpMessage{ID: msg.ID, Params: msg.Params}
-				if !active || cancelled != nil {
+				// Leave space in the outgoing queue for cancelling every pending request.
+				if len(permissions) >= 24 || len(msg.ID) > 4096 || len(msg.Params.Options) > 64 {
+					send(clientError(msg.ID, "权限请求过多或过大"))
+					continue
+				}
+				approval := permission{id: msg.ID}
+				for _, o := range msg.Params.Options {
+					if len(o.OptionID) > 512 {
+						break
+					}
+					approval.choices = append(approval.choices, o.OptionID)
+				}
+				if len(approval.choices) != len(msg.Params.Options) {
+					send(clientError(msg.ID, "权限选项标识过长"))
+					continue
+				}
+				permissions[id] = approval
+				if !active || cancelling {
 					answer(id, "")
 					continue
 				}
@@ -491,7 +518,7 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 				if resume != nil && resume.OnSession != nil {
 					resume.OnSession(session)
 				}
-				method, cancelled = "", nil
+				method = ""
 				state = early[session]
 				clear(early)
 				state.apply(msg.Result.sessionConfig)
@@ -510,7 +537,7 @@ func acpLoop(ctx context.Context, cwd string, actions <-chan agentAction, emit f
 				for id := range permissions {
 					answer(id, "")
 				}
-				method, cancelled = "", nil
+				method, cancelling = "", false
 				if msg.Error != nil {
 					emit(event{Kind: "error", Text: msg.Error.Message})
 				} else {

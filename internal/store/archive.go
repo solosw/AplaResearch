@@ -2,7 +2,10 @@ package store
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,7 +39,7 @@ func (s *Store) PutArchive(ctx context.Context, req link.Request, src io.ReaderA
 		if err := extractArchive(ctx, src, req.ArchiveSize, next); err != nil {
 			return Plugin{}, fmt.Errorf("解压插件 ZIP 失败: %w", err)
 		}
-		p, err := validatePackage(next, req.ID, true)
+		p, err := validatePackage(next, req.ID, installArchive)
 		if err != nil {
 			return Plugin{}, err
 		}
@@ -117,6 +120,78 @@ func archivePrefix(files []*zip.File) (string, error) {
 		return "", errors.New("ZIP 缺少 plugin.json")
 	}
 	return strings.TrimSuffix(manifest, "plugin.json"), nil
+}
+
+// PreviewArchive reads the manifest and icon. The receiving core still validates
+// the entire package transactionally before installing it.
+func PreviewArchive(ctx context.Context, data []byte, target string) (link.Plugin, error) {
+	reader := &archiveReader{ctx: ctx, src: bytes.NewReader(data), remaining: 2 << 20}
+	z, err := zip.NewReader(reader, int64(len(data)))
+	if err != nil {
+		return link.Plugin{}, err
+	}
+	prefix, err := archivePrefix(z.File)
+	if err != nil {
+		return link.Plugin{}, err
+	}
+	for _, file := range z.File {
+		if !strings.HasPrefix(file.Name, prefix) {
+			return link.Plugin{}, errors.New("ZIP 外层目录之外不能包含其他条目")
+		}
+	}
+	reader.remaining = int64(len(data)) + 2<<20
+	f, err := z.Open(prefix + "plugin.json")
+	if err != nil {
+		return link.Plugin{}, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxManifestSize+1))
+	if err != nil {
+		return link.Plugin{}, err
+	}
+	var m struct {
+		ID, Name, Version, Protocol    string
+		Entry, Platform, Entries, Icon json.RawMessage
+	}
+	if len(raw) > maxManifestSize || json.Unmarshal(raw, &m) != nil || !externalID(m.ID) || strings.TrimSpace(m.Name) == "" || packageVersion(m.Version) == "" {
+		return link.Plugin{}, errors.New("plugin.json 缺少有效的插件 ID、名称或版本")
+	}
+	switch m.Protocol {
+	case "theme":
+	case "", "jsonrpc", "stream":
+		if target != "" {
+			entry, err := selectEntry(target, m.Entry, m.Platform, m.Entries)
+			if err != nil {
+				return link.Plugin{}, err
+			}
+			if _, err := fs.Stat(z, prefix+entry); err != nil {
+				return link.Plugin{}, fmt.Errorf("ZIP 缺少入口 %q", entry)
+			}
+		}
+	default:
+		return link.Plugin{}, fmt.Errorf("不支持的协议 %q", m.Protocol)
+	}
+	p := link.Plugin{ID: m.ID, Name: m.Name, Version: m.Version, Protocol: m.Protocol}
+	if m.Icon != nil {
+		var name string
+		if json.Unmarshal(m.Icon, &name) != nil || !fs.ValidPath(name) || !strings.EqualFold(path.Ext(name), ".png") {
+			return link.Plugin{}, errors.New("请指定插件包内 PNG 图标的相对路径")
+		}
+		file, err := z.Open(prefix + name)
+		if err != nil {
+			return link.Plugin{}, err
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, link.MaxPluginIconSize+1))
+		if err != nil {
+			return link.Plugin{}, err
+		}
+		if _, err := link.DecodePluginIcon(data); err != nil {
+			return link.Plugin{}, err
+		}
+		p.Icon = base64.StdEncoding.EncodeToString(data)
+	}
+	return p, nil
 }
 
 func extractArchive(ctx context.Context, src io.ReaderAt, size int64, dst string) error {

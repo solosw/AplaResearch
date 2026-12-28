@@ -1,4 +1,4 @@
-// Package rpc runs one plugin session per call over newline-delimited JSON-RPC.
+// Package rpc runs plugins over newline-delimited JSON-RPC.
 package rpc
 
 import (
@@ -26,6 +26,17 @@ const (
 var hostMethod = regexp.MustCompile(`^apla[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$`)
 
 type hostFunc = func(context.Context, string, json.RawMessage) (json.RawMessage, error)
+
+// RemoteError is a valid JSON-RPC error response. The transport is still usable.
+type RemoteError struct {
+	Method  string
+	Code    int
+	Message string
+}
+
+func (e *RemoteError) Error() string {
+	return fmt.Sprintf("%s: RPC error %d: %s", e.Method, e.Code, e.Message)
+}
 
 func exchange(ctx context.Context, out io.Writer, in *bufio.Scanner, id int, method string, params any, host hostFunc) (json.RawMessage, error) {
 	if params == nil {
@@ -68,7 +79,7 @@ func exchange(ctx context.Context, out io.Writer, in *bufio.Scanner, id int, met
 			if json.Unmarshal(msg["error"], &remote) != nil || remote.Code == nil || remote.Message == nil {
 				return nil, fmt.Errorf("invalid JSON-RPC error from %s", method)
 			}
-			return nil, fmt.Errorf("%s: RPC error %d: %s", method, *remote.Code, *remote.Message)
+			return nil, &RemoteError{Method: method, Code: *remote.Code, Message: *remote.Message}
 		}
 		return msg["result"], nil
 	}
@@ -122,6 +133,25 @@ func replyToPlugin(ctx context.Context, out io.Writer, msg map[string]json.RawMe
 	return err
 }
 
+func registeredMethods(raw json.RawMessage) ([]string, error) {
+	var registration struct {
+		Methods []string `json:"methods"`
+	}
+	if json.Unmarshal(raw, &registration) != nil || registration.Methods == nil || slices.Contains(registration.Methods, "") {
+		return nil, errors.New("plugin.initialize: invalid methods list")
+	}
+	return registration.Methods, nil
+}
+
+func configure(cmd *exec.Cmd, dataPath, workspace string, log *os.File) {
+	cmd.Dir = dataPath
+	cmd.Env = []string{}
+	if workspace != "" {
+		cmd.Env = append(cmd.Env, "APLA_WORKSPACE="+workspace)
+	}
+	cmd.Stderr = log
+}
+
 // Call initializes a new plugin and invokes one advertised method. An empty method
 // returns the full registration. A nil result discards the response payload.
 func Call(ctx context.Context, executable, dataPath, logPath, workspace, method string, params, result any) error {
@@ -142,12 +172,7 @@ func CallWithHost(ctx context.Context, executable, dataPath, logPath, workspace,
 	}
 	defer log.Close()
 	cmd := exec.CommandContext(ctx, executable)
-	cmd.Dir = dataPath
-	cmd.Env = []string{}
-	if workspace != "" {
-		cmd.Env = append(cmd.Env, "APLA_WORKSPACE="+workspace)
-	}
-	cmd.Stderr = log
+	configure(cmd, dataPath, workspace, log)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -182,14 +207,12 @@ func CallWithHost(ctx context.Context, executable, dataPath, logPath, workspace,
 	if err != nil {
 		return err
 	}
-	var registration struct {
-		Methods []string `json:"methods"`
-	}
-	if json.Unmarshal(raw, &registration) != nil || registration.Methods == nil || slices.Contains(registration.Methods, "") {
-		return errors.New("plugin.initialize: invalid methods list")
+	methods, err := registeredMethods(raw)
+	if err != nil {
+		return err
 	}
 	if method != "" {
-		if !slices.Contains(registration.Methods, method) {
+		if !slices.Contains(methods, method) {
 			return fmt.Errorf("unregistered plugin method %q", method)
 		}
 		if method == "plugin.initialize" {

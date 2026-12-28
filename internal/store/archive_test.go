@@ -44,6 +44,25 @@ func archiveBytes(t *testing.T, entries ...zipEntry) []byte {
 	return buf.Bytes()
 }
 
+func TestPreviewArchive(t *testing.T) {
+	manifest := zipEntry{"demo/plugin.json", `{"id":"demo","name":"Demo","version":"1.0","icon":"logo.png","entries":{"linux-arm64":"bin/tool"}}`, 0600}
+	icon := zipEntry{"demo/logo.png", string(iconPNG(t, 32, 32)), 0600}
+	bin := zipEntry{"demo/bin/tool", "tool", 0700}
+	data := archiveBytes(t, manifest, icon, bin)
+	p, err := PreviewArchive(t.Context(), data, "linux-arm64")
+	if err != nil || p.ID != "demo" || p.Version != "1.0" || p.Icon == "" {
+		t.Fatal(p, err)
+	}
+	if _, err := PreviewArchive(t.Context(), data, "darwin-arm64"); err == nil {
+		t.Fatal("accepted unsupported platform")
+	}
+	for _, bad := range [][]byte{archiveBytes(t, manifest, icon), archiveBytes(t, manifest, bin), archiveBytes(t, manifest, bin, icon, zipEntry{"outside", "", 0600})} {
+		if _, err := PreviewArchive(t.Context(), bad, "linux-arm64"); err == nil {
+			t.Fatal("accepted incomplete or mixed package")
+		}
+	}
+}
+
 func TestArchiveSafety(t *testing.T) {
 	s := openStore(t)
 	theme := zipEntry{"plugin.json", `{"id":"sample","name":"Theme","protocol":"theme","version":"1","colors":{"accent":"#ABCDEF"}}`, 0600}

@@ -2,11 +2,13 @@ package pages
 
 import (
 	"image"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"aplaresearch/internal/link"
+	"aplaresearch/internal/testplugin"
 	"gioui.org/io/input"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -43,11 +45,13 @@ func TestNightTheme(t *testing.T) {
 		}
 		draw()
 	}
-	pkg, err := filepath.Abs("../plugins/night")
-	if err != nil {
+	pkg := t.TempDir()
+	const manifest = `{"id":"night","name":"夜色","version":"1.0.0","protocol":"theme","colors":{"text":"#f4f6fa","accent":"#82edcc"}}`
+	if err := os.WriteFile(filepath.Join(pkg, "plugin.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
-	manage(link.Request{Op: "install", Path: pkg})
+	installTestArchive(t, d, testplugin.Archive(t, pkg))
+	draw()
 	if len(d.themeChoices()) != 1 {
 		t.Fatal("newly installed theme was offered before enable")
 	}

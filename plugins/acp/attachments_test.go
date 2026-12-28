@@ -114,6 +114,78 @@ func TestAttachmentsImages(t *testing.T) {
 	}
 }
 
+func TestAttachmentDragBrowser(t *testing.T) {
+	browser := os.Getenv("APLA_VUE_BROWSER")
+	if browser == "" {
+		t.Skip("set APLA_VUE_BROWSER to run")
+	}
+	const exercise = `
+let host, handler, subscriptions=0
+const mount=attachments.mounted
+attachments.mounted=function(){host=this;mount.call(this)}
+const register=apla.onDrag
+globalThis.apla={...apla,onDrag(fn){
+ const release=register(fn)
+ handler=fn;subscriptions++
+ return ()=>{release();handler=null;subscriptions--}
+}}
+;(async()=>{
+ const el=s=>document.querySelector(s)
+ const check=(pass,why)=>{if(!pass)throw Error(why+' '+document.body.innerText+' '+host?.error)}
+ const until=async cond=>{for(let i=0;i<200;i++){if(cond())return;await new Promise(r=>setTimeout(r,20))}check(false,String(cond))}
+ await until(()=>host?.profile && !host.pending)
+ check(subscriptions===1,'missing page drag subscription')
+ const drag=(phase,extra={})=>handler({phase,source:'workspace',region:'right',x:3,y:4,types:['Files'],...extra})
+ const file={path:'src/read me.txt',name:'read me.txt',kind:'file',size:24,mime:'text/plain'}
+ host.draft='unsent'
+ check(drag('over',{types:['text/plain']})===false && !host.attachmentDrag,'captured plain text')
+ check(drag('enter')===true && drag('over')===true,'must accept files synchronously')
+ await until(()=>el('.attachment-drop')?.textContent.includes('@'))
+ drag('leave');await until(()=>!el('.attachment-drop'))
+ drag('enter');drag('cancel');check(!host.attachmentDrag,'did not clear cancel')
+ check(drag('drop',{items:[file,file,{...file,kind:'directory',path:'src'}]})===true,'drop refused')
+ await until(()=>el('.attachment-chips button')?.textContent.includes('@src/read me.txt'))
+ check(host.error.includes('目录') && host.attachmentRefs.length===1,'directory or duplicate accepted')
+ host.error=''
+ drag('drop',{source:'system',region:'center',items:[file,{...file,path:'deep/文档.txt'}]})
+ check(host.attachmentRefs.join('|')==='src/read me.txt|deep/文档.txt','wrong system references')
+ drag('drop',{items:[{...file,path:'/abs'},{...file,path:'../secret'},{...file,path:'large.txt',size:65537}]})
+ check(host.attachmentRefs.length===2 && host.error.includes('64 KiB'),'unsafe paths or oversized file accepted')
+ drag('drop',{items:Array.from({length:6},(_,i)=>({...file,path:'more'+i+'.md'}))})
+ check(host.attachmentRefs.length===6 && host.error.includes('最多引用'),'missing reference cap')
+ host.error=''
+ const text=new File(['external'],'read me.txt',{type:'text/plain'})
+ drag('drop',{source:'browser',files:[text]})
+ check(host.error.includes('PNG') && !host.attachmentImages.length && host.attachmentRefs.length===6,'external file guessed from name')
+ const canvas=document.createElement('canvas');canvas.width=40;canvas.height=40
+ const image=new File([await new Promise(resolve=>canvas.toBlob(resolve,'image/png'))],'sample.png',{type:'image/png'})
+ const transfer=new DataTransfer();transfer.items.add(image);transfer.items.add(image)
+ const domDrag=type=>el('.feed').dispatchEvent(new DragEvent(type,{dataTransfer:transfer,bubbles:true,cancelable:true}))
+ host.error=''
+ check(!domDrag('dragover'),'browser dragover was not prevented')
+ check(host.attachmentDrag.includes('图片'),'wrong browser hint '+host.attachmentDrag)
+ check(!domDrag('drop'),'browser drop not accepted')
+ await until(()=>!host.attaching && el('.attachment-chips img')?.naturalWidth===40)
+ check(!host.error && !host.attachmentDrag && host.attachmentImages.length===1,'duplicate image or stale overlay')
+ check(host.draft==='unsent' && !host.busy && !host.queue.length && !host.messages.length,'modified/sent draft')
+ host.$.appContext.app.unmount()
+ check(!handler && !subscriptions,'stale drag subscription')
+ await apla.call('test.done',{ok:true})
+})().catch(e=>apla.call('test.done',{error:String(e)}))
+`
+	runChatBrowser(t, browser, "340,580", source("standalone-window", "")+exercise, func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+		switch method {
+		case "chat.info":
+			return json.RawMessage(`{"workspace":"/work","agents":[{"name":"Demo"}]}`), nil
+		case "chat.extensions", "chat.reset":
+			return json.RawMessage("{}"), nil
+		default:
+			t.Errorf("unexpected call on file drop: %s", method)
+			return nil, errors.New(method)
+		}
+	})
+}
+
 func TestAttachmentsBrowser(t *testing.T) {
 	browser := os.Getenv("APLA_VUE_BROWSER")
 	if browser == "" {
@@ -124,6 +196,7 @@ func TestAttachmentsBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	const exercise = `
+globalThis.apla={...apla,onDrag:undefined}
 let host
 const bindAttachments=attachments.mounted
 attachments.mounted=function(){host=this;bindAttachments.call(this)}
@@ -147,7 +220,12 @@ attachments.mounted=function(){host=this;bindAttachments.call(this)}
  input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:transfer,bubbles:true,cancelable:true}))
  await until(()=>el('.attachment-chips img')?.naturalWidth>0)
  check(el('.attachment-chips img').naturalWidth===1568,'resize failed')
- input.dispatchEvent(new DragEvent('drop',{dataTransfer:transfer,bubbles:true,cancelable:true}))
+ canvas.getContext('2d').fillRect(0,0,500,60)
+ const dropped=new DataTransfer()
+ dropped.items.add(new File([await new Promise(resolve=>canvas.toBlob(resolve,'image/png'))],'next.png',{type:'image/png'}))
+ const drop=new DragEvent('drop',{dataTransfer:dropped,bubbles:true,cancelable:true})
+ el('.feed').dispatchEvent(drop)
+ check(drop.defaultPrevented,'legacy full-page drop not handled')
  await until(()=>host.attachmentImages.length===2)
  const files=el('.attachment-input');files.files=transfer.files;files.dispatchEvent(new Event('change'))
  await until(()=>host.attachmentImages.length===3)

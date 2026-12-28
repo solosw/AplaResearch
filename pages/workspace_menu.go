@@ -345,6 +345,7 @@ func (d *Desktop) workspaceActions(g C, w *workspaceSession, key, dir string) []
 		if item.newChatAction() && !item.Disabled {
 			actions = append(actions, contextAction{
 				id: "layout:new-chat:" + key, title: d.sidebarItemTitle(item), icon: workspaceAdd,
+				pluginIcon: d.pluginIcon(w, item.Plugin),
 				run: func() {
 					d.tree.expanded[key] = true
 					if w != nil {
@@ -360,7 +361,11 @@ func (d *Desktop) workspaceActions(g C, w *workspaceSession, key, dir string) []
 	if w != nil {
 		for _, entry := range w.folders.entries {
 			if entry.kind == "action" {
-				actions = append(actions, contextAction{id: "layout:" + entry.key(w), title: entry.title + " · " + entry.owner, icon: toolIcons["apla.plugins"], run: func() { d.activateFolderEntry(w, entry) }})
+				actions = append(actions, contextAction{
+					id: "layout:" + entry.key(w), title: entry.title + " · " + entry.owner,
+					icon: toolIcons["apla.plugins"], pluginIcon: d.pluginIcon(w, entry.owner),
+					run: func() { d.activateFolderEntry(w, entry) },
+				})
 			}
 		}
 	}

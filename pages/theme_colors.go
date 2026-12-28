@@ -7,6 +7,7 @@ import (
 
 	"aplaresearch/internal/theme"
 	"aplaresearch/internal/vstheme"
+	"aplaresearch/internal/vuepage"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 )
@@ -101,9 +102,11 @@ func (d *Desktop) syncTheme() {
 		key, overrides = a.key, a.overrides
 	}
 	choice := d.resolveTheme(key)
-	if a.active == choice && a.activeOverrides == overrides {
+	font := vuepage.Font{Family: d.prefs.FontFamily, Size: d.prefs.fontSize(), Style: d.prefs.FontStyle}
+	if a.active == choice && a.activeOverrides == overrides && d.vue.font == font {
 		return
 	}
+	d.vue.font = font
 	a.active, a.activeOverrides = choice, overrides
 	p, kind := choice.colors, "vs"
 	if int(p.Surface.R)*299+int(p.Surface.G)*587+int(p.Surface.B)*114 < 128000 {

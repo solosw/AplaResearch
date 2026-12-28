@@ -14,6 +14,7 @@ import (
 
 	"aplaresearch/internal/link"
 	"aplaresearch/internal/releases"
+	"aplaresearch/internal/store"
 	"gioui.org/layout"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -32,8 +33,11 @@ type Desktop struct {
 	pages                   []Page
 	ui                      []*uiEntry
 	uiBars                  uiBars
+	pluginIcons             pluginIconCache
 	vue                     vueDisplay
+	leftPanel               string
 	rightPanel, bottomPanel string
+	drag                    dragState
 	tool                    string
 	tabs                    []string
 	settings                bool
@@ -46,6 +50,7 @@ type Desktop struct {
 	savedPrefs              preferences
 	pluginModal             W
 	pluginSettingsPage      *uiEntry
+	pluginDrop              *pluginManager
 	notices                 notificationState
 	buttons                 map[string]*widget.Clickable
 	search                  widget.Editor
@@ -68,6 +73,7 @@ type Desktop struct {
 	changing     *workspaceSession
 	reconnecting *link.Client
 	endpoints    []*desktopEndpoint
+	offline      map[string]*offlinePages
 	sessions     []*workspaceSession
 	managing     *link.Client
 	focusVersion uint64
@@ -89,6 +95,7 @@ type response struct {
 	rpcID, rpcMethod string
 	client           *link.Client
 	endpoint         string
+	fingerprint      string
 	connecting       bool
 	passwordWarning  string
 	unlocked         *sshVault
@@ -184,6 +191,7 @@ func (d *Desktop) show(id string) {
 
 func (d *Desktop) Layout(g C) {
 	d.pluginSettingsPage = nil
+	d.pluginDrop = nil
 	d.pollSSHPasswords()
 	select {
 	case message := <-d.sshProgress:
@@ -198,7 +206,7 @@ func (d *Desktop) Layout(g C) {
 	default:
 	}
 	d.checkConnections()
-	d.processHostCalls()
+	d.ProcessHostCalls()
 	d.processSidebar()
 	d.pollCodePages(g)
 	d.processPicker()
@@ -227,6 +235,7 @@ func (d *Desktop) Layout(g C) {
 		toastHeight = dim.Size.Y
 		return dim
 	}))
+	d.finishDrag(g, toastHeight)
 	d.finishVue(g, toastHeight)
 }
 
@@ -241,10 +250,15 @@ func (d *Desktop) setClient(client *link.Client) {
 }
 
 func (d *Desktop) Close() {
+	d.drag.native.close()
 	d.flushCodePages()
 	d.appearance.leave()
 	d.sshProgress = nil
 	d.clearSSHSecrets()
+	for endpoint := range d.offline {
+		d.discardOffline(endpoint)
+	}
+	d.closeWorkers(func(*pluginPage) bool { return true })()
 	if d.cancel != nil {
 		d.cancel()
 	}
@@ -470,7 +484,19 @@ func (d *Desktop) manage(req link.Request) {
 }
 
 func (d *Desktop) startManagement(w *workspaceSession, req link.Request, persist bool) {
-	d.runManagement(w, req.Op, persist, func() (*link.Snapshot, error) { return w.client.Update(d.ctx, req) })
+	var wait func()
+	switch {
+	case req.Op == "workspace.close":
+		wait = d.closeWorkers(func(p *pluginPage) bool { return p.session == w })
+	case req.Op == "enable" && !req.Enabled:
+		wait = d.closeWorkers(func(p *pluginPage) bool { return p.session.client == w.client && p.owner == req.ID })
+	}
+	d.runManagement(w, req.Op, persist, func() (*link.Snapshot, error) {
+		if wait != nil {
+			wait()
+		}
+		return w.client.Update(d.ctx, req)
+	})
 }
 
 func (d *Desktop) manageArchive(req link.Request, source string, official *releases.Plugin) {
@@ -486,18 +512,45 @@ func (d *Desktop) manageArchive(req link.Request, source string, official *relea
 		}
 		req.ArchiveVersion = selected.Version
 	}
-	d.runManagement(w, req.Op, false, func() (*link.Snapshot, error) {
-		path := source
-		if official != nil || !filepath.IsAbs(path) {
-			if official != nil && req.ID != official.ID {
-				return nil, errors.New("官方插件和要更新的插件 ID 不符")
+	// A direct URL can upgrade an installed editor even from the install form.
+	// Capture busy editors on the UI thread, then check only the downloaded ID.
+	var blocked map[string]string
+	if req.ID == "" {
+		blocked = make(map[string]string)
+		for _, session := range d.sessions {
+			if session.client != w.client {
+				continue
 			}
-			var err error
-			path, err = releases.Download(d.ctx, source, official)
+			for _, e := range session.ui {
+				if e.page != nil && e.page.editor != nil && e.page.editor.preventClose() {
+					blocked[e.owner] = d.tr("请先完成文件操作并保存修改：", "Finish file operations and save changes in ") + session.path
+				}
+			}
+		}
+	}
+	d.runManagement(w, req.Op, false, func() (*link.Snapshot, error) {
+		if official != nil && req.ID != official.ID {
+			return nil, errors.New("官方插件和要更新的插件 ID 不符")
+		}
+		path, err := releases.Download(d.ctx, source, official)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(path)
+		if len(blocked) != 0 {
+			data, err := readDroppedZIP(path)
 			if err != nil {
 				return nil, err
 			}
-			defer os.Remove(path)
+			p, err := store.PreviewArchive(d.ctx, data, "")
+			if err != nil {
+				return nil, err
+			}
+			if message := blocked[p.ID]; message != "" {
+				return nil, errors.New(message)
+			}
+			req.ID = p.ID
+			return w.client.UpdateArchiveData(d.ctx, req, data)
 		}
 		return w.client.UpdateArchive(d.ctx, req, path)
 	})
@@ -560,7 +613,7 @@ func (d *consoleState) selectedPlugin(plugins []link.Plugin) link.Plugin {
 
 // Call routes a page request to the core active at the start of the call.
 func (d *Desktop) Call(ctx context.Context, id, method string, params, result any) error {
-	client, ctx, release := d.pageCall(ctx)
+	client, ctx, release := d.pageCall(ctx, nil)
 	defer release()
 	if client == nil {
 		return net.ErrClosed
@@ -570,7 +623,7 @@ func (d *Desktop) Call(ctx context.Context, id, method string, params, result an
 
 // OpenStream connects a page to a stream plugin without encoding its bytes.
 func (d *Desktop) OpenStream(ctx context.Context, id string) (net.Conn, error) {
-	client, ctx, release := d.pageCall(ctx)
+	client, ctx, release := d.pageCall(ctx, nil)
 	if client == nil {
 		release()
 		return nil, net.ErrClosed

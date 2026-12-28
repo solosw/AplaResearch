@@ -40,13 +40,10 @@ func TestStoresMergeEnabled(t *testing.T) {
 		}
 	}
 	next := externalPackage(t, "one", "2")
-	if b.Install(next) == nil || b.Update("one", next) == nil || b.Uninstall("one") == nil {
-		t.Fatal("changed plugin enabled by other store")
+	if err := b.Install(next); err != nil || !a.Enabled("one") || b.Uninstall("one") == nil {
+		t.Fatal("implicit update lost preference or permitted uninstall", err)
 	}
 	if err := b.SetEnabled("one", false); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Update("one", next); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.SetEnabled("two", false); err != nil {

@@ -64,9 +64,9 @@ func (s *Store) ExportPlugin(ctx context.Context, p Plugin, target string, dst i
 		return err
 	}
 	var m struct {
-		ID, Name, Version, Protocol string
-		Entry, Platform, Entries    json.RawMessage
-		Colors                      link.Theme
+		ID, Name, Version, Protocol    string
+		Entry, Platform, Entries, Icon json.RawMessage
+		Colors                         link.Theme
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return err
@@ -100,6 +100,14 @@ func (s *Store) ExportPlugin(ctx context.Context, p Plugin, target string, dst i
 	}
 	// Reuse the receiver's path, count and expanded-size checks before streaming.
 	files := []*zip.File{{FileHeader: zip.FileHeader{Name: "plugin.json", UncompressedSize64: uint64(len(data))}}}
+	iconPath, icon, err := ReadPluginIcon(dir, m.Icon)
+	if err != nil {
+		return err
+	}
+	if iconPath != "" {
+		delete(sources, iconPath)
+		files = append(files, &zip.File{FileHeader: zip.FileHeader{Name: iconPath, UncompressedSize64: uint64(len(icon))}})
+	}
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
 		files = append(files, &zip.File{FileHeader: zip.FileHeader{Name: name, UncompressedSize64: uint64(sources[name].Size())}})
 	}
@@ -123,6 +131,8 @@ func (s *Store) ExportPlugin(ctx context.Context, p Plugin, target string, dst i
 		}
 		if h.Name == "plugin.json" {
 			_, err = out.Write(data)
+		} else if h.Name == iconPath {
+			_, err = out.Write(icon)
 		} else {
 			err = exportFile(ctx, root, h, sources[h.Name], target, out)
 		}

@@ -211,4 +211,21 @@ func TestApprovalPerPrompt(t *testing.T) {
 	expect("config")
 	turn(true)
 	turn(false)
+
+	actions <- agentAction{Kind: "prompt", Prompt: &params{Agent: profile{Name: "test"}, Text: "many"}, Text: "many"}
+	next("session/prompt")
+	for i := 0; i < 25; i++ {
+		reply(fmt.Sprintf(`{"id":%d,"method":"session/request_permission","params":{"sessionId":"root","options":%s}}`, i, permissionOptions))
+		if i < 24 {
+			expect("permission")
+		}
+	}
+	if r := next(""); r["error"] == nil {
+		t.Fatal("excess permission queued")
+	}
+	actions <- agentAction{Kind: "permission", ID: "0", Text: "unknown"}
+	r := next("")
+	if string(r["id"].(json.RawMessage)) != "0" || r["result"].(map[string]any)["outcome"].(map[string]string)["outcome"] != "cancelled" {
+		t.Fatal(r)
+	}
 }

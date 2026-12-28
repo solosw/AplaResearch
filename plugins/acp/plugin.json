@@ -1,11 +1,13 @@
 {
   "id": "acp",
   "name": "AI 对话",
-  "version": "1.9.0",
+  "version": "1.13.0",
+  "icon": "icon.png",
+  "persistent": true,
   "description": "在工作区新建、查看和继续 ACP 对话，支持多面板和独立窗口。",
   "settingsPage": true,
-  "usage": "在内核所在电脑安装并登录 Agent，再在设置中填写程序和参数。\n打开工作区的「…」菜单，点「新建对话」，自动连接可用的 Agent。点选模式即可切换。选择模型后点「确认」。点「…」调推理强度，点圆环查看上下文占用。\n从输入框的工具菜单配置常驻提示词、命令、MCP 或选择 Skill。用 / 调用命令，用 @ 引用文件。每轮结束后可查看文件变更。\n按 Enter 发送，按 Shift + Enter 换行。输入框下方可单独开关「免审批」，仅本次连接有效。仅对可信 Agent 开启，子代理和危险命令也会自动获准。\n用左上角的位置菜单在右侧、底部或中间新建对话，各页可选不同 Agent。\n点工作区中的对话标题继续会话，点时钟查看完整历史。",
-  "usageEn": "Install and sign in to the Agent on the core host, then set its command and arguments in Settings.\nChoose New chat from the workspace menu, and the first available Agent connects automatically. Click a mode to switch immediately. Select a model and click Confirm. Use … to adjust reasoning and the ring to check context usage.\nUse the composer menu for prompts, MCP and Skills. Type / for commands or @ for files. Review changes after a turn.\nPress Enter to send or Shift + Enter for a new line. The separate switch below the composer can auto-approve tool requests for this connection, including subagents and dangerous commands. Enable it only for trusted agents.\nUse the top-left menu to open chats on the right, at the bottom or in a center tab. Each can use a different Agent.\nClick a conversation in the workspace to resume it, or click the clock to browse history.",
+  "usage": "在内核所在电脑安装并登录 Agent，再在设置中填写程序和参数。\n打开工作区的「…」菜单，点「新建对话」，自动连接可用的 Agent。点选模式即可切换。选择模型后点「确认」。点「…」调推理强度，点圆环查看上下文占用。\n从输入框的工具菜单配置常驻提示词、命令、MCP 或选择 Skill。用 / 调用命令，用 @ 或从文件树拖入文本文件来引用。回复过程中每 3 秒检查工作区。在变更树中点文件查看差异，回复结束后可逐项审阅、全部保留或确认全部撤销。\n按 Enter 发送，按 Shift + Enter 换行。「免审批」默认开启，子代理和危险命令也可能自动获准。需要逐次确认时，请在发送前关闭。新建对话、切换 Agent 或重连后恢复开启。\n用左上角的位置菜单在右侧、底部或中间新建对话，各页可选不同 Agent。\n关闭已连接的标签可将对话转入后台，在工作区「后台任务」中恢复或结束。点时钟查看完整历史。",
+  "usageEn": "Install and sign in to the Agent on the core host, then set its command and arguments in Settings.\nChoose New chat from the workspace menu, and the first available Agent connects automatically. Click a mode to switch immediately. Select a model and click Confirm. Use … to adjust reasoning and the ring to check context usage.\nUse the composer menu for prompts, MCP and Skills. Type / for commands. Use @ or drag text files from the workspace tree to reference them. Changes are checked every 3 seconds during replies. Select files in the change tree to review diffs. After the reply, review individual files, keep all changes or confirm undoing them all.\nPress Enter to send or Shift + Enter for a new line. Auto-approval is on by default, including for subagents and dangerous commands. Turn it off before sending to review requests. New chats, agent switches and reconnects restore the default.\nUse the top-left menu to open chats on the right, at the bottom or in a center tab. Each can use a different Agent.\nClose a connected tab to move it to Background tasks under its workspace. Reopen or end it there. Click the clock to browse history.",
   "entries": {
     "darwin-amd64": "bin/darwin-amd64/acp",
     "darwin-arm64": "bin/darwin-arm64/acp",

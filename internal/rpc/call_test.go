@@ -32,6 +32,9 @@ func runFixture(mode string) {
 	}
 	fmt.Fprintln(os.Stderr, "initialized")
 	switch mode {
+	case "persistent":
+		runPersistentFixture(in)
+		return
 	case "init callback":
 		fmt.Println(`{"jsonrpc":"2.0","id":"early","method":"apla.workspace.current"}`)
 		return

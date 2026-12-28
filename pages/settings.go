@@ -294,7 +294,7 @@ func Settings() Page {
 			{"apla.settings", d.tr("偏好设置", "Preferences"), ""},
 			{"apla.appearance", d.tr("外观", "Appearance"), "工作台主题 配色 自定义颜色 VS Code VSIX JSONC theme 导入主题 appearance colors import"},
 			{"apla.connection", d.tr("SSH 服务器", "SSH servers"), "SSH服务器 连接管理 远端 主机 登录 server remote host connection login"},
-			{"apla.plugins", d.tr("插件管理", "Plugins"), "安装 更新 启用 禁用 HTTPS Git 仓库 Git仓库 plugin install update enable disable repository"},
+			{"apla.plugins", d.tr("插件管理", "Plugins"), "安装 更新 启用 禁用 HTTPS 官方 远程 ZIP 拖入 plugin install update enable disable drop"},
 			{"apla.notification", d.tr("通知中心", "Notifications"), "消息 错误 未读 notifications messages errors unread"},
 		}
 		plugins := slices.DeleteFunc(d.uiItems(UISettings), func(e *uiEntry) bool { return e.settingsLanguage != "" })
@@ -533,7 +533,7 @@ func Settings() Page {
 			})))(g)
 		}
 		body := row(0, fixed(nav), grow(box(d.colors.Surface, 0, content)))
-		if d.section != "apla.plugins" || d.pickingPackage() || d.pluginModal == nil {
+		if d.section != "apla.plugins" || d.pluginModal == nil {
 			return body(g)
 		}
 		return layout.Stack{}.Layout(g, layout.Stacked(func(c C) D {

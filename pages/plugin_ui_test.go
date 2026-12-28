@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"image"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"aplaresearch/internal/link"
+	"aplaresearch/internal/testplugin"
+	"aplaresearch/internal/vuepage"
 	"gioui.org/f32"
 	"gioui.org/io/input"
 	"gioui.org/io/pointer"
@@ -214,17 +218,42 @@ func TestPluginUIValidation(t *testing.T) {
 }
 
 func TestPluginUIMultiplePages(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	d := newDesktop(t.Context(), func() {})
+	home := t.TempDir()
+	setTestHome(t, home)
+	wake := make(chan struct{}, 1)
+	d := newDesktop(t.Context(), func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})
 	defer d.Close()
+	localPath, otherPath := t.TempDir(), t.TempDir()
 	client := desktopCore(t)
-	d.attach("本机", client, &link.Snapshot{Root: "/root", Workspace: "/a", OpenWorkspaces: []string{"/a", "/b"},
-		Plugins: []link.Plugin{{ID: "demo", Enabled: true, Protocol: "jsonrpc"}}})
-	a, b := d.active, d.sessionFor(client, "/b")
+	dir := filepath.Join(home, "AplaResearch", "Plugins", "demo")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(`{"id":"demo","name":"Demo","version":"1","entry":"where.exe"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testplugin.Write(t, filepath.Join(dir, "where.exe"))
+	if _, err := client.Update(t.Context(), link.Request{Op: "enable", ID: "demo", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Update(t.Context(), link.Request{Op: "workspace.open", Path: otherPath}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := client.Update(t.Context(), link.Request{Op: "workspace.open", Path: localPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.attach("本机", client, snap)
+	a, b := d.active, d.sessionFor(client, otherPath)
 	open := func(region UIRegion, suffix string) *uiEntry {
 		t.Helper()
 		id := string(region) + suffix
-		page := &pageRegistration{Region: region, ID: id, Title: id, Entry: "page.js", Source: "export default {}", Methods: []string{"read"}, Open: true}
+		page := &pageRegistration{Region: region, ID: id, Title: id, Entry: "page.js", Source: "export default {}", Methods: []string{"where"}, Open: true}
 		req := &uiRequest{UIItem: UIItem{ID: id, Title: id}, page: page}
 		if _, err := d.handleUI(d.active, "demo", registerPage, req); err != nil {
 			t.Fatal(err)
@@ -270,21 +299,61 @@ func TestPluginUIMultiplePages(t *testing.T) {
 		open(region, "2")
 	}
 	frame()
-	// An inactive page stays mounted but cannot route calls through the new session.
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, urls[0]+"call", strings.NewReader(`{"method":"read"}`))
+	// The background page must still reach its own plugin, including callbacks
+	// on an inactive window where Gio wakes the event loop without a frame.
+	checkBackground := func() {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, urls[0]+"call", strings.NewReader(`{"method":"where"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "http://"+req.URL.Host)
+		req.Header.Set("Content-Type", "application/json")
+		var reply struct {
+			Result struct {
+				Env  string
+				Host struct{ Result struct{ Path string } }
+			}
+			Error string
+		}
+		done := make(chan error, 1)
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				defer resp.Body.Close()
+				err = json.NewDecoder(resp.Body).Decode(&reply)
+			}
+			done <- err
+		}()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case <-wake:
+				d.ProcessHostCalls()
+			case err := <-done:
+				if err != nil || reply.Result.Env != a.path || reply.Result.Host.Result.Path != a.path || a.calls.Load() != 0 {
+					t.Fatalf("background call: %v %+v", err, reply)
+				}
+				return
+			case <-deadline:
+				t.Fatal("background call stalled without a frame")
+			}
+		}
+	}
+	checkBackground()
+	setTestHome(t, t.TempDir())
+	remote := desktopCore(t)
+	remoteSnap, err := remote.Update(t.Context(), link.Request{Op: "workspace.open", Path: localPath})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Origin", "http://"+req.URL.Host)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var reply struct{ Error string }
-	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil || !strings.Contains(reply.Error, "工作区或插件已失效") {
-		t.Fatalf("background call: %v %v", err, reply)
+	// Identical path and page ID, but only the local core has where.exe.
+	remoteSnap.Plugins = snap.Plugins
+	d.attach(sshPrefix+"test", remote, remoteSnap)
+	open(UITab, "1")
+	checkBackground()
+	if d.client != remote || d.active.path != a.path {
+		t.Fatal("background RPC changed focus")
 	}
 	d.display(d.connectionFor(client), a)
 	frame()
@@ -328,6 +397,217 @@ func TestPluginUIMultiplePages(t *testing.T) {
 		if e.page.server != nil {
 			t.Fatal("inactive session leaked page", e.key)
 		}
+	}
+}
+
+func TestPluginUIBackground(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	d := newDesktop(t.Context(), func() {})
+	defer d.Close()
+	path := t.TempDir()
+	attach := func(endpoint string) {
+		d.attach(endpoint, desktopCore(t), &link.Snapshot{Workspace: path, OpenWorkspaces: []string{path}})
+	}
+	lease := func(server *vuepage.Page, body string) json.RawMessage {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), "POST", server.URL()+"lease", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "http://"+req.URL.Host)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var reply struct{ Result json.RawMessage }
+		if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil || reply.Result == nil {
+			t.Fatal(resp.Status, err)
+		}
+		return reply.Result
+	}
+	stopped := make(chan string, 3)
+	open := func(owner string, region UIRegion) (*uiEntry, json.RawMessage) {
+		t.Helper()
+		w := d.active
+		reg := &pageRegistration{ID: "same", Title: "Example", Region: region, Source: "export default {}", Entry: "page.js", Methods: []string{"ping", "stop"}, Open: true}
+		if _, err := d.handleUI(w, owner, registerPage, &uiRequest{UIItem: UIItem{ID: reg.ID, Title: reg.Title}, page: reg}); err != nil {
+			t.Fatal(err)
+		}
+		e := d.uiEntry(uiKey(w, owner, reg.ID))
+		server, err := vuepage.Open(reg.Source, reg.Methods, func(ctx context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+			if method == "stop" && vuepage.IsCleanup(ctx) {
+				stopped <- w.endpoint
+			}
+			return json.RawMessage("true"), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.page.server = server
+		id := lease(server, `{"method":"ping","params":{},"close":"stop"}`)
+		d.closeUI(e)
+		if !e.background || !e.closed || d.pageVisible(e) || len(d.uiItems(region)) != 0 || len(d.openTabs()) != 0 || e.page.server != server || !server.KeepingAlive() {
+			t.Fatal("live page was not hidden intact", region)
+		}
+		return e, id
+	}
+	attach("本机")
+	local := d.active
+	a, _ := open("terminal", UIBottom)
+	b, id := open("acp", UITab)
+	server, other := a.page.server, b.page.server
+	shown := workspaceTreeFrame(t, d, "")
+	if !shown["恢复 terminal · Example"] || !shown["结束 acp · Example"] {
+		t.Fatal("missing background controls", shown)
+	}
+	attach(sshPrefix + "test")
+	remote := d.active
+	c, _ := open("terminal", UIBottom)
+	d.prefs.Language = "en"
+	shown = workspaceTreeFrame(t, d, "")
+	if !shown["Reopen terminal · Example"] || !shown["End acp · Example"] {
+		t.Fatal("missing English controls", shown)
+	}
+	d.filterWorkspaces(remote.endpoint)
+	if workspaceTreeFrame(t, d, "")["End acp · Example"] || d.active != remote || !b.background {
+		t.Fatal("host filter exposed or ended the local worker")
+	}
+	d.filterWorkspaces("")
+	workspaceTreeFrame(t, d, "")
+	key := folderKey(local.endpoint, path) + ":" + a.key
+	workspaceTreeFrame(t, d, "resume:"+key)
+	if d.active != local || a.background || !d.pageVisible(a) || a.page.server != server || !c.background {
+		t.Fatal("reopened a different page or workspace")
+	}
+	d.closeUI(a)
+	d.focusSession(remote)
+	lease(other, `{"release":`+string(id)+`}`)
+	if !d.pruneBackground() || findUI(local.ui, b.key) != nil || b.page.server != nil {
+		t.Fatal("finished worker retained a background tab")
+	}
+	other.WaitForWorkers()
+	workspaceTreeFrame(t, d, "")
+	workspaceTreeFrame(t, d, "end:"+key)
+	if d.active != remote || len(local.ui) != 0 || a.page.server != nil || !c.page.server.KeepingAlive() {
+		t.Fatal("ending a task affected the other workspace")
+	}
+	server.WaitForWorkers()
+	if len(stopped) != 1 || <-stopped != local.endpoint {
+		t.Fatal("unexpected cleanup")
+	}
+	d.Close()
+	if c.page.server != nil || len(stopped) != 1 || <-stopped != remote.endpoint {
+		t.Fatal("desktop exit left a hidden page")
+	}
+}
+
+func TestCenterToolAndShellTabs(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	d := newDesktop(t.Context(), func() {})
+	defer d.Close()
+	client := desktopCore(t)
+	snap := link.Snapshot{Workspace: "/test", Root: "/core", OpenWorkspaces: []string{"/test"}, Plugins: []link.Plugin{
+		{ID: "files", Enabled: true, Protocol: "jsonrpc"}, {ID: "terminal", Enabled: true, Protocol: "jsonrpc"},
+	}}
+	d.attach("本机", client, &snap)
+	w := d.active
+	tools, shells := d.centerTabs(d.openTabs())
+	if len(tools) != 2 || !tools[0].pinnedFiles() || tools[1] != w.terminal.tab || len(shells) != 0 || len(d.sidebarButtons()) != 0 {
+		t.Fatalf("unexpected center tools: %v, shells %v", tools, shells)
+	}
+	files := tools[0]
+	p := newCodePage(d, files.page, files.key)
+	p.tree.root = &fileNode{treeEntry: treeEntry{Dir: true}, expanded: true}
+	files.page.editor = p
+	var ops op.Ops
+	var router input.Router
+	width := 980
+	frame := func(id string) map[string]image.Rectangle {
+		t.Helper()
+		if id != "" {
+			b := d.buttons["layout:"+id]
+			if b == nil {
+				t.Fatal("missing button", id)
+			}
+			b.Click()
+		}
+		for range 3 {
+			ops.Reset()
+			d.Layout(C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(width, 560))})
+			router.Frame(&ops)
+		}
+		nodes := map[string]image.Rectangle{}
+		for _, node := range router.AppendSemantics(nil) {
+			if node.Desc.Class == semantic.Button {
+				nodes[node.Desc.Description] = node.Desc.Bounds
+			}
+		}
+		return nodes
+	}
+	nodes := frame("")
+	if nodes[files.label()].Empty() || nodes["终端"].Empty() || nodes[files.label()].Max.X > nodes["终端"].Min.X || d.tool != files.key {
+		t.Fatal("missing pinned tabs", nodes)
+	}
+	add := func(id, title string) *uiEntry {
+		reg := &pageRegistration{ID: "shell-" + id, Title: title, Open: true, Region: UITab, Source: "export default {}", Entry: "page.js", Methods: []string{"terminal.poll"}}
+		if _, err := d.handleUI(w, "terminal", registerPage, &uiRequest{UIItem: UIItem{ID: reg.ID, Title: reg.Title}, page: reg}); err != nil {
+			t.Fatal(err)
+		}
+		frame("")
+		return d.uiEntry(d.tool)
+	}
+	a, b := add("a", "zsh"), add("b", "bash")
+	nodes = frame("")
+	if nodes["终端"].Empty() || nodes[a.label()].Empty() || nodes[b.label()].Empty() || nodes["新建终端"].Empty() || nodes["终端"].Max.Y > nodes[a.label()].Min.Y || nodes["新建终端"].Min.X < width-70 || !nodes["关闭 "+a.label()].Empty() || nodes["关闭 "+b.label()].Empty() {
+		t.Fatal("wrong shell strip", nodes)
+	}
+	bridge := b.page.server
+	frame("ui:" + files.key)
+	if d.tool != files.key || files.page.editor != p || d.pageVisible(b) {
+		t.Fatal("files not restored")
+	}
+	frame("ui:" + terminalTabKey)
+	if d.tool != b.key || b.page.server != bridge || w.terminal.opening != nil {
+		t.Fatal("switch started a new terminal")
+	}
+	s := a.page.shell
+	params := json.RawMessage(`{"session":"a"}`)
+	s.record("terminal.start", nil, params)
+	data, _ := json.Marshal(map[string][]byte{"data": []byte(strings.Repeat("text\r\n", 101))})
+	if !s.record("terminal.poll", params, data) || s.unread != 100 {
+		t.Fatal("missing capped unread count")
+	}
+	frame("terminal:list")
+	if !w.terminal.menu.visible {
+		t.Fatal("terminal list did not open")
+	}
+	frame("terminal:pick:" + a.key)
+	if d.tool != a.key || w.terminal.menu.visible || s.unread != 0 {
+		t.Fatal("list did not restore session or reset count")
+	}
+	if !s.record("terminal.poll", params, json.RawMessage(`{"done":true}`)) || !s.done || s.failed {
+		t.Fatal("missing normal exit state")
+	}
+	s.record("terminal.start", nil, json.RawMessage(`{"session":"new"}`))
+	if s.record("terminal.poll", params, data) || s.unread != 0 || s.done {
+		t.Fatal("stale shell updated a new session")
+	}
+	frame("ui-close:" + a.key)
+	if d.tool != b.key || b.page.server != bridge {
+		t.Fatal("closing shell lost sibling")
+	}
+	width = 510
+	frame("")
+	frame("ui-close:" + b.key)
+	if d.tool != files.key || files.page.editor != p || len(d.openTabs()) != 1 {
+		t.Fatal("closing last shell lost editor")
+	}
+	snap.Plugins = snap.Plugins[:1]
+	d.apply(&snap)
+	if w.terminal.tab != nil {
+		t.Fatal("selector survived plugin disable")
 	}
 }
 

@@ -35,13 +35,31 @@ func desktopCore(t *testing.T) *link.Client {
 		t.Fatal(err)
 	}
 	a, b := net.Pipe()
-	go core.Serve(a, s)
+	done := make(chan error, 1)
+	go func() { done <- core.Serve(a, s) }()
 	client, err := link.New(b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() {
+		client.Close()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
 	return client
+}
+
+func installTestArchive(t *testing.T, d *Desktop, archive string) {
+	t.Helper()
+	w := d.active
+	d.runManagement(w, "install", false, func() (*link.Snapshot, error) {
+		return w.client.UpdateArchive(d.ctx, link.Request{Op: "install"}, archive)
+	})
+	completeOperation(t, d)
+	if d.packageErr != "" || d.warning != "" {
+		t.Fatalf("install: %s %s", d.packageErr, d.warning)
+	}
 }
 
 func completeOperation(t *testing.T, d *Desktop) {
@@ -226,7 +244,10 @@ func TestDesktopPackageResults(t *testing.T) {
 	old := desktopCore(t)
 	d.setClient(old)
 	d.show("apla.plugins")
-	d.manage(link.Request{Op: "install", Path: filepath.Join(t.TempDir(), "missing")})
+	missing := filepath.Join(t.TempDir(), "missing.zip")
+	d.runManagement(d.active, "install", false, func() (*link.Snapshot, error) {
+		return old.UpdateArchive(d.ctx, link.Request{Op: "install"}, missing)
+	})
 	completeOperation(t, d)
 	if d.packageOp != "install" || d.packageErr == "" || d.packageSerial != 1 {
 		t.Fatal("missing package failure")

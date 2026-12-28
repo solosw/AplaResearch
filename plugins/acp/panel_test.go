@@ -123,7 +123,9 @@ const observer = new MutationObserver(() => {
   opened.disconnect()
   document.querySelector('[title="新窗口"]').click()
   const visible = el => {const b=el.getBoundingClientRect();return b.width>0 && b.height>0 && b.left>=0 && b.right<=innerWidth && b.top>=0 && b.bottom<=innerHeight}
-  apla.call('test.check',{ok:menu.value==='' && !menu.querySelector('[value=right]').disabled && input.value==='draft' && [menu,input,document.querySelector('.send')].every(visible),width:innerWidth,height:innerHeight})
+  const font = getComputedStyle(input)
+  const styled = input.clientHeight >= parseFloat(font.lineHeight) - 1 && font.fontFamily.includes('Go Mono') && font.fontSize==='22px' && font.fontWeight==='700' && font.fontStyle==='italic'
+  apla.call('test.check',{ok:styled && menu.value==='' && !menu.querySelector('[value=right]').disabled && input.value==='draft' && [menu,input,document.querySelector('.send')].every(visible),width:innerWidth,height:innerHeight})
  })
  opened.observe(menu,{attributes:true})
 })
@@ -144,7 +146,7 @@ observer.observe(document.body,{childList:true,subtree:true,characterData:true})
 						return nil, err
 					}
 					if p.Region == "" {
-						want := vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#131415", "editor.foreground": "#abcdef"})
+						want := vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#131415", "editor.foreground": "#abcdef"}).WithFont(vuepage.Font{Family: "Go Mono", Size: 22, Style: "bold-italic"})
 						if got := windowTheme(bytes.NewReader(p.Theme)); got != want {
 							t.Errorf("window theme: %s", p.Theme)
 						}
@@ -161,7 +163,7 @@ observer.observe(document.body,{childList:true,subtree:true,characterData:true})
 				t.Fatal(err)
 			}
 			defer page.Close()
-			page.SetTheme(vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#131415", "editor.foreground": "#abcdef"}))
+			page.SetTheme(vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#131415", "editor.foreground": "#abcdef"}).WithFont(vuepage.Font{Family: "Go Mono", Size: 22, Style: "bold-italic"}))
 			cmd := exec.CommandContext(ctx, browser, "--headless", "--user-data-dir="+t.TempDir(), "--window-size="+size, "--no-first-run", "--disable-background-networking", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--app="+page.URL())
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
