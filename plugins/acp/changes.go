@@ -1,0 +1,503 @@
+package main
+
+import (
+	"bytes"
+	"compress/flate"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	changeMaxFile    = 512 << 10
+	changeMaxBytes   = 16 << 20
+	changeMaxEntries = 8192
+	changeMaxPath    = 1024
+)
+
+type changeSnapshot struct {
+	workspace, thread string
+	revision          int
+	root              os.FileInfo
+}
+
+type changeContent struct {
+	Text   string
+	Binary bool
+	Stamp  changeStamp
+}
+
+type changeTree struct {
+	Files          map[string]changeContent
+	Ignored        map[string]bool
+	Limited        bool
+	entries, bytes int
+	deadline       time.Time
+}
+
+func validChangePath(name string) bool {
+	if len(name) > changeMaxPath || name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\:\u2028\u2029") {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func privateChangeName(name string) bool {
+	n := strings.ToLower(name)
+	switch n {
+	case ".git", ".hg", ".svn", ".bzr", ".cache", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+		"node_modules", "vendor", "target", "build", "dist", "out", "coverage", ".next", ".nuxt", ".gradle", ".dart_tool", ".turbo", "deriveddata", ".ds_store",
+		".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".gitconfig", ".bash_history", ".zsh_history",
+		"auth.json", "agents.json", "mcp.json", ".mcp.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "kubeconfig":
+		return true
+	}
+	switch path.Ext(n) {
+	case ".pem", ".key", ".pfx", ".p12", ".jks", ".keystore", ".env", ".sqlite", ".sqlite3", ".db", ".log", ".pyc":
+		return true
+	}
+	return strings.HasPrefix(n, ".env") || strings.Contains(n, "credential") || strings.Contains(n, "secret") || strings.Contains(n, "password") || strings.HasPrefix(n, "token.")
+}
+
+// Run history redaction before persisting even the temporary baseline. Avoid
+// scanning ordinary source files with the credential regexp on every prompt.
+func changeText(text string) string {
+	lower := strings.ToLower(text)
+	for _, hint := range []string{"passw", "secret", "api_key", "api-key", "apikey", "token", "authorization", "bearer", "basic", "sk-", "ghp_", "github_pat_", "密码", "密钥", "令牌"} {
+		if strings.Contains(lower, hint) {
+			return archiveText(text)
+		}
+	}
+	if strings.Contains(lower, "@") && strings.Contains(lower, "://") {
+		return archiveText(text)
+	}
+	return text
+}
+
+// Pin directories and verify file identity again after open to reject link swaps.
+func (tree *changeTree) capture(dir *os.Root, name, rel string, info os.FileInfo, parent string) bool {
+	if info.Size() > changeMaxFile || info.Size() > int64(changeMaxBytes-tree.bytes) {
+		return false
+	}
+	f, err := dir.OpenFile(name, changeReadFlags, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(info, current) || !changeOpened(f, current) {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, info.Size()+1))
+	if err != nil || int64(len(data)) != info.Size() {
+		return false
+	}
+	tree.bytes += len(data)
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		tree.Files[rel] = changeContent{Text: fmt.Sprintf("%x", sha256.Sum256(data)), Binary: true}
+	} else {
+		if bytes.Contains(data, []byte("PRIVATE KEY-----")) {
+			return false
+		}
+		content := changeContent{Text: changeText(string(data))}
+		if content.Text == string(data) && len(data) <= changeReviewLimit {
+			content.Stamp = changeFileStamp(f, current, parent)
+		}
+		tree.Files[rel] = content
+	}
+	return true
+}
+
+func (tree *changeTree) walk(dir *os.Root, prefix string, depth int) bool {
+	f, err := dir.Open(".")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	parent := changeIdentity(info)
+	for !tree.Limited {
+		names, err := f.Readdirnames(128)
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		for _, name := range names {
+			tree.entries++
+			if tree.Limited || tree.entries > changeMaxEntries || time.Now().After(tree.deadline) {
+				tree.Limited = true
+				return true
+			}
+			rel := prefix + name
+			if privateChangeName(name) || !validChangePath(rel) {
+				tree.Ignored[rel] = true
+				continue
+			}
+			info, err := dir.Lstat(name)
+			ok := false
+			if err == nil && changeEntry(info) {
+				if info.IsDir() {
+					if depth < 32 {
+						if child, err := dir.OpenRoot(name); err == nil {
+							opened, err := child.Stat(".")
+							ok = err == nil && os.SameFile(info, opened) && tree.walk(child, rel+"/", depth+1)
+							child.Close()
+						}
+					}
+				} else {
+					ok = tree.capture(dir, name, rel, info, parent)
+				}
+			}
+			if !ok {
+				tree.Ignored[rel] = true
+			}
+		}
+	}
+	return true
+}
+
+// Missing entries below an unreadable subtree or after a cutoff are unknown,
+// never evidence that an Agent created or deleted those files.
+func (tree *changeTree) absent(name string) bool {
+	if tree.Limited {
+		return false
+	}
+	for p := name; p != "."; p = path.Dir(p) {
+		if tree.Ignored[p] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *changeSnapshot) scan() (*changeTree, error) {
+	dir, err := os.OpenRoot(s.workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	current, err := dir.Stat(".")
+	if err != nil || !os.SameFile(s.root, current) {
+		return nil, errors.New("工作区已被替换，无法比较变更")
+	}
+	tree := &changeTree{Files: make(map[string]changeContent), Ignored: make(map[string]bool), deadline: time.Now().Add(time.Second)}
+	if !tree.walk(dir, "", 0) {
+		return nil, errors.New("无法读取工作区快照")
+	}
+	return tree, nil
+}
+
+func changeDB(workspace string) (*sql.DB, error) {
+	if !filepath.IsAbs(workspace) {
+		return nil, errors.New("请先打开工作区")
+	}
+	project, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	data, err = filepath.EvalSymlinks(data)
+	if err != nil {
+		return nil, err
+	}
+	if rel, err := filepath.Rel(project, data); err == nil && filepath.IsLocal(rel) {
+		return nil, errors.New("插件数据目录位于工作区内，已停用文件快照")
+	}
+	// The plugin data directory is trusted, but an existing linked history
+	// directory could point into the project or another user's files.
+	dir := historyDir(workspace)
+	for _, name := range []string{filepath.Dir(dir), dir, filepath.Join(dir, "history.db")} {
+		info, err := os.Lstat(name)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if err == nil && !changeEntry(info) {
+			return nil, errors.New("快照目录或数据库不能是链接")
+		}
+	}
+	db, err := historyDB(workspace)
+	if err != nil {
+		return nil, err
+	}
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS change_turns (
+ chat TEXT NOT NULL, revision INTEGER NOT NULL, baseline BLOB, skipped INTEGER NOT NULL, limited INTEGER NOT NULL, PRIMARY KEY(chat,revision));
+ CREATE TABLE IF NOT EXISTS change_files (
+ chat TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
+ added INTEGER NOT NULL, removed INTEGER NOT NULL, binary INTEGER NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL,
+ PRIMARY KEY(chat,revision,path));
+ CREATE TRIGGER IF NOT EXISTS delete_chat_changes AFTER DELETE ON chats BEGIN
+ DELETE FROM change_files WHERE chat=OLD.id;
+ DELETE FROM change_turns WHERE chat=OLD.id;
+ END;` + changeReviewSchema)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func beginChanges(workspace, thread string, revision int) (*changeSnapshot, error) {
+	if !validThread(thread) || revision <= 0 || !filepath.IsAbs(workspace) {
+		return nil, errors.New("无效的工作区或对话轮次")
+	}
+	root, err := os.Lstat(workspace)
+	if err != nil || !root.IsDir() || !changeEntry(root) {
+		return nil, errors.New("无法读取工作区目录")
+	}
+	s := &changeSnapshot{workspace: workspace, thread: thread, revision: revision, root: root}
+	db, err := changeDB(workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if err = claimChangeReview(db, s); err != nil {
+		return nil, err
+	}
+	tree, err := s.scan()
+	if err != nil {
+		return nil, err
+	}
+	var baseline bytes.Buffer
+	writer, _ := flate.NewWriter(&baseline, flate.BestSpeed)
+	enc := json.NewEncoder(writer)
+	enc.SetEscapeHTML(false)
+	if err = enc.Encode(tree); err != nil {
+		return nil, err
+	}
+	if err = writer.Close(); err != nil {
+		return nil, err
+	}
+	// A thread can have only one writer. Discard abandoned, incomplete snapshots
+	// on a later turn, never compare them against an unrelated final state.
+	if _, err = db.Exec("DELETE FROM change_turns WHERE chat=? AND revision<? AND baseline IS NOT NULL", thread, revision); err != nil {
+		return nil, err
+	}
+	_, err = db.Exec("INSERT INTO change_turns VALUES(?,?,?,?,?)", thread, revision, baseline.Bytes(), len(tree.Ignored), tree.Limited)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+type changeFile struct {
+	Path    string `json:"path"`
+	Status  string `json:"status"`
+	Added   int    `json:"added"`
+	Removed int    `json:"removed"`
+	Binary  bool   `json:"binary"`
+	Review  string `json:"review"`
+	CanUndo bool   `json:"canUndo"`
+}
+
+func (s *changeSnapshot) finish() error {
+	after, err := s.scan()
+	if err != nil {
+		return err
+	}
+	db, err := changeDB(s.workspace)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var raw []byte
+	if err = db.QueryRow("SELECT baseline FROM change_turns WHERE chat=? AND revision=? AND baseline IS NOT NULL", s.thread, s.revision).Scan(&raw); err != nil {
+		return err
+	}
+	var before changeTree
+	reader := flate.NewReader(bytes.NewReader(raw))
+	defer reader.Close()
+	if err = json.NewDecoder(io.LimitReader(reader, 128<<20)).Decode(&before); err != nil {
+		return err
+	}
+	paths := make([]string, 0)
+	for name, old := range before.Files {
+		if now, ok := after.Files[name]; ok && (old.Text != now.Text || old.Binary != now.Binary) || !ok && after.absent(name) {
+			paths = append(paths, name)
+		}
+	}
+	for name := range after.Files {
+		if _, ok := before.Files[name]; !ok && before.absent(name) {
+			paths = append(paths, name)
+		}
+	}
+	slices.Sort(paths)
+	for name := range after.Ignored {
+		before.Ignored[name] = true
+	}
+	skipped := len(before.Ignored)
+	limited := before.Limited || after.Limited
+	if limited {
+		skipped++
+	}
+	// Compute counts before taking the SQLite write lock so other conversations
+	// can keep streaming. The completed transaction retains only changed files.
+	type record struct {
+		changeFile
+		old, new string
+		guard    string
+	}
+	var records []record
+	budget := changeDiffBudget
+	for _, name := range paths {
+		a, present := before.Files[name]
+		b, exists := after.Files[name]
+		item := record{changeFile: changeFile{Path: name, Status: "modified", Binary: a.Binary || b.Binary}}
+		if !present {
+			item.Status = "added"
+		} else if !exists {
+			item.Status = "deleted"
+		}
+		if !item.Binary {
+			item.old, item.new = a.Text, b.Text
+			result := changeDiff(item.changeFile, item.old, item.new, &budget, false)
+			item.Added, item.Removed = result.added, result.removed
+			limited = limited || result.truncated
+			if !result.truncated && !before.Limited && !after.Limited {
+				item.guard = changeGuardFor(s.root, item.changeFile, a, b)
+			}
+		}
+		records = append(records, item)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	updated, err := tx.Exec("UPDATE change_turns SET baseline=NULL,skipped=?,limited=? WHERE chat=? AND revision=? AND baseline IS NOT NULL", skipped, limited, s.thread, s.revision)
+	if err != nil {
+		return err
+	}
+	if n, err := updated.RowsAffected(); err != nil || n != 1 {
+		return errors.New("变更快照已失效")
+	}
+	insert, err := tx.Prepare("INSERT INTO change_files VALUES(?,?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	saveGuard, err := tx.Prepare("INSERT INTO change_review(chat,revision,path,guard) VALUES(?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer saveGuard.Close()
+	for _, item := range records {
+		if item.guard != "" {
+			if _, err = saveGuard.Exec(s.thread, s.revision, item.Path, item.guard); err != nil {
+				return err
+			}
+		}
+		if _, err = insert.Exec(s.thread, s.revision, item.Path, item.Status, item.Added, item.Removed, item.Binary, item.old, item.new); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func readChanges(workspace string, p params) (any, error) {
+	if !validThread(p.Thread) || p.Revision < 0 || p.Value != "" && !validChangePath(p.Value) {
+		return nil, errors.New("无效的对话、轮次或相对路径")
+	}
+	db, err := changeDB(workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	var skipped int
+	var pending, limited bool
+	err = db.QueryRow(`SELECT revision, skipped, limited, baseline IS NOT NULL FROM change_turns
+ WHERE chat=? AND (?=0 OR revision=?) ORDER BY revision DESC LIMIT 1`, p.Thread, p.Revision, p.Revision).Scan(&p.Revision, &skipped, &limited, &pending)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("此轮没有文件快照")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if p.Action == "summary" && p.Value == "" {
+		// The collapsed composer needs counts only, without paths, file bodies or undo checks.
+		var count, added, removed int
+		err = db.QueryRow("SELECT count(*),coalesce(sum(added),0),coalesce(sum(removed),0) FROM change_files WHERE chat=? AND revision=?", p.Thread, p.Revision).Scan(&count, &added, &removed)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"thread": p.Thread, "revision": p.Revision, "pending": pending, "count": count, "added": added, "removed": removed, "truncated": limited}, nil
+	}
+	if p.Value != "" {
+		file := changeFile{Path: p.Value}
+		var old, now string
+		if err = db.QueryRow("SELECT status,binary,old,new FROM change_files WHERE chat=? AND revision=? AND path=?", p.Thread, p.Revision, p.Value).Scan(&file.Status, &file.Binary, &old, &now); err != nil {
+			return nil, errors.New("没有该文件的变更记录")
+		}
+		var diff changePatch
+		if !file.Binary {
+			budget := changeDiffBudget
+			diff = changeDiff(file, old, now, &budget, true)
+		}
+		return map[string]any{"path": file.Path, "revision": p.Revision, "diff": diff.text, "binary": file.Binary, "truncated": diff.truncated}, nil
+	}
+	var latest bool
+	if err = db.QueryRow(changeReviewCurrent, p.Thread, p.Revision).Scan(&latest); err != nil {
+		return nil, err
+	}
+	if latest {
+		if lock, err := threadLock(workspace, p.Thread); err == nil {
+			lock.Close()
+		} else {
+			latest = false
+		}
+	}
+	rows, err := db.Query(`SELECT f.path,status,added,removed,binary,COALESCE(review,''), COALESCE(guard,''),
+ CASE WHEN ? AND guard<>'' THEN f.new ELSE '' END
+ FROM change_files f LEFT JOIN change_review USING(chat,revision,path) WHERE f.chat=? AND f.revision=? ORDER BY f.path`, latest, p.Thread, p.Revision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	files := []changeFile{}
+	size := 0
+	for rows.Next() {
+		var f changeFile
+		var guard, now string
+		if err = rows.Scan(&f.Path, &f.Status, &f.Added, &f.Removed, &f.Binary, &f.Review, &guard, &now); err != nil {
+			return nil, err
+		}
+		if latest && f.Review == "" && guard != "" && size <= 512<<10 {
+			f.CanUndo = applyChangeUndo(workspace, f, guard, "", now, false) == nil
+		}
+		data, _ := json.Marshal(f)
+		size += len(data) + 1
+		if size > 512<<10 {
+			skipped++
+			limited = true
+			continue
+		}
+		files = append(files, f)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"thread": p.Thread, "revision": p.Revision, "pending": pending, "files": files, "skipped": skipped, "truncated": limited}, nil
+}

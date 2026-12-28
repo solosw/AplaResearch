@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"aplaresearch/internal/testplugin"
 )
 
 func openStore(t *testing.T) *Store {
@@ -38,21 +41,61 @@ func write(t *testing.T, path, body string) {
 	}
 }
 
+func TestPluginSettingsManifest(t *testing.T) {
+	dir := t.TempDir()
+	testplugin.Write(t, filepath.Join(dir, "run.exe"))
+	read := func(fields string) (Plugin, error) {
+		write(t, filepath.Join(dir, "plugin.json"), `{"id":"demo","name":"Demo","version":"1",`+fields+"}")
+		return readPackage(dir, "demo")
+	}
+	const entry = `"entry":"run.exe"`
+	const theme = `"protocol":"theme","colors":{"accent":"#17599c"}`
+	const stream = entry + `,"protocol":"stream"`
+	if p, err := read(entry); err != nil || p.SettingsPage || p.Usage != "" || p.UsageEn != "" {
+		t.Fatalf("legacy package: %+v %v", p, err)
+	}
+	zh := strings.Repeat("字", 1365) + "\n"
+	en := strings.Repeat("x", 4093) + "\r\ny"
+	for _, base := range []string{entry, entry + `,"protocol":"jsonrpc"`, theme, stream} {
+		settings := base != theme && base != stream
+		fields := fmt.Sprintf(`%s,"usage":%q,"usageEn":%q`, base, zh, en)
+		if settings {
+			fields += `,"settingsPage":true`
+		}
+		p, err := read(fields)
+		if err != nil || p.SettingsPage != settings || p.Usage != zh || p.UsageEn != en {
+			t.Errorf("metadata mismatch for %s: %v", base, err)
+		}
+	}
+	for _, fields := range []string{
+		theme + `,"settingsPage":true`, stream + `,"settingsPage":true`,
+		entry + `,"settingsPage":"true"`, entry + `,"settingsPage":null`,
+		entry + `,"usage":null`, entry + `,"usageEn":[]`,
+		entry + `,"usage":"a\u0000b"`, theme + `,"usageEn":"\u001b"`, stream + `,"usage":"\u0080"`,
+		entry + `,"usage":"` + "\xff" + `"`,
+		fmt.Sprintf(`%s,"usage":%q`, entry, zh+"x"), fmt.Sprintf(`%s,"usageEn":%q`, entry, en+"x"),
+	} {
+		if _, err := read(fields); err == nil {
+			t.Errorf("accepted invalid fields %.100s", fields)
+		}
+	}
+}
+
 func TestInstallAndEnable(t *testing.T) {
 	s := openStore(t)
 	if ps, err := s.Plugins(); err != nil || len(ps) != 0 {
 		t.Fatal(ps, err)
 	}
 	src := t.TempDir()
-	write(t, filepath.Join(src, "system"), "binary")
+	testplugin.Write(t, filepath.Join(src, "system.exe"))
 	if err := s.Install(src); err == nil {
 		t.Fatal("missing manifest")
 	}
-	write(t, filepath.Join(src, "plugin.json"), `{"id":"system","name":"legacy","entry":"system","description":"legacy external plugin"}`)
+	write(t, filepath.Join(src, "plugin.json"), `{"id":"system","name":"legacy","version":"1","entry":"system.exe","description":"legacy external plugin"}`)
 	if err := s.Install(src); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(src, "system"), "new binary")
+	write(t, filepath.Join(src, "system.exe"), string(tool(t, "2")))
 	if err := s.Install(src); !errors.Is(err, os.ErrExist) {
 		t.Fatal(err)
 	}
@@ -61,15 +104,13 @@ func TestInstallAndEnable(t *testing.T) {
 		t.Fatal(ps, err)
 	}
 	p := ps[0]
-	if p.ID != "system" || p.Description == "" || p.Executable != filepath.Join(s.Root, "Plugins/system/system") || p.DataPath != filepath.Join(s.Root, "Data/system") || p.LogPath != filepath.Join(s.Root, "Logs/system.log") {
+	if p.ID != "system" || p.Description == "" || p.Executable != filepath.Join(s.Root, "Plugins/system/system.exe") || p.DataPath != filepath.Join(s.Root, "Data/system") || p.LogPath != filepath.Join(s.Root, "Logs/system.log") {
 		t.Fatal(p)
 	}
 	if fi, err := os.Stat(p.DataPath); err != nil || !fi.IsDir() {
 		t.Fatal(fi, err)
 	}
-	if b, err := os.ReadFile(p.Executable); err != nil || string(b) != "binary" {
-		t.Fatal(string(b), err)
-	}
+	expectTool(t, p.Executable, "")
 	if s.Enabled(p.ID) {
 		t.Fatal("enabled before opt-in")
 	}
@@ -139,12 +180,12 @@ func TestInvalidPlugin(t *testing.T) {
 		t.Fatal("invalid ID")
 	}
 	base := filepath.Join(s.Root, "Plugins")
-	write(t, filepath.Join(base, "ok/bin/system"), "binary")
-	write(t, filepath.Join(base, "ok/plugin.json"), `{"id":"ok","name":"ok","entry":"bin/system"}`)
+	testplugin.Write(t, filepath.Join(base, "ok/bin/system.exe"))
+	write(t, filepath.Join(base, "ok/plugin.json"), `{"id":"ok","name":"ok","entry":"bin/system.exe"}`)
 	for _, tc := range []struct{ id, entry string }{
-		{"bad", "../ok/bin/system"}, {"bad", "/bin/sh"}, {"bad", "bin/../system"}, {"bad", "bin/no-file"}, {"different", "system"}, {"../ok", "system"},
+		{"bad", "../ok/bin/system.exe"}, {"bad", "/bin/sh"}, {"bad", "bin/../system.exe"}, {"bad", "bin/no-file"}, {"different", "system.exe"}, {"../ok", "system.exe"},
 	} {
-		write(t, filepath.Join(base, "bad/system"), "binary")
+		testplugin.Write(t, filepath.Join(base, "bad/system.exe"))
 		write(t, filepath.Join(base, "bad/plugin.json"), fmt.Sprintf(`{"id":%q,"name":"bad","entry":%q}`, tc.id, tc.entry))
 		ps, err := s.Plugins()
 		if err == nil || len(ps) != 1 || ps[0].ID != "ok" || s.Enabled("ok") {
@@ -154,11 +195,11 @@ func TestInvalidPlugin(t *testing.T) {
 }
 
 func TestSymlinks(t *testing.T) {
-	for _, link := range []string{"Plugins/example", "Plugins/example/plugin.json", "Plugins/example/bin", "Plugins/example/bin/tool", "Data/example", "Logs/example.log"} {
+	for _, link := range []string{"Plugins/example", "Plugins/example/plugin.json", "Plugins/example/bin", "Plugins/example/bin/tool.exe", "Data/example", "Logs/example.log"} {
 		t.Run(link, func(t *testing.T) {
 			s := openStore(t)
-			write(t, filepath.Join(s.Root, "Plugins/example/plugin.json"), `{"id":"example","name":"example","entry":"bin/tool"}`)
-			write(t, filepath.Join(s.Root, "Plugins/example/bin/tool"), "binary")
+			write(t, filepath.Join(s.Root, "Plugins/example/plugin.json"), `{"id":"example","name":"example","entry":"bin/tool.exe"}`)
+			testplugin.Write(t, filepath.Join(s.Root, "Plugins/example/bin/tool.exe"))
 			path := filepath.Join(s.Root, link)
 			other := filepath.Join(t.TempDir(), "external")
 			if err := os.Rename(path, other); errors.Is(err, os.ErrNotExist) {

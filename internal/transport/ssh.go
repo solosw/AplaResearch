@@ -21,6 +21,7 @@ import (
 // Config describes one SSH connection. Port zero selects 22.
 type Config struct {
 	Host, User, Password, KeyPath, Passphrase, Fingerprint string
+	PrivateKey                                             []byte // Caller-owned PEM. When non-nil it takes precedence over KeyPath.
 	Port                                                   int
 	CoreDir                                                string       // Optional directory containing the bundled Linux cores.
 	Progress                                               func(string) // Called synchronously during connection setup.
@@ -56,7 +57,11 @@ func ValidateTarget(target string) error {
 	return nil
 }
 
-func privateKey(path, passphrase string) ([]ssh.Signer, error) {
+const maxPrivateKeySize = 1 << 20
+
+// ReadPrivateKey reads a private key for import. The caller must clear the
+// returned bytes after use. SSH parses the key only after verifying the host.
+func ReadPrivateKey(path string) ([]byte, error) {
 	if strings.HasPrefix(path, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -64,16 +69,49 @@ func privateKey(path, passphrase string) ([]ssh.Signer, error) {
 		}
 		path = filepath.Join(home, path[2:])
 	}
-	data, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("无法读取 SSH 私钥，请检查文件路径和权限")
 	}
-	defer clear(data)
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxPrivateKeySize {
+		return nil, errors.New("SSH 私钥必须是非空普通文件，且不超过 1 MiB")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("无法打开 SSH 私钥，请检查文件权限")
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) || info.Size() != opened.Size() {
+		return nil, errors.New("SSH 私钥文件已更改，请重新选择")
+	}
+	// Reserve one extra byte to detect growth without an unbounded read.
+	data := make([]byte, info.Size()+1)
+	n, err := io.ReadFull(f, data)
+	if n != len(data)-1 || err != io.ErrUnexpectedEOF {
+		clear(data)
+		return nil, errors.New("无法完整读取 SSH 私钥，请重新选择")
+	}
+	return data[:n], nil
+}
+
+func (cfg Config) privateKey() ([]ssh.Signer, error) {
+	data := cfg.PrivateKey
+	var err error
+	if data == nil {
+		data, err = ReadPrivateKey(cfg.KeyPath)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(data)
+	}
 	var signer ssh.Signer
-	if passphrase == "" {
+	if cfg.Passphrase == "" {
 		signer, err = ssh.ParsePrivateKey(data)
 	} else {
-		signer, err = ssh.ParsePrivateKeyWithPassphrase(data, []byte(passphrase))
+		passphrase := []byte(cfg.Passphrase)
+		defer clear(passphrase)
+		signer, err = ssh.ParsePrivateKeyWithPassphrase(data, passphrase)
 	}
 	if err != nil {
 		return nil, err
@@ -109,10 +147,8 @@ func StartSSH(ctx context.Context, cfg Config) (io.ReadWriteCloser, error) {
 			return nil
 		},
 	}
-	if cfg.KeyPath != "" {
-		clientConfig.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-			return privateKey(cfg.KeyPath, cfg.Passphrase)
-		})}
+	if cfg.PrivateKey != nil || cfg.KeyPath != "" {
+		clientConfig.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(cfg.privateKey)}
 	} else if cfg.Password != "" {
 		clientConfig.Auth = []ssh.AuthMethod{ssh.Password(cfg.Password)}
 	}

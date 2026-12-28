@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/repository"
+	"aplaresearch/internal/releases"
 	"gioui.org/font"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
@@ -17,22 +17,31 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+	"golang.org/x/exp/shiny/materialdesign/icons"
 )
 
 type pluginManager struct {
-	search, path  widget.Editor
-	query, detail string
-	filter        int
-	focusPath     bool
-	form          link.Request
-	serial        uint64
-	problem       string
+	search, path       widget.Editor
+	query, detail      string
+	section            string
+	detailBody         widget.List
+	loading            *settingsRequest
+	filter             int
+	focusPath          bool
+	form               link.Request
+	serial             uint64
+	problem, submitted string
+	source             string
+	catalog            releaseCatalog
+	selectedRelease    *releases.Plugin
+	releaseList        widget.List
+	zipPicker          zipPicker
 }
 
 func Plugins() Page {
 	var m pluginManager
 	m.search.SingleLine, m.path.SingleLine = true, true
-	return Page{ID: "apla.plugins", Title: "插件管理", Description: "安装和更新插件，查看内置插件的公开方法，调用外部服务。", Draw: m.draw}
+	return Page{ID: "apla.plugins", Title: "插件管理", Description: "安装和配置插件，查看使用指南和管理版本。", Draw: m.draw}
 }
 
 func (m *pluginManager) draw(g C, d *Desktop) D {
@@ -43,9 +52,12 @@ func (m *pluginManager) draw(g C, d *Desktop) D {
 	if m.form.Op != "" && d.pluginModal == nil {
 		m.closeForm(d)
 	}
+	m.catalog.receive()
+	m.receiveZIP()
 	if m.serial != d.packageSerial {
 		m.serial = d.packageSerial
-		if m.form.Op != "" && m.form.Op == d.packageOp {
+		if m.form.Op != "" && m.submitted == d.packageOp {
+			m.submitted = ""
 			m.problem = d.packageErr
 			if m.problem == "" {
 				if m.form.Op == "install" {
@@ -59,43 +71,35 @@ func (m *pluginManager) draw(g C, d *Desktop) D {
 		}
 	}
 	if m.detail != "" && m.detail != d.current().ID {
-		m.detail = ""
+		m.leaveDetail()
 		m.closeForm(d)
 	}
 	return m.content(g, d)
 }
 
 func (m *pluginManager) closeForm(d *Desktop) {
+	m.leaveSource()
 	m.form = link.Request{}
-	m.path = widget.Editor{SingleLine: true}
-	m.focusPath = false
+	m.submitted = ""
 	d.pluginModal = nil
 }
 
 func (d *Desktop) pluginTarget() string {
 	if d.disconnected {
-		return "内核已断开"
+		return d.tr("内核已断开", "Core disconnected")
 	}
-	platform := "平台未知"
+	platform := d.tr("平台未知", "Unknown platform")
 	if e := d.connectionFor(d.client); e != nil && e.snapshot != nil && e.snapshot.Platform != "" {
 		platform = e.snapshot.Platform
 	}
-	return "当前内核  ·  " + platform + "  ·  " + d.endpoint
+	endpoint := d.connectionLabel(d.endpoint)
+	return d.tr("当前内核  ·  ", "Core  ·  ") + platform + "  ·  " + endpoint
 }
 
 func (m *pluginManager) content(g C, d *Desktop) D {
 	ready := !d.busy && !d.rpcBusy() && !d.disconnected && m.form.Op == ""
 	if m.detail != "" {
-		p := d.current()
-		header := row(10,
-			fixed(d.action("plugin.back", "返回插件列表", false, m.form.Op == "", func() { m.detail = "" })),
-			grow(d.singleLine(p.Name, ink)), fixed(m.actions(d, p, ready)),
-		)
-		content := []layout.FlexChild{fixed(header), fixed(d.singleLine(d.pluginTarget()+"  ·  "+pluginMeta(p), quiet)), fixed(rule)}
-		if d.warning != "" && d.warning != m.problem {
-			content = append(content, fixed(d.singleLine(d.warning, rust)))
-		}
-		return col(10, append(content, grow(d.console))...)(g)
+		return m.detailPage(g, d, d.current(), ready)
 	}
 	for _, more := m.search.Update(g); more; _, more = m.search.Update(g) {
 	}
@@ -105,34 +109,31 @@ func (m *pluginManager) content(g C, d *Desktop) D {
 		d.detailList.Position = layout.Position{}
 	}
 	var filters []layout.FlexChild
-	for i, label := range []string{"全部", "已启用", "已停用"} {
+	for i, filter := range []struct{ id, label string }{
+		{"全部", d.tr("全部", "All")}, {"已启用", d.tr("已启用", "Enabled")}, {"已停用", d.tr("已停用", "Disabled")},
+	} {
+		label := filter.label
 		selected := m.filter == i
-		tab := inset(12, 5, d.label(label, 13, quiet, false))
+		tab := inset(12, 5, d.label(label, 13, d.colors.Muted, false))
 		if selected {
-			tab = box(white, 6, inset(12, 5, d.label(label, 13, ink, true)))
+			tab = box(d.colors.Surface, 6, inset(12, 5, d.label(label, 13, d.colors.Text, true)))
 		}
-		filters = append(filters, fixed(d.pluginButton("plugin.filter:"+label, label, m.form.Op == "", tab, func() {
+		filters = append(filters, fixed(d.pluginButton("plugin.filter:"+filter.id, label, m.form.Op == "", tab, func() {
 			m.filter = i
 			d.detailList.Position = layout.Position{}
 		})))
 	}
-	segments := box(rgb(0xeeeeef), 8, inset(3, 3, row(1, filters...)))
-	search := func(g C) D {
-		return layout.E.Layout(g, func(g C) D {
-			g.Constraints.Max.X = min(g.Constraints.Max.X, g.Dp(232))
-			g.Constraints.Min.X = g.Constraints.Max.X
-			return d.field(&m.search, "搜索插件")(g)
-		})
+	segments := box(d.colors.shade(0xf0f1f3, d.colors.Background), 8, inset(3, 3, row(1, filters...)))
+	search := d.field(&m.search, d.tr("搜索插件", "Search plugins"))
+	install := d.packageButton("plugin.install", d.tr("＋ 安装插件", "+ Install"), ready, func() { m.openForm(d, "install", "") })
+	toolbar := row(12, fixed(segments), grow(search))
+	if g.Constraints.Max.X < g.Sp(445) {
+		toolbar = col(8, fixed(segments), fixed(search))
 	}
-	install := d.packageButton("plugin.install", "＋ 安装插件", ready, func() { m.openForm(d, "install", "") })
-	return col(14,
-		fixed(row(10, fixed(d.title("插件管理")), grow(d.singleLine(d.pluginTarget(), quiet)))),
-		fixed(row(12, fixed(segments), grow(search), fixed(install))),
-		grow(m.list(d, ready)),
-		fixed(rule),
-		fixed(row(10, grow(d.singleLine("插件包须匹配当前内核的操作系统和架构。请只启用可信来源的插件。", quiet)),
-			fixed(d.action("plugin.scan", "重新扫描", false, ready, d.Refresh)))),
-	)(g)
+	header := row(10, grow(d.title(d.tr("插件管理", "Plugins"))), fixed(m.catalog.checkButton(d, ready)), fixed(install))
+	heading := col(4, fixed(header), fixed(d.singleLine(d.pluginTarget(), d.colors.Muted)))
+	footer := row(10, grow(m.catalog.summary(d)), fixed(d.action("plugin.scan", d.tr("重新扫描", "Rescan"), false, ready, d.Refresh)))
+	return col(14, fixed(heading), fixed(toolbar), grow(m.list(d, ready)), fixed(d.rule), fixed(footer))(g)
 }
 
 func (d *Desktop) pluginButton(id, desc string, enabled bool, child W, click func()) W {
@@ -151,7 +152,7 @@ func (d *Desktop) pluginButton(id, desc string, enabled bool, child W, click fun
 			if enabled {
 				pointer.CursorPointer.Add(g.Ops)
 				if b.Hovered() || g.Focused(b) {
-					return box(color.NRGBA{A: 12}, 7, child)(g)
+					return box(d.colors.hover(), 7, child)(g)
 				}
 			}
 			return child(g)
@@ -160,9 +161,13 @@ func (d *Desktop) pluginButton(id, desc string, enabled bool, child W, click fun
 }
 
 func (d *Desktop) packageButton(id, caption string, enabled bool, click func()) W {
-	bg, fg := rgb(0xf5b642), rgb(0x35230a)
+	bg := d.color("button.background", d.colors.shade(0xf5b642, d.colors.Accent))
+	fg := d.color("button.foreground", d.colors.shade(0x35230a, d.colors.OnAccent))
+	if d.button(id).Hovered() {
+		bg = d.color("button.hoverBackground", bg)
+	}
 	if !enabled {
-		bg, fg = rgb(0xf9e7c1), rgb(0x9c845b)
+		bg, fg = d.colors.shade(0xf9e7c1, d.colors.Selection), d.colors.shade(0x9c845b, d.colors.Muted)
 	}
 	return d.pluginButton(id, caption, enabled, box(bg, 8, inset(14, 8, d.label(caption, 13, fg, true))), click)
 }
@@ -171,78 +176,81 @@ func (m *pluginManager) openForm(d *Desktop, op, id string) {
 	d.pluginModal = func(g C) D {
 		paint.Fill(g.Ops, color.NRGBA{A: 80})
 		event.Op(g.Ops, m)
+		if d.busy || d.rpcBusy() {
+			g = g.Disabled()
+		}
 		return layout.Center.Layout(g, func(g C) D {
-			g.Constraints.Max.X = min(g.Constraints.Max.X, g.Dp(504))
+			g.Constraints.Max.X = min(g.Constraints.Max.X, g.Dp(568))
 			g.Constraints.Min.X = g.Constraints.Max.X
+			g.Constraints.Max.Y = max(0, min(g.Constraints.Max.Y-g.Dp(24), g.Dp(490)))
 			return m.confirmation(g, d)
 		})
 	}
 	m.form = link.Request{Op: op, ID: id}
-	m.problem = ""
-	m.focusPath = op != "uninstall"
+	source := "directory"
+	if op == "update" {
+		p := installedPlugin(d.plugins, id)
+		if r := m.catalog.find(id); r != nil && r.NewerThan(p.Version) {
+			source = "official"
+		}
+	}
+	m.selectSource(d, source)
 }
 
 func (m *pluginManager) confirmation(g C, d *Desktop) D {
 	op, id := m.form.Op, m.form.ID
 	ready := !d.busy && !d.rpcBusy() && !d.disconnected
 	accept := ready
-	title, caption := "安装插件", "安装"
-	var input W
+	title, caption := d.tr("安装插件", "Install plugin"), d.tr("安装", "Install")
 	if op == "uninstall" {
-		title, caption = "卸载插件 · "+id, "卸载"
-		input = d.label("将从当前内核所在的主机移除插件包，保留数据和日志。", 13, rust, false)
-	} else {
-		if op == "update" {
-			title, caption = "更新插件 · "+id, "更新"
-		}
-		if d.busy || d.rpcBusy() {
-			g = g.Disabled()
-		}
-		for _, more := m.path.Update(g); more; _, more = m.path.Update(g) {
-		}
-		accept = ready && directoryInput(d.endpoint, m.path.Text()) != ""
-		directory := "本地目录"
-		if d.endpoint != "本机" {
-			directory = "远端目录（Linux）"
-		}
-		browse := d.pluginButton("plugin.browse", "选择目录", ready, box(paper, 7, inset(10, 9, glyph(folderIcon, 18, quiet))), func() {
-			d.pickPackage(m.path.SetText)
-		})
-		input = col(8,
-			fixed(d.label("来源", 13, ink, true)),
-			fixed(row(8, grow(d.field(&m.path, directoryHint(d.endpoint)+"，或 HTTPS Git 仓库地址")), fixed(browse))),
-			fixed(d.sub("选择"+directory+"，或输入可匿名访问的 HTTPS Git 仓库地址。")),
-			fixed(d.sub("预制包须匹配当前内核的操作系统和架构。请将 plugin.json 和可执行入口放在所选目录或仓库默认分支的根目录。安装和更新时不会构建。")),
-		)
+		title, caption = d.tr("卸载插件 · ", "Uninstall · ")+id, d.tr("卸载", "Uninstall")
+	} else if op == "update" {
+		title, caption = d.tr("更新插件 · ", "Update · ")+id, d.tr("更新", "Update")
 	}
-	children := []layout.FlexChild{fixed(d.title(title)), fixed(d.singleLine(d.pluginTarget(), quiet)), fixed(input)}
+	if id != "" {
+		p := installedPlugin(d.plugins, id)
+		accept = ready && p.ID != "" && !p.Enabled
+	}
+	children := []layout.FlexChild{fixed(d.title(title)), fixed(d.singleLine(d.pluginTarget(), d.colors.Muted))}
+	if op == "uninstall" {
+		children = append(children, fixed(d.label(d.tr("将从当前内核所在的主机移除插件包，保留数据和日志。", "This removes the plugin from the current core host. Data and logs are kept."), 13, d.colors.Danger, false)))
+	} else {
+		children = append(children, fixed(m.sourceTabs(d, ready)))
+		if m.source == "official" {
+			g.Constraints.Min.Y = g.Constraints.Max.Y
+			children = append(children, grow(m.officialSource(d, ready)))
+			accept = accept && m.canSelect(d, m.selectedRelease)
+			if r := m.selectedRelease; r != nil && installedPlugin(d.plugins, r.ID).ID != "" {
+				caption = d.tr("更新", "Update")
+			}
+		} else {
+			editor := g
+			if !ready || m.zipPicker.done != nil {
+				editor = g.Disabled()
+			}
+			for _, more := m.path.Update(editor); more; _, more = m.path.Update(editor) {
+			}
+			accept = accept && m.zipPicker.done == nil && strings.TrimSpace(m.path.Text()) != ""
+			children = append(children, fixed(m.sourceInput(d, ready)))
+		}
+	}
 	if m.problem != "" {
 		children = append(children, fixed(func(g C) D {
 			label := material.Label(d.Theme, 13, m.problem)
-			label.Color, label.MaxLines = rust, 4
+			label.Color, label.MaxLines = d.colors.Danger, 3
+			label.Font = d.textFont(label.Font)
 			return label.Layout(g)
 		}))
 	}
-	children = append(children, fixed(row(8, grow(layout.Spacer{}.Layout),
-		fixed(d.action("plugin.cancel", "取消", false, !d.busy, func() { m.closeForm(d) })),
-		fixed(d.packageButton("plugin.confirm:"+op+":"+id, caption, accept, func() {
-			req := m.form
-			req.Path = directoryInput(d.endpoint, m.path.Text())
-			if link.IsRepository(req) {
-				if err := repository.ValidateURL(req.Path); err != nil {
-					// Discard any pasted credentials, including the editor's undo history.
-					m.path = widget.Editor{SingleLine: true}
-					m.focusPath = true
-					m.problem = err.Error()
-					return
-				}
-			}
-			m.problem = ""
-			m.form = req
-			d.manage(req)
-		})),
+	selection := layout.Spacer{}.Layout
+	if r := m.selectedRelease; r != nil {
+		selection = d.singleLine(d.tr("已选 ", "Selected · ")+r.ID+" · "+r.Version, d.colors.Text)
+	}
+	children = append(children, fixed(row(8, grow(selection),
+		fixed(d.action("plugin.cancel", d.tr("取消", "Cancel"), false, !d.busy, func() { m.closeForm(d) })),
+		fixed(d.packageButton("plugin.confirm:"+op+":"+id, caption, accept, func() { m.submit(d) })),
 	)))
-	dims := box(white, 16, inset(24, 22, col(14, children...)))(g)
+	dims := box(d.colors.Surface, 16, inset(22, 18, col(10, children...)))(g)
 	if m.focusPath {
 		g.Execute(key.FocusCmd{Tag: &m.path})
 		m.focusPath = false
@@ -250,195 +258,169 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 	return dims
 }
 
-func pluginMeta(p link.Plugin) string {
-	meta := p.ID
-	if p.Version != "" {
-		meta += "  ·  " + p.Version
-	}
-	if p.Protocol != "" {
-		meta += "  ·  " + p.Protocol
-	}
-	return meta
-}
-
-func (m *pluginManager) actions(d *Desktop, p link.Plugin, ready bool) W {
-	caption, status, fg := "启用", "已停用", quiet
-	if p.Enabled {
-		caption, status, fg = "停用", "已启用", teal
-	}
-	return row(6, fixed(d.label(status, 13, fg, false)),
-		fixed(d.action("plugin.enable:"+p.ID, caption, false, ready, func() {
-			d.manage(link.Request{Op: "enable", ID: p.ID, Enabled: !p.Enabled})
-		})),
-		fixed(d.action("plugin.update:"+p.ID, "更新", false, ready && !p.Enabled, func() { m.openForm(d, "update", p.ID) })),
-		fixed(d.action("plugin.remove:"+p.ID, "卸载", false, ready && !p.Enabled, func() { m.openForm(d, "uninstall", p.ID) })),
+func (m *pluginManager) packageActions(d *Desktop, p link.Plugin, ready bool) W {
+	return row(6,
+		fixed(d.action("plugin.update:"+p.ID, d.tr("更新", "Update"), false, ready && !p.Enabled, func() { m.openForm(d, "update", p.ID) })),
+		fixed(d.action("plugin.remove:"+p.ID, d.tr("卸载", "Uninstall"), false, ready && !p.Enabled, func() { m.openForm(d, "uninstall", p.ID) })),
 	)
 }
 
+var (
+	pluginChatIcon   = navIcon(icons.CommunicationChatBubbleOutline)
+	pluginThemeIcon  = navIcon(icons.ImagePalette)
+	pluginStreamIcon = navIcon(icons.ActionSwapHoriz)
+	pluginBackIcon   = navIcon(icons.NavigationArrowBack)
+)
+
+func (d *Desktop) pluginBadge(p link.Plugin) W {
+	icon, tint, bg := toolIcons["apla.plugins"], uint32(0x50647e), uint32(0xe7edf5)
+	switch {
+	case p.Protocol == "theme":
+		icon, tint, bg = pluginThemeIcon, 0xbc6722, 0xffedd9
+	case p.Protocol == "stream":
+		icon, tint, bg = pluginStreamIcon, 0x087c72, 0xd9f4ee
+	case p.ID == "acp":
+		icon, tint, bg = pluginChatIcon, 0x6850c2, 0xede8ff
+	case p.ID == "files":
+		icon, tint, bg = folderIcon, 0x276ac0, 0xe0eeff
+	}
+	return box(d.colors.shade(bg, d.colors.Selection), 11, inset(10, 10, glyph(icon, 22, d.colors.shade(tint, d.colors.Text))))
+}
+
+func (d *Desktop) pluginCopy(p link.Plugin) (string, string) {
+	name, desc := p.Name, p.Description
+	if p.ID == "acp" && name == "AI 对话" {
+		name = d.tr(name, "AI chat")
+		desc = d.tr(desc, "Start and resume ACP chats across multiple panels and windows.")
+	}
+	if p.ID == "files" && name == "文件" {
+		name = d.tr(name, "Files")
+		desc = d.tr(desc, "Browse, search and edit UTF-8 files in the workspace.")
+	}
+	if desc == "" {
+		desc = p.ID
+	}
+	return name, desc
+}
+
 func (m *pluginManager) list(d *Desktop, ready bool) W {
-	match := func(id, name, desc string, enabled bool) bool {
-		if m.filter == 1 && !enabled || m.filter == 2 && enabled {
-			return false
-		}
-		return strings.Contains(strings.ToLower(id+" "+name+" "+desc), m.query)
+	var rows []W
+	if d.warning != "" && d.warning != m.problem {
+		rows = append(rows, d.label(d.warning, 13, d.colors.Danger, false))
 	}
-	var external, system, storage []W
+	var matches []link.Plugin
 	for _, p := range d.plugins {
-		if match(p.ID, p.Name, p.Description, p.Enabled) {
-			external = append(external, m.card(d, p, ready))
+		if m.filter == 1 && !p.Enabled || m.filter == 2 && p.Enabled {
+			continue
+		}
+		name, desc := d.pluginCopy(p)
+		if strings.Contains(strings.ToLower(p.ID+" "+p.Name+" "+p.Description+" "+name+" "+desc), m.query) {
+			matches = append(matches, p)
 		}
 	}
-	for _, page := range d.pages {
-		methods := publicMethods(page.ID)
-		if match(page.ID, page.Title, page.Description+" "+strings.Join(methods, " "), true) {
-			system = append(system, d.systemCard(page, methods))
+	if len(matches) == 0 {
+		message := d.tr("没有匹配的插件。", "No matching plugins.")
+		if len(d.plugins) == 0 {
+			message = d.tr("还没有安装插件", "No plugins installed")
 		}
-	}
-	for _, method := range publicMethods("apla.storage") {
-		title := "插件存储"
-		if match(method, title, methodDescriptions[method], true) {
-			storage = append(storage, d.systemCard(Page{ID: "apla.storage", Title: title}, []string{method}))
+		hint := d.tr("尝试其他关键词或切换筛选条件。", "Try another search or filter.")
+		if len(d.plugins) == 0 {
+			hint = d.tr("点击「安装插件」查看官方插件或选择本机 ZIP。", "Choose Install to browse the catalog or select a local ZIP.")
+		}
+		rows = append(rows, box(d.colors.Panel, 12, inset(20, 24, row(14, fixed(glyph(toolIcons["apla.plugins"], 30, d.colors.Muted)), grow(col(5, fixed(d.label(message, 15, d.colors.Text, true)), fixed(d.sub(hint))))))))
+	} else {
+		rows = append(rows, d.label(fmt.Sprintf(d.tr("已安装  ·  %d", "Installed  ·  %d"), len(matches)), 12, d.colors.Muted, true))
+		for _, p := range matches {
+			rows = append(rows, m.card(d, p, ready))
 		}
 	}
 	return func(g C) D {
-		columns := min(3, max(1, g.Constraints.Max.X/g.Dp(264)))
-		var rows []W
-		if d.warning != "" && d.warning != m.problem {
-			rows = append(rows, d.label(d.warning, 13, rust, false))
-		}
-		add := func(title string, cards []W) {
-			if len(cards) == 0 {
-				return
-			}
-			rows = append(rows, d.label(fmt.Sprintf("%s  ·  %d", title, len(cards)), 13, quiet, true))
-			for start := 0; start < len(cards); start += columns {
-				var cells []layout.FlexChild
-				for i := start; i < start+columns; i++ {
-					cell := layout.Spacer{}.Layout
-					if i < len(cards) {
-						cell = cards[i]
-					}
-					cells = append(cells, grow(cell))
-				}
-				rows = append(rows, row(10, cells...))
-			}
-		}
-		add("外部插件", external)
-		add("系统内置 · 公开方法", system)
-		add("插件存储 · 公开方法", storage)
-		if len(external)+len(system)+len(storage) == 0 {
-			rows = append(rows, d.sub("没有匹配的插件。"))
-		}
-		return material.List(d.Theme, &d.detailList).Layout(g, len(rows), func(g C, i int) D {
-			g.Constraints.Min.X = g.Constraints.Max.X
-			return inset(0, 5, rows[i])(g)
-		})
+		return d.themedList(&d.detailList).Layout(g, len(rows), func(g C, i int) D { g.Constraints.Min.X = g.Constraints.Max.X; return inset(0, 4, rows[i])(g) })
 	}
 }
 
-var methodDescriptions = map[string]string{
-	"apla.workspace.current": "获取本次调用所属的工作区目录。",
-	"apla.layout.get":        "查看工作台各栏是否显示及其宽度。",
-	"apla.settings.get":      "读取本机的启动和通知偏好。",
-	"apla.plugins.list":      "查看本次调用所在内核的插件列表和启用状态。",
-	"apla.connection.status": "查看本次调用的内核连接状态，区分本机与远端。",
-	"apla.notification.show": "向通知中心发送一条消息。",
-	"apla.storage.get":       "按键读取本插件的全局或工作区数据。",
-	"apla.storage.set":       "将 JSON 值保存到当前内核的 SQLite 数据库。",
-	"apla.storage.delete":    "删除指定范围内的一个键。",
-	"apla.storage.keys":      "列出指定范围内本插件的键。",
-}
-
-func (d *Desktop) systemCard(page Page, methods []string) W {
-	icon := toolIcons[page.ID]
-	if icon == nil {
-		icon = toolIcons["apla.plugins"]
+func (m *pluginManager) toggle(d *Desktop, p link.Plugin, ready bool) W {
+	name, _ := d.pluginCopy(p)
+	label := d.tr("启用 ", "Enable ") + name
+	if p.Enabled {
+		label = d.tr("停用 ", "Disable ") + name
 	}
-	header := row(8, fixed(glyph(icon, 16, quiet)), grow(d.label(page.Title, 14, ink, true)))
-	lines := []layout.FlexChild{fixed(header)}
-	for _, method := range methods {
-		lines = append(lines, fixed(d.label(method, 13, teal, false)), fixed(d.sub(methodDescriptions[method])))
-	}
-	return box(paper, 12, inset(12, 10, col(4, lines...)))
-}
-
-func (m *pluginManager) card(d *Desktop, p link.Plugin, ready bool) W {
-	icon := toolIcons["apla.plugins"]
-	desc := p.Description
-	if desc == "" {
-		desc = pluginMeta(p)
-	}
-	title := func(g C) D {
-		label := material.Label(d.Theme, 14, p.Name)
-		label.Font.Weight, label.MaxLines, label.Color = font.Medium, 1, ink
-		return label.Layout(g)
-	}
-	info := col(4, fixed(title), fixed(d.singleLine(desc, quiet)))
-	left := inset(12, 14, row(10, fixed(box(white, 8, inset(7, 7, glyph(icon, 18, quiet)))), grow(info)))
-	switchControl := func(g C) D {
+	track := func(g C) D {
 		semantic.Switch.Add(g.Ops)
 		semantic.SelectedOp(p.Enabled).Add(g.Ops)
 		semantic.EnabledOp(ready).Add(g.Ops)
-		track, align := rgb(0xc9cbd1), layout.W
+		tint, align := d.colors.shade(0xc9cbd1, d.colors.Muted), layout.W
 		if p.Enabled {
-			track, align = rgb(0x3db87b), layout.E
+			tint, align = d.colors.shade(0x30ae78, d.colors.Accent), layout.E
 		}
-		g.Constraints = layout.Exact(image.Pt(g.Dp(32), g.Dp(18)))
-		fill(g, track, 9)
-		return align.Layout(g, inset(2, 2, box(white, 7, layout.Spacer{Width: 14, Height: 14}.Layout)))
+		g.Constraints = layout.Exact(image.Pt(g.Dp(34), g.Dp(20)))
+		fill(g, tint, 10)
+		return align.Layout(g, inset(2, 2, box(d.colors.Surface, 8, layout.Spacer{Width: 16, Height: 16}.Layout)))
 	}
-	right := inset(10, 10, switchControl)
+	return d.pluginButton("plugin.enable:"+p.ID, label, ready, inset(10, 10, track), func() { d.manage(link.Request{Op: "enable", ID: p.ID, Enabled: !p.Enabled}) })
+}
+
+func (d *Desktop) pluginHeading(name string) W {
+	return func(g C) D {
+		l := material.Label(d.Theme, 15, name)
+		l.Font = d.textFont(l.Font)
+		l.Font.Weight = font.Bold
+		l.MaxLines = 1
+		l.Color = d.colors.Text
+		return l.Layout(g)
+	}
+}
+
+func (m *pluginManager) card(d *Desktop, p link.Plugin, ready bool) W {
+	name, desc := d.pluginCopy(p)
+	text := col(5, fixed(row(10, grow(d.pluginHeading(name)), fixed(m.versionStatus(d, p)))), fixed(d.singleLine(desc, d.colors.Muted)))
+	body := inset(14, 15, row(13, fixed(d.pluginBadge(p)), grow(text), fixed(glyph(collapseIcon, 18, d.colors.Muted))))
 	canView := !d.busy && m.form.Op == "" && (!d.rpcBusy() || p.ID == d.selected)
-	left = d.pluginButton("plugin.pick:"+p.ID, p.Name+" 详情", canView, left, func() {
+	pick := d.pluginButton("plugin.pick:"+p.ID, name+d.tr(" 详情", " details"), canView, body, func() {
+		m.leaveDetail()
 		m.detail = p.ID
 		if d.selected != p.ID {
 			d.selected = p.ID
 			d.reset()
 		}
 	})
-	right = d.pluginButton("plugin.enable:"+p.ID, "启用 "+p.Name, ready, right, func() {
-		d.manage(link.Request{Op: "enable", ID: p.ID, Enabled: !p.Enabled})
-	})
-	return box(paper, 12, row(0, grow(left), fixed(right)))
+	return box(d.colors.Panel, 12, row(0, grow(pick), fixed(inset(6, 0, m.toggle(d, p, ready)))))
 }
 
 func (d *Desktop) console(g C) D {
 	p := d.current()
-	if d.disconnected || p.Protocol == "stream" || !p.Enabled {
-		msg := "启用插件后即可读取并调用服务。"
-		switch {
-		case d.disconnected:
-			msg = "内核已断开，请先恢复连接。"
-		case p.Protocol == "stream":
-			msg = "此插件提供双向字节流。启用后，Go 页面可通过 Desktop.OpenStream 连接。"
+	if d.disconnected || !p.Enabled {
+		msg := d.tr("启用插件后即可读取并调用服务。", "Enable this plugin to list and call its methods.")
+		if d.disconnected {
+			msg = d.tr("内核已断开，请先恢复连接。", "Reconnect to the core first.")
 		}
-		return col(12, fixed(d.title("插件服务")), fixed(d.sub(msg)),
-			fixed(d.sub("插件以内核账户的权限运行。请仅启用可信来源的插件。")), fixed(d.sub(p.Description)))(g)
+		return col(12, fixed(d.title(d.tr("插件服务", "Plugin services"))), fixed(d.sub(msg)),
+			fixed(d.sub(d.tr("插件以内核账户的权限运行。请仅启用可信来源的插件。", "Plugins run with the core account’s permissions. Enable only trusted plugins."))), fixed(d.sub(p.Description)))(g)
 	}
 	ready := !d.busy && !d.rpcBusy()
-	status := "读取方法后，选择要调用的接口。"
+	status := d.tr("读取方法后，选择要调用的接口。", "List methods, then select one to call.")
 	if d.output != "" {
 		status = d.output
 	}
 	return col(8,
-		fixed(row(8, fixed(d.title("服务调用")), grow(d.singleLine(p.Description, quiet)), fixed(d.action("methods", "读取方法", false, ready, func() { d.request("") })))),
-		fixed(d.sub(fmt.Sprintf("已注册方法  ·  %d", len(d.methods)))),
+		fixed(row(8, fixed(d.title(d.tr("服务调用", "Service calls"))), grow(d.singleLine(p.Description, d.colors.Muted)), fixed(d.action("methods", d.tr("读取方法", "List methods"), false, ready, func() { d.request("") })))),
+		fixed(d.sub(fmt.Sprintf(d.tr("已注册方法  ·  %d", "Methods  ·  %d"), len(d.methods)))),
 		fixed(func(g C) D {
 			if len(d.methods) == 0 {
-				return d.label("暂无方法", 14, quiet, false)(g)
+				return d.label(d.tr("暂无方法", "No methods available"), 14, d.colors.Muted, false)(g)
 			}
 			g.Constraints.Min.Y = g.Dp(46)
 			g.Constraints.Max.Y = g.Constraints.Min.Y
-			return material.List(d.Theme, &d.methodList).Layout(g, len(d.methods), func(g C, i int) D {
+			return d.themedList(&d.methodList).Layout(g, len(d.methods), func(g C, i int) D {
 				method := d.methods[i]
 				return inset(2, 0, d.action("method:"+method, method, d.method == method, ready, func() {
 					d.method = method
-					d.output = "已选择  " + method
+					d.output = d.tr("已选择  ", "Selected  ") + method
 					d.outputList.Position = layout.Position{}
 				}))(g)
 			})
 		}),
-		fixed(row(8, grow(d.sub("请求参数  /  JSON")), fixed(d.action("call", "调用方法", true, ready && d.method != "", func() { d.request(d.method) })))),
+		fixed(row(8, grow(d.sub(d.tr("请求参数  /  JSON", "Parameters  /  JSON"))), fixed(d.action("call", d.tr("调用方法", "Call"), true, ready && d.method != "", func() { d.request(d.method) })))),
 		fixed(func(g C) D {
 			if !ready {
 				g = g.Disabled()
@@ -447,11 +429,12 @@ func (d *Desktop) console(g C) D {
 			g.Constraints.Max.Y = g.Constraints.Min.Y
 			return d.field(&d.params, "{}")(g)
 		}),
-		fixed(d.sub("返回结果")), grow(box(paper, 10, inset(12, 12, func(g C) D {
-			return material.List(d.Theme, &d.outputList).Layout(g, 1, func(g C, _ int) D {
+		fixed(d.sub(d.tr("返回结果", "Response"))), grow(box(d.colors.Panel, 10, inset(12, 12, func(g C) D {
+			return d.themedList(&d.outputList).Layout(g, 1, func(g C, _ int) D {
 				l := material.Label(d.Theme, 14, status)
-				l.Color = ink
+				l.Color = d.colors.Text
 				l.State = &d.outputSelection
+				l.Font = d.textFont(l.Font)
 				return l.Layout(g)
 			})
 		}))),

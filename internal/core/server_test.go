@@ -16,6 +16,7 @@ import (
 	"aplaresearch/internal/core"
 	"aplaresearch/internal/link"
 	"aplaresearch/internal/store"
+	"aplaresearch/internal/testplugin"
 	"github.com/hashicorp/yamux"
 )
 
@@ -25,19 +26,17 @@ func setTestHome(t *testing.T, home string) {
 	t.Setenv("USERPROFILE", home)
 }
 
-func fixture(t *testing.T, root, id, protocol, script string) {
+func fixture(t *testing.T, root, id, protocol, name string) {
 	t.Helper()
 	dir := filepath.Join(root, "Plugins", id)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	m, _ := json.Marshal(map[string]string{"id": id, "name": id, "protocol": protocol, "entry": "run"})
+	m, _ := json.Marshal(map[string]string{"id": id, "name": id, "version": "1", "protocol": protocol, "entry": name + ".exe"})
 	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), m, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run"), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testplugin.Write(t, filepath.Join(dir, name+".exe"))
 }
 
 func TestBrowseAndSidebarSnapshot(t *testing.T) {
@@ -58,8 +57,8 @@ func TestBrowseAndSidebarSnapshot(t *testing.T) {
 	if err := os.WriteFile(file, []byte("contents"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	fixture(t, s.Root, "demo", "jsonrpc", ": > ran")
-	manifest := `{"id":"demo","name":"Test","entry":"run","sidebar":{"folders":true,"buttons":[{"id":"go","title":"Go"}]}}`
+	fixture(t, s.Root, "demo", "jsonrpc", "marker")
+	manifest := `{"id":"demo","name":"Test","entry":"marker.exe","settingsPage":true,"usage":"使用\n说明","usageEn":"How to use","sidebar":{"folders":true,"buttons":[{"id":"go","title":"Go"}]}}`
 	if err := os.WriteFile(filepath.Join(s.Root, "Plugins", "demo", "plugin.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -91,11 +90,19 @@ func TestBrowseAndSidebarSnapshot(t *testing.T) {
 	if err != nil || snap.Workspace != desktop || len(snap.Sidebars) != 0 || len(snap.Plugins) != 1 {
 		t.Fatalf("unexpected initial snapshot: %+v %v", snap, err)
 	}
+	checkMetadata := func(enabled bool) {
+		t.Helper()
+		if len(snap.Plugins) != 1 || snap.Plugins[0].Enabled != enabled || !snap.Plugins[0].SettingsPage || snap.Plugins[0].Usage != "使用\n说明" || snap.Plugins[0].UsageEn != "How to use" {
+			t.Fatalf("missing metadata (enabled=%v): %+v", enabled, snap.Plugins)
+		}
+	}
+	checkMetadata(false)
 	for _, enabled := range []bool{true, false} {
 		snap, err = c.Update(ctx, link.Request{Op: "enable", ID: "demo", Enabled: enabled})
 		if err != nil {
 			t.Fatal(err)
 		}
+		checkMetadata(enabled)
 		if enabled {
 			if len(snap.Sidebars) != 1 || snap.Sidebars[0].Plugin != "demo" || !snap.Sidebars[0].Folders || len(snap.Sidebars[0].Buttons) != 1 {
 				t.Fatalf("missing contribution: %+v", snap.Sidebars)
@@ -157,21 +164,15 @@ func TestExternalLifecycle(t *testing.T) {
 		t.Fatalf("workspace: %+v", snap)
 	}
 	src := t.TempDir()
-	prepare := func(version, protocol, body string) {
+	prepare := func(version, protocol, name string) {
 		t.Helper()
-		manifest, _ := json.Marshal(map[string]string{"name": "Test", "id": "demo", "entry": "run", "version": version, "protocol": protocol})
+		manifest, _ := json.Marshal(map[string]string{"name": "Test", "id": "demo", "entry": name + ".exe", "version": version, "protocol": protocol})
 		if err := os.WriteFile(filepath.Join(src, "plugin.json"), manifest, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(src, "run"), []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
+		testplugin.Write(t, filepath.Join(src, name+".exe"))
 	}
-	prepare("1.0.0", "jsonrpc", `test -z "$APLA_TEST_SECRET" || exit 9
-printf '%s' "$APLA_WORKSPACE" > received
-read -r init
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"methods":["test"]}}'
-read -r call && printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":42}'`)
+	prepare("1.0.0", "jsonrpc", "test")
 	snap = update(link.Request{Op: "install", Path: src})
 	if len(snap.Plugins) != 1 || snap.Plugins[0].Version != "1.0.0" || snap.Plugins[0].Enabled {
 		t.Fatalf("install: %+v", snap)
@@ -188,7 +189,7 @@ read -r call && printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":42}'`)
 	if b, err := os.ReadFile(marker); err != nil || string(b) != project {
 		t.Fatalf("workspace in RPC: %s %v", b, err)
 	}
-	prepare("2.0.0", "stream", `printf '%s' "$APLA_WORKSPACE";read -r finish`)
+	prepare("2.0.0", "stream", "workspace")
 	reject(link.Request{Op: "update", Path: src, ID: "demo"})
 	reject(link.Request{Op: "uninstall", ID: "demo"})
 	update(link.Request{Op: "enable", ID: "demo"})
@@ -230,7 +231,7 @@ read -r call && printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":42}'`)
 	if len(snap.Plugins) != 0 {
 		t.Fatalf("unexpected installed plugins: %+v", snap)
 	}
-	for _, path := range []string{marker, project, filepath.Join(src, "run")} {
+	for _, path := range []string{marker, project, filepath.Join(src, "workspace.exe")} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatal(err)
 		}
@@ -252,14 +253,7 @@ func TestHostCallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture(t, s.Root, "demo", "jsonrpc", `read -r init
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"methods":["info"]}}'
-read -r call
-printf '%s\n' '{"jsonrpc":"2.0","id":11,"method":"apla.workspace.current","params":{"id":"other"}}'
-read -r first || exit 1
-printf '%s\n' '{"jsonrpc":"2.0","id":12,"method":"apla.workspace.current","params":{}}'
-read -r second || exit 1
-printf '{"jsonrpc":"2.0","id":2,"result":[%s,%s]}\n' "$first" "$second"`)
+	fixture(t, s.Root, "demo", "jsonrpc", "info")
 	if err := s.SetEnabled("demo", true); err != nil {
 		t.Fatal(err)
 	}
@@ -347,15 +341,8 @@ func TestConcurrentWorkspaces(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fixture(t, s.Root, "echo", "stream", `while IFS= read -r line; do
-  printf '%s:%s\n' "${APLA_WORKSPACE-unset}" "$line"
-done`)
-	fixture(t, s.Root, "info", "jsonrpc", `read -r init
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"methods":["where"]}}'
-read -r call
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"apla.workspace.current"}'
-read -r reply || exit 1
-printf '{"jsonrpc":"2.0","id":2,"result":{"env":"%s","host":%s}}\n' "${APLA_WORKSPACE-unset}" "$reply"`)
+	fixture(t, s.Root, "echo", "stream", "echo")
+	fixture(t, s.Root, "info", "jsonrpc", "where")
 	for _, id := range []string{"echo", "info"} {
 		if err := s.SetEnabled(id, true); err != nil {
 			t.Fatal(err)
@@ -503,11 +490,9 @@ func TestMultiplex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture(t, s.Root, "echo", "stream", "printf 'ready'; exec /bin/cat")
-	fixture(t, s.Root, "test", "", `read -r init
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"methods":["ok"]}}'
-read -r call && printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":42}'`)
-	fixture(t, s.Root, "other", "unknown", "exit 1")
+	fixture(t, s.Root, "echo", "stream", "ready")
+	fixture(t, s.Root, "test", "", "ok")
+	fixture(t, s.Root, "other", "unknown", "fail")
 	// The desktop has a different home and cannot resolve plugins on its own.
 	setTestHome(t, t.TempDir())
 	server, desktop := net.Pipe()

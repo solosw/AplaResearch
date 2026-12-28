@@ -67,7 +67,7 @@ func (d *Desktop) selectWorkspaceTarget(endpoint string, index int) {
 		return
 	}
 	if index == -2 {
-		d.notify(endpoint+" 已断开，请先在设置中添加服务器。", true)
+		d.notify(endpoint+d.tr(" 已断开，请先在设置中添加服务器。", " disconnected. Add the server in Settings first."), true)
 		return
 	}
 	d.show("apla.connection")
@@ -82,26 +82,27 @@ func (d *Desktop) workspaceTargets(g C) D {
 		if endpoint == "本机" {
 			icon = hostIcon
 		}
-		label := d.sub(endpoint)
+		display := d.connectionLabel(endpoint)
+		label := d.sub(display)
 		if name != "" {
-			label = col(3, fixed(d.singleLine(name, ink)), fixed(label))
+			label = col(3, fixed(d.singleLine(name, d.colors.Text)), fixed(label))
 		}
 		client := d.endpointClient(endpoint)
 		active := client != nil && client == d.client
-		parts := []layout.FlexChild{fixed(glyph(icon, 18, teal)), grow(label)}
+		parts := []layout.FlexChild{fixed(glyph(icon, 18, d.colors.Accent)), grow(label)}
 		switch {
 		case active:
-			parts = append(parts, fixed(d.label("当前内核", 12, teal, true)))
+			parts = append(parts, fixed(d.label(d.tr("当前内核", "Current"), 12, d.colors.Accent, true)))
 		case client != nil:
-			parts = append(parts, fixed(d.label("已连接", 12, teal, false)))
+			parts = append(parts, fixed(d.label(d.tr("已连接", "Connected"), 12, d.colors.Accent, false)))
 		default:
-			parts = append(parts, fixed(d.label("未连接", 12, quiet, false)))
+			parts = append(parts, fixed(d.label(d.tr("未连接", "Offline"), 12, d.colors.Muted, false)))
 		}
 		content := inset(10, 10, row(8, parts...))
 		if active {
-			content = box(mint, 8, content)
+			content = box(d.colors.Selection, 8, content)
 		}
-		return d.navButton("workspace:target:"+endpoint, endpoint, active, content, func() {
+		return d.navButton("workspace:target:"+endpoint, display, active, content, func() {
 			d.selectWorkspaceTarget(endpoint, index)
 		})
 	}
@@ -113,19 +114,19 @@ func (d *Desktop) workspaceTargets(g C) D {
 		rows = append(rows, target(-2, endpoint, ""))
 	}
 	if len(d.prefs.Servers) == 0 {
-		rows = append(rows, inset(10, 10, d.sub("可通过下方的“添加或管理 SSH 服务器”保存新主机。")))
+		rows = append(rows, inset(10, 10, d.sub(d.tr("可通过下方的“添加或管理 SSH 服务器”保存新主机。", "Use “Manage SSH servers” below to add a host."))))
 	}
 	targets := func(g C) D {
-		return material.List(d.Theme, list).Layout(g, len(rows), func(g C, i int) D {
+		return d.themedList(list).Layout(g, len(rows), func(g C, i int) D {
 			g.Constraints.Min.X = g.Constraints.Max.X
 			return rows[i](g)
 		})
 	}
 	return col(12,
-		fixed(row(8, grow(d.title("选择文件夹所在的主机")), fixed(d.action("workspace:cancel", "取消", false, true, d.clearPicker)))),
-		fixed(d.sub("可浏览本机或远端 Linux 主机的文件夹。切换主机会保留其他连接和工作区。")),
-		fixed(rule), grow(targets), fixed(rule),
-		fixed(row(0, fixed(d.action("workspace:servers", "添加或管理 SSH 服务器", false, !d.busy, func() {
+		fixed(row(8, grow(d.title(d.tr("选择文件夹所在的主机", "Choose a host"))), fixed(d.action("workspace:cancel", d.tr("取消", "Cancel"), false, true, d.clearPicker)))),
+		fixed(d.sub(d.tr("可浏览本机或远端 Linux 主机的文件夹。切换主机会保留其他连接和工作区。", "Browse local or remote Linux folders. Switching hosts keeps other connections and workspaces open."))),
+		fixed(d.rule), grow(targets), fixed(d.rule),
+		fixed(row(0, fixed(d.action("workspace:servers", d.tr("添加或管理 SSH 服务器", "Manage SSH servers"), false, !d.busy, func() {
 			d.clearPicker()
 			d.show("apla.connection")
 		})))),
@@ -241,15 +242,15 @@ func (d *Desktop) processPicker() {
 
 func (d *Desktop) packageBrowser(g C) D {
 	if d.endpoint == "本机" && nativeFolder != nil {
-		return layout.Center.Layout(g, row(12, fixed(d.sub("正在选择插件目录…")), fixed(d.action("picker:cancel", "取消", false, true, d.clearPicker))))
+		return layout.Center.Layout(g, row(12, fixed(d.sub(d.tr("正在选择插件目录…", "Choosing plugin folder…"))), fixed(d.action("picker:cancel", d.tr("取消", "Cancel"), false, true, d.clearPicker))))
 	}
 	return d.directoryBrowser(g)
 }
 
 func (d *Desktop) directoryBrowser(g C) D {
-	title, confirm := "打开文件夹", "打开此文件夹"
+	title, confirm := d.tr("打开文件夹", "Open folder"), d.tr("打开此文件夹", "Open this folder")
 	if d.pickingPackage() {
-		title, confirm = "选择插件目录", "选择此目录"
+		title, confirm = d.tr("选择插件目录", "Select plugin folder"), d.tr("选择此目录", "Select folder")
 	}
 	p := &d.picker
 	dir := p.dir
@@ -265,36 +266,37 @@ func (d *Desktop) directoryBrowser(g C) D {
 	}
 	address := directoryInput(d.endpoint, p.address.Text())
 	rows := []layout.FlexChild{
-		fixed(row(8, grow(d.title(title)), fixed(d.action("picker:cancel", "取消", false, true, d.clearPicker)))),
-		fixed(row(8, fixed(d.action("picker:home", "主目录", false, ready, func() { d.browseFolder("~") })), fixed(d.action("picker:parent", "上一级", false, ready && dir.Parent != "" && dir.Parent != dir.Path, func() { d.browseFolder(dir.Parent) })), grow(d.singleLine(d.endpoint, quiet)))),
-		fixed(row(8, grow(d.field(&p.address, directoryHint(d.endpoint))), fixed(d.action("picker:go", "前往", false, ready && address != "", func() { d.browseFolder(address) })))),
-		fixed(rule),
+		fixed(row(8, grow(d.title(title)), fixed(d.action("picker:cancel", d.tr("取消", "Cancel"), false, true, d.clearPicker)))),
+		fixed(row(8, fixed(d.action("picker:home", d.tr("主目录", "Home"), false, ready, func() { d.browseFolder("~") })), fixed(d.action("picker:parent", d.tr("上一级", "Up"), false, ready && dir.Parent != "" && dir.Parent != dir.Path, func() { d.browseFolder(dir.Parent) })), grow(d.singleLine(d.connectionLabel(d.endpoint), d.colors.Muted)))),
+		fixed(row(8, grow(d.field(&p.address, d.tr(directoryHint(d.endpoint), "Absolute path or ~"))), fixed(d.action("picker:go", d.tr("前往", "Go"), false, ready && address != "", func() { d.browseFolder(address) })))),
+		fixed(d.rule),
 	}
 	if p.problem != "" {
 		problem := material.Label(d.Theme, 13, p.problem)
-		problem.MaxLines, problem.Color = 3, rust
-		rows = append(rows, fixed(row(8, grow(problem.Layout), fixed(d.action("picker:retry", "重试", false, ready, func() { d.browseFolder(p.requested) })))))
+		problem.MaxLines, problem.Color = 3, d.colors.Danger
+		problem.Font = d.textFont(problem.Font)
+		rows = append(rows, fixed(row(8, grow(problem.Layout), fixed(d.action("picker:retry", d.tr("重试", "Retry"), false, ready, func() { d.browseFolder(p.requested) })))))
 	}
 	rows = append(rows, grow(func(g C) D {
 		if p.pending != nil {
-			return layout.Center.Layout(g, d.sub("正在读取文件夹…"))
+			return layout.Center.Layout(g, d.sub(d.tr("正在读取文件夹…", "Loading folders…")))
 		}
 		if len(dir.Folders) == 0 && dir.Path != "" {
-			return layout.Center.Layout(g, d.sub("此目录没有子文件夹"))
+			return layout.Center.Layout(g, d.sub(d.tr("此目录没有子文件夹", "No subfolders")))
 		}
 		if !ready {
 			g = g.Disabled()
 		}
-		return material.List(d.Theme, &p.list).Layout(g, len(dir.Folders), func(g C, i int) D {
+		return d.themedList(&p.list).Layout(g, len(dir.Folders), func(g C, i int) D {
 			child := dir.Folders[i]
 			g.Constraints.Min.X = g.Constraints.Max.X
-			return d.navButton("picker:folder:"+child, child, false, inset(6, 9, row(8, fixed(glyph(folderIcon, 18, teal)), grow(d.singleLine(folderName(d.endpoint, child), ink)))), func() {
+			return d.navButton("picker:folder:"+child, child, false, inset(6, 9, row(8, fixed(glyph(folderIcon, 18, d.colors.Accent)), grow(d.singleLine(folderName(d.endpoint, child), d.colors.Text)))), func() {
 				if ready {
 					d.browseFolder(child)
 				}
 			})(g)
 		})
-	}), fixed(rule), fixed(row(8, grow(d.singleLine(dir.Path, quiet)), fixed(d.action("picker:open", confirm, true, ready && address == "" && dir.Path != "", func() {
+	}), fixed(d.rule), fixed(row(8, grow(d.singleLine(dir.Path, d.colors.Muted)), fixed(d.action("picker:open", confirm, true, ready && address == "" && dir.Path != "", func() {
 		d.finishPicker(dir.Path)
 	})))))
 	return col(12, rows...)(g)

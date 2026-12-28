@@ -26,11 +26,19 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) == 1 && args[0] == "example" {
-		return packageDir(filepath.Join("dist", "plugins", "system"), buildExample)
+	if len(args) == 1 {
+		switch args[0] {
+		case "plugins":
+			return packagePlugins()
+		case "files", "acp":
+			_, err := packagePlugin(args[0])
+			return err
+		case "servers":
+			return packageServers()
+		}
 	}
-	if len(args) == 0 || (args[0] != "app" && args[0] != "core") {
-		return fmt.Errorf("usage: go run ./packaging {app|core} [-goos OS] [-goarch ARCH] or go run ./packaging example")
+	if len(args) == 0 || (args[0] != "app" && args[0] != "core" && args[0] != "desktop") {
+		return fmt.Errorf("usage: go run ./packaging {app|core|desktop} [-goos OS] [-goarch ARCH] or go run ./packaging {plugins|files|acp|servers}")
 	}
 	var t target
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
@@ -45,9 +53,15 @@ func run(args []string) error {
 	if args[0] == "core" {
 		return t.build("./cmd/apla-core", filepath.Join("dist", t.exe("apla-core")))
 	}
+	if t.goos == "linux" {
+		return fmt.Errorf("桌面应用目前支持 Windows 和 macOS。构建 Linux 服务端请使用 core")
+	}
 	name := t.goos + "-" + t.arch
 	if t.goos == "darwin" {
 		name = "AplaResearch.app"
+	}
+	if args[0] == "desktop" {
+		return buildArchive("desktop", "AplaResearch-"+t.goos+"-"+t.arch, name, t.buildApp)
 	}
 	return packageDir(filepath.Join("dist", name), t.buildApp)
 }
@@ -83,14 +97,17 @@ func (t target) exe(name string) string {
 func (t target) build(pkg, output string) error {
 	args := []string{"build", "-trimpath", "-buildvcs=false", "-o", output}
 	cgo := "0"
-	if pkg == "./cmd/aplaresearch" {
+	switch pkg {
+	case "./cmd/aplaresearch":
 		switch t.goos {
 		case "windows":
 			args = append(args, "-ldflags=-H=windowsgui")
-		case "linux":
-			cgo = "1"
-			args = append(args, "-tags=novulkan")
 		case "darwin":
+			cgo = "1"
+		}
+	case "./plugins/acp":
+		args = append(args, "-ldflags=-s -w")
+		if t.goos == "darwin" {
 			cgo = "1"
 		}
 	}
@@ -122,6 +139,12 @@ func (t target) buildApp(dir string) error {
 			return err
 		}
 	}
+	if err := copyFile("packaging/editor-licenses.txt", filepath.Join(filepath.Dir(cores), "editor-licenses.txt")); err != nil {
+		return err
+	}
+	if t.goos == "windows" {
+		return copyFile("packaging/webview2-licenses.txt", filepath.Join(dir, "webview2-licenses.txt"))
+	}
 	if t.goos == "darwin" {
 		if err := copyFile("packaging/Info.plist", filepath.Join(dir, "Contents", "Info.plist")); err != nil {
 			return err
@@ -141,21 +164,8 @@ func (t target) buildApp(dir string) error {
 	return nil
 }
 
-func (t target) exampleEntry() string {
-	return "bin/" + t.goos + "-" + t.arch + "/" + t.exe("system")
-}
-
-func buildExample(dir string) error {
-	for _, goos := range systems {
-		for _, arch := range architectures {
-			t := target{goos, arch}
-			path := filepath.Join(dir, t.exampleEntry())
-			if err := t.build("./plugins/system", path); err != nil {
-				return err
-			}
-		}
-	}
-	return copyFile("plugins/system/plugin.json", filepath.Join(dir, "plugin.json"))
+func (t target) pluginEntry(name string) string {
+	return "bin/" + t.goos + "-" + t.arch + "/" + t.exe(name)
 }
 
 func copyFile(src, dest string) error {

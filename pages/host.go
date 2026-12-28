@@ -16,9 +16,11 @@ import (
 func publicMethods(id string) []string {
 	switch id {
 	case "apla.workspace":
-		return []string{id + ".current"}
-	case "apla.layout", "apla.settings":
-		return []string{id + ".get"}
+		return []string{id + ".current", id + ".registerAction", id + ".registerItem", id + ".unregister", id + ".clear", id + ".refreshItems"}
+	case "apla.layout":
+		return []string{id + ".get", id + ".registerSidebarButton", id + ".registerToolbarButton", id + ".registerTab", id + ".registerPage", id + ".updatePage", id + ".registerRightPanel", id + ".registerBottomPanel", id + ".registerStatusItem", id + ".unregister"}
+	case "apla.settings":
+		return []string{id + ".get", id + ".registerSection", id + ".getValue"}
 	case "apla.plugins":
 		return []string{id + ".list"}
 	case "apla.storage":
@@ -35,6 +37,8 @@ type hostCall struct {
 	ctx                       context.Context
 	client                    *link.Client
 	pluginID, method, message string
+	ui                        *uiRequest
+	folder                    json.RawMessage
 	reply                     chan hostReply
 }
 
@@ -43,7 +47,7 @@ type hostReply struct {
 	err    error
 }
 
-// Validate on the link goroutine. Only the notification text needs to reach the UI.
+// Validate notification text and parameterless queries on the link goroutine.
 func hostParams(method string, params json.RawMessage) (string, error) {
 	if method != "apla.notification.show" {
 		var compact bytes.Buffer
@@ -76,11 +80,18 @@ func (d *Desktop) callHost(ctx context.Context, client *link.Client, pluginID, m
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	message, err := hostParams(method, params)
+	call := hostCall{ctx: ctx, client: client, pluginID: pluginID, method: method, reply: make(chan hostReply, 1)}
+	var err error
+	if isUIMethod(method) {
+		call.ui, err = decodeUIRequest(method, params)
+	} else if strings.HasPrefix(method, "apla.workspace.") && method != "apla.workspace.current" && slices.Contains(publicMethods("apla.workspace"), method) {
+		call.folder = params
+	} else {
+		call.message, err = hostParams(method, params)
+	}
 	if err != nil {
 		return nil, err
 	}
-	call := hostCall{ctx: ctx, client: client, pluginID: pluginID, method: method, message: message, reply: make(chan hostReply, 1)}
 	select {
 	case d.hostCalls <- call:
 		d.invalidate()
@@ -125,7 +136,8 @@ func (d *Desktop) dispatchHost(call hostCall) (json.RawMessage, error) {
 	path, bound := link.WorkspaceFromContext(call.ctx)
 	var endpoint string
 	var external []link.Plugin
-	if w := sessionFromContext(call.ctx); w != nil {
+	w := sessionFromContext(call.ctx)
+	if w != nil {
 		// A reopened directory on the same core has a different session.
 		if !bound || w.client != call.client || w.path != path || d.sessionFor(call.client, path) != w || w.ctx.Err() != nil {
 			return nil, net.ErrClosed
@@ -148,12 +160,31 @@ func (d *Desktop) dispatchHost(call hostCall) (json.RawMessage, error) {
 	}) {
 		return nil, errors.New("仅已启用的 JSON-RPC 插件可调用内置方法")
 	}
+	if call.ui != nil || call.folder != nil {
+		// UI registrations must never follow the foreground across a session switch.
+		if w == nil || d.sessionChanging(w) || !w.currentUISource(call.ctx, call.pluginID) {
+			return nil, errors.New("界面操作需要稳定的工作区会话")
+		}
+		if call.folder != nil {
+			if call.method == "apla.workspace.refreshItems" && call.ctx.Value(sidebarListKey{}) != nil {
+				return nil, errors.New("不能在 sidebar.items 中刷新自身列表")
+			}
+			return d.handleFolder(w, call.pluginID, call.method, call.folder)
+		}
+		result, err := d.handleUI(w, call.pluginID, call.method, call.ui)
+		if err == nil && call.ui.page != nil && call.ui.page.Open {
+			if target, _ := call.ctx.Value(sidebarTargetKey{}).(*sidebarTarget); target != nil {
+				target.opened = true
+			}
+		}
+		return result, err
+	}
 	switch call.method {
 	case "apla.workspace.current":
 		return json.Marshal(map[string]string{"path": path})
 	case "apla.layout.get":
 		return json.Marshal(map[string]any{
-			"leftVisible": !d.prefs.HideLeft, "centerVisible": !d.prefs.HideCenter, "rightVisible": !d.prefs.HideRight,
+			"leftVisible": !d.prefs.HideLeft, "centerVisible": !d.prefs.HideCenter, "rightVisible": !d.prefs.HideRight && len(d.uiItems(UIRight)) != 0,
 			"leftWidth": d.prefs.LeftWidth, "rightWidth": d.prefs.RightWidth, "pairRatio": d.prefs.PairRatio,
 		})
 	case "apla.settings.get":

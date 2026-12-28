@@ -1,8 +1,287 @@
-# 开发 AplaResearch 外部插件
+# 安装、更新和开发 AplaResearch 外部插件
 
-**第一步，打开桌面应用，进入「设置 → 插件管理」，看清「当前内核」的主机和平台。** 第一次练习选「本机」。如果当前是服务器，到「设置 → SSH 服务器」找到「本机」，点「使用」或「连接」。记下类似 `darwin-arm64` 的平台名。
+| 想做什么 | 从这里开始 |
+| --- | --- |
+| 安装、升级或移除插件 | [第一次安装插件](#第一次安装插件)、[选择安装来源](#选择安装来源)、[检查更新和卸载](#检查更新和卸载) |
+| 准备插件、桌面和服务端安装包 | [本地打包](#5-从源码打包仓库插件)和[GitHub Actions 自动发布](#用-github-actions-打包和发布) |
+| 更换工作台颜色，或自己做一套配色 | [导入 VS Code 颜色主题](#导入-vs-code-颜色主题)、[自定义颜色](#自定义颜色)或[安装原生主题](#安装原生主题) |
+| 给工作目录添加操作，管理可展开的子项 | [目录操作与多级子项](#目录操作与多级子项) |
+| 浏览、搜索和编辑本机或 SSH 工作区的文件 | [第一次使用文件插件](#第一次使用文件插件) |
+| 试用带 Vue 页面的插件 | [让文件编辑器和 AI 对话并排显示](#让文件编辑器和-ai-对话并排显示) |
+| 第一次写能运行的插件 | 从[最小 Go 问好示例](#开发和安装需要哪些文件)开始，编译后在桌面调用 |
+| 获取桌面信息、发送通知、存取数据，或添加标签页和控件 | [反调宿主](#反调宿主)和[界面注册指南](internal-plugins.md) |
 
-桌面负责显示界面，内核负责安装和运行插件。插件是一个独立程序，语言不限。下面先用 Go 写一个 `hello`，让桌面显示「你好，小林！」。已有插件包可以直接看第 4 步。想试侧栏和存储，可以直接用第 5 步的 `system`。
+## 第一次安装插件
+
+先[下载并启动桌面应用](../README.md#如何下载)。**桌面**是你操作的窗口，**内核**负责安装和运行插件。启动时默认用本机内核。要在服务器上编辑文件或运行 Agent，请先[连接 SSH](../README.md#连接-linux-服务器)，打开远端工作目录。插件以内核账户的权限运行，请只安装可信的包。
+
+1. 进入「设置 → 插件管理」，看顶部「当前内核」的主机、系统和架构。列表只显示这台主机当前账户已安装的外部插件，第一次打开可能为空。
+2. 点「＋ 安装插件」。弹窗初始选中「目录 / Git」，切到「官方插件」。选「文件」（`files`）或「AI 对话」（`acp`），核对 ID 和版本，点「安装」。一次装一个。
+3. **尚未正式发版、列表为空或缺包时**，切到「本机 ZIP」，点「浏览…」选桌面电脑上的 `files.zip` 或 `acp.zip`，直接点「安装」。没有现成包可[自己打包](#5-从源码打包仓库插件)或[下载手动构建产物](#用-github-actions-打包和发布)。
+4. 手动新装默认停用。打开卡片右侧的开关，也可点卡片进入详情，在右上角启用。打开工作区文件夹，查看自动出现的[文件树](#第一次使用文件插件)或点击左侧的[AI 对话](../plugins/acp/README.md#第一次使用)。找不到卡片时清空搜索、切到「全部」，再点「重新扫描」。
+
+### 配置和使用插件
+
+点击插件卡片，详情默认显示「设置」。打开工作区后，可在「AI 对话」中新建或编辑 Agent，在「文件」中设置自动折行和行号。主题插件提供预览和应用按钮。切换到「使用指南」可以查看插件作者提供的步骤，停用时也能阅读。JSON-RPC 的「读取方法」和「调用方法」放在「高级」中。
+
+插件作者可在 `plugin.json` 中填写 `usage` 和 `usageEn`，分别提供中文和英文纯文本指南，每种最多 4096 字节。用换行分隔步骤，桌面自动编号。只提供一种语言时两种界面都显示该版本。需要自定义交互时，参见[提供插件设置页](internal-plugins.md#提供插件设置页)。
+
+### 选择安装来源
+
+安装和更新都能使用下列来源。**官方、远程和本机 ZIP 都由桌面获取，再上传给当前内核解压和校验**。连接 SSH 时无需手动复制 ZIP，服务器也无需访问下载站点。从 Windows 桌面传给 Linux 的插件仍须包含匹配远端架构的 Linux 入口。
+
+| 弹窗选项 | 怎样选择 | 谁读取文件 |
+| --- | --- | --- |
+| 官方插件 | 选择列表中的插件，可点「刷新」或「重试」重新加载 | 桌面读取官方索引并下载 `<id>.zip` |
+| 远程 ZIP | 粘贴无需登录的 HTTPS 文件直链，例如 Release 的 Assets 中某个插件 ZIP 的下载链接。不要粘贴发布页、用户名、密码、令牌或 `#` 片段。跳转也须使用 HTTPS | 桌面下载 |
+| 本机 ZIP | 点「浏览…」，或填以 `.zip` 结尾的普通文件的绝对路径，无需解压 | 始终读取桌面电脑上的文件 |
+| 目录 / Git（目录） | 选包含 `plugin.json` 的预制包目录，例如 `dist/plugins/files/`，或粘贴其绝对路径 | 本机内核读本机目录，SSH 内核读远端目录 |
+| 目录 / Git（Git） | 填公开 HTTPS Git 克隆地址。默认分支根目录要有 `plugin.json` 和所需运行文件，不能指定子目录 | 内核主机须安装 Git 并能匿名访问仓库。详见[Git 限制](#选择一种安装来源) |
+
+官方源默认指向 [solosw/AplaResearch 的最新 Release](https://github.com/solosw/AplaResearch/releases/latest)，列表地址为 [plugins.json](https://github.com/solosw/AplaResearch/releases/latest/download/plugins.json)。桌面根据索引校验官方 ZIP 的 SHA-256，内核再核对清单 ID 和版本。若校验失败，刷新列表后重新选择，仍失败请停止安装并核实发布文件。通过「远程 ZIP」或「本机 ZIP」安装时没有这项官方索引校验，请自行对照发布者提供的摘要。
+
+### ZIP 包要求
+
+- 每个 ZIP 只装一个插件。`plugin.json` 必须唯一，放在压缩包根部或唯一一层外目录内。若是 `files/plugin.json`，其余文件也必须都在 `files/` 内。不要选源码 ZIP、桌面包、服务端包或包含多个 ZIP 的 Actions 下载包。
+- 清单必须有有效版本。原生主题只需清单，可执行插件还要带[匹配内核的原生入口](#清单与文件要求)和运行资源。在 Windows 上创建的 ZIP 可能丢失执行权限。macOS 和 Linux 内核校验原生格式与架构后，会给当前平台的入口补上执行权限。目录和 Git 安装仍需预先设置执行权限。安装不会编译源码。
+- [上传](../internal/link/archive.go)要求 ZIP 非空且不超过 128 MiB。[解压](../internal/store/archive.go)限制为最多 4096 个条目、解压总量 512 MiB、清单 1 MiB。不能加密，不能含符号链接、特殊文件、越界路径或仅大小写不同的重复路径。
+
+### 检查更新和卸载
+
+1. 在「插件管理」列表点「检查更新」。桌面按 ID 比较已装版本和官方索引，有新版时卡片显示「已装版本 → 官方版本」。检查不会自动替换插件。「重新扫描」只刷新当前内核的安装情况。
+2. 官方检查不会跟踪之前填写的 ZIP 地址、目录或 Git 仓库。即使从其他来源安装，同 ID 也可能显示官方新版。要继续用原作者的包，请自行确认发布版本，在更新弹窗切换到对应来源。官方列表中没有这个 ID 时也可手动更新。
+3. 保存工作，结束各工作区中的调用、活动流并关闭插件独立窗口，进入插件详情，关闭右上角开关后点「更新」。若已查到同 ID 的官方新版，弹窗会优先选中它。核对来源、ID 和版本，再点「更新」。成功后检查版本并重新启用。相同版本不能覆盖，不能降级，详见[版本比较规则](#按版本安装和更新)。
+4. 要移除插件，同样先停用，点「卸载」，核对内核和插件 ID 后再点「卸载」确认。只移除当前内核账户的 `~/AplaResearch/Plugins/<id>/`，保留[插件数据、存储和日志](#工作区并发与日志)。其他主机的安装不受影响。
+
+## 安装和制作工作台主题
+
+### 导入 VS Code 颜色主题
+
+以下步骤适用于有「外观 → 导入主题」入口的桌面版本。如果设置里只有「工作台主题」，可先[试用原生主题](#安装原生主题)。
+
+1. 打开「设置 → 外观 → 导入主题」，点「浏览」。选含 `package.json` 的本机主题目录并点「选择此目录」，或选中该清单、本机 `.vsix` 或独立主题文件（`.json`、`.jsonc`），点「选择文件」。
+2. 回到导入页，点「导入」。搜索导入的主题名称，点击预览。点「应用」保留配色，点「取消」回到预览前的配色。
+3. 想换回内置配色，在「外观」点「恢复默认」预览默认主题和清空后的自定义颜色，再点「应用」。点「移除包」并确认会立即移除整包配色，保留本机源文件。
+
+也可以跳过「浏览」，填入公开主题仓库的 HTTPS Git 克隆地址，再点「导入」。本机需安装 Git。仅支持可匿名访问、默认分支根目录含主题 `package.json` 的仓库，不支持指定子目录。
+
+即使在 SSH 工作区，浏览和导入也在本机完成。解析后的主题包和桌面偏好保存在本机 SQLite 数据库 `~/AplaResearch/Config/state.vscdb`。修改源文件后重新导入即可替换同 ID 的整包配色，无需升版。包 ID 取小写的 `publisher.name`（省略 `publisher` 时取 `name`），独立文件的 ID 由绝对路径生成。
+
+### 自定义颜色
+
+在「外观 → 自定义颜色」中直接编辑 JSONC 对象。若从 VS Code 设置复制，只取 `workbench.colorCustomizations` 里面的键值，去掉外层字段，也不要包一层 `colors`。
+
+~~~jsonc
+{
+  // 主按钮的底色和文字
+  "button.background": "#17599C",
+  "button.foreground": "#FFF",
+}
+~~~
+
+有效的修改会实时预览。点「应用」后，覆盖项对本机所有工作区和主题生效。切换主题后按钮颜色没变时，删除相应键或将值设为 `null`。要清空全部覆盖，填入 `{}` 并应用。
+
+### 制作 VS Code 颜色主题包
+
+先新建 `my-coast/themes/coast.json`，按 UTF-8 保存下面的内容。可先单独导入这个文件试色。
+
+~~~json
+{
+  "name": "海岸",
+  "type": "light",
+  "colors": {
+    "editor.background": "#FBFCFD",
+    "editor.foreground": "#183348",
+    "sideBar.background": "#EBF3F6",
+    "sideBar.foreground": "#28485B"
+  }
+}
+~~~
+
+接着创建 `my-coast/package.json`，列出要分发的配色。把整个 `my-coast/` 目录交给对方导入即可。
+
+~~~json
+{
+  "name": "my-coast",
+  "publisher": "example",
+  "version": "1.0.0",
+  "engines": { "vscode": "^1.75.0" },
+  "contributes": {
+    "themes": [
+      { "id": "coast", "label": "海岸", "uiTheme": "vs", "path": "./themes/coast.json" }
+    ]
+  }
+}
+~~~
+
+- `contributes.themes` 每项对应一套配色。`id` 在包内保持唯一，`label` 是显示名，`path` 相对包根目录。`uiTheme` 优先于主题文件的 `type`，可用 `vs`（浅色）、`vs-dark`（深色）、`hc-black` 或 `hc-light`（深色或浅色高对比度）。打包为 VSIX 时，确认包内有 `extension/package.json` 和 `extension/themes/coast.json`。
+- 多套配色可共用基础文件。可以用 `"include": "./base.json"` 引入同目录的公共颜色，再用各自的 `colors` 覆盖，值为 `null` 时移除继承项。`include` 相对当前文件，不能越出包根目录（独立文件以所在目录为界），不能循环，含自身最多 16 层。
+- 主题文件和自定义颜色都支持 JSONC 注释、尾逗号和 `#RGB`、`#RGBA`、`#RRGGBB`、`#RRGGBBAA` 色值，透明度写在末尾。
+
+| 工作台区域 | 常用颜色键 |
+| --- | --- |
+| 中间内容区 | `editor.background`、`editor.foreground` |
+| 侧栏和选中行 | `sideBar.background`、`sideBar.foreground`、`tree.indentGuidesStroke`、`list.activeSelectionBackground`、`list.activeSelectionForeground` |
+| 主按钮和输入框 | `button.background`、`button.foreground`、`input.background`、`input.foreground`、`focusBorder` |
+| 活动标签、面板和状态栏 | `tab.activeBackground`、`panel.background`、`statusBar.background` |
+
+工作台只使用对应控件支持的颜色键。[Vue 页面也能跟随配色](internal-plugins.md#让-vue-页面跟随主题)。导入器只读取主题数据，不执行扩展脚本，不应用 `tokenColors` 或 `semanticTokenColors` 语法高亮规则。
+
+只从可信来源导入。[导入器](../internal/vstheme/)拒绝越界路径、符号链接和特殊文件。每包最多 64 套配色，每套合并后须有 1 至 4096 个颜色键。单个 JSON/JSONC 文件最多 2 MiB，累计读取最多 32 MiB。VSIX 最多 32 MiB，展开后最多 128 MiB、4096 项。
+
+### 安装原生主题
+
+原生主题只需一份 `plugin.json`。可以先按[下方海蓝示例](#自己改一种颜色)准备目录。
+
+1. 打开「设置 → 插件管理」，确认「当前内核」显示「本机」。
+2. 点「＋ 安装插件 → 目录 / Git」，选择含清单的主题目录，点「安装」。
+3. 打开主题右侧的开关，点名称进入详情，再点「应用主题」。也可以启用后在「外观」选择并应用。
+4. 看左侧目录列表、选中行、设置页和按钮是否一起换色。在插件详情点「恢复默认主题」即可恢复，无需卸载。
+
+主题列表也包含所有已连接主机上已启用的原生主题。桌面在本机记住你选的来源主机和插件 ID，切换工作目录不影响配色。停用主题、卸载或断开提供主题的主机后，会暂时使用默认配色。只要没有改选其他主题，原来的主题再次可用时就会恢复。希望离线也能用时，请在本机安装并选择本机的主题。
+
+### 自己改一种颜色
+
+在仓库外新建 `ocean/`，在里面用 UTF-8 保存下方的 `plugin.json`。按上面的步骤安装这个目录并选择「海蓝」。这个例子只改强调色和强调色上的文字，其余颜色沿用内置默认值。
+
+~~~json
+{
+  "id": "ocean",
+  "name": "海蓝",
+  "version": "1.0.0",
+  "protocol": "theme",
+  "colors": {
+    "accent": "#17599C",
+    "onAccent": "#FFFFFF"
+  }
+}
+~~~
+
+同一份主题可直接安装到 Windows、macOS 或 Linux。无需编译，也不启动插件进程。清单只需要 `id`、`name`、`version`、`protocol` 和 `colors`，可选填 `description`。不要写 `entry`、`entries`、`platform` 或 `sidebar`。
+
+`colors` 至少写一项。只能用下表中的键，区分大小写。值是带 `#` 和六位十六进制数字的字符串，例如 `"#2C4351"`。缩写、透明度和颜色名称均无效。
+
+| 键 | 用途 |
+| --- | --- |
+| `background` | 窗口底色 |
+| `surface` | 内容区、弹窗和输入框底色 |
+| `panel` | 面板和卡片底色 |
+| `text` | 正文和标题 |
+| `muted` | 说明文字、提示和次要图标 |
+| `accent` | 主按钮、选中标识与焦点边框 |
+| `onAccent` | 主按钮上方的文字与图标 |
+| `selection` | 选中行的底色 |
+| `border` | 边框和分隔线 |
+| `danger` | 错误提示与危险操作提醒 |
+
+做深色主题时建议参照上表设置十种颜色，换一个 ID 和名称，再调整背景和文字。检查正文、选中行和按钮上方的字是否清楚。安装会复制清单。要让后续修改生效，请把版本升到 `1.0.1`，按[版本更新步骤](#按版本安装和更新)停用、更新并重新启用。
+
+## 第一次使用文件插件
+
+「文件」在工作台中间打开一个带文件树的编辑器。请使用支持 `kind: "editor"` 的桌面版本。
+
+1. 按[首次安装步骤](#第一次安装插件)选「官方插件 → 文件」。若要自己构建，在项目根目录运行 `make files` 或 `go run ./packaging files`，再用「本机 ZIP」选择 `dist/plugins/files.zip`。
+2. 点「安装」，再打开「文件」右侧的启用开关。已有解压包也可以用「目录 / Git」选择内核主机上的 `dist/plugins/files/`。源码目录 `plugins/files/` 缺少编译产物。
+3. 在工作台点「打开文件夹」，选一个可写的练习目录。启用插件后，中间固定的「文件」页会自动显示整个工作区的文件树，无需先打开文件。点目录展开或收起，点文件进入编辑器。关闭最后一个文件会回到完整文件树。没有打开右侧插件时，文件页会使用全部剩余宽度。
+4. **右键单击文件树的空白处或顶部工作区名称**，选「新建文件夹」，输入 `src`，按回车。右键单击 `src`，选「新建文件」，输入 `demo.go`，按回车。新文件会自动打开。输入 `package demo`，停止输入 0.6 秒后新版桌面自动保存。按 Ctrl+S（macOS 用 Cmd+S）可立即保存。
+5. 右键单击 `demo.go`，选「复制相对路径」，粘贴到文本框里会得到 `src/demo.go`。「复制路径」则包含工作区的完整路径。选「重命名」时会选中扩展名前的部分，按 Esc 可取消。新建和重命名只填一个名称。
+6. 右键选「搜索工作区文本」，输入 `demo` 并按回车，点结果跳到匹配位置，点「返回」回到文件树。搜索读取已保存的文件。其他程序改动了目录时，右键选「刷新文件树」。
+
+**复制或移动**需要在同一个工作区内操作。先保存文件，右键文件或目录选「复制」或「剪切」，再右键目标文件夹选「粘贴」。要粘贴到根目录，可右键空白处。选择「剪切」后，原件会留在原处，直到粘贴成功。已打开的标签会跟随新路径。在原目录粘贴副本时，`demo.go` 会复制为 `demo copy.go`。粘贴到其他目录遇到同名项会停止，不覆盖原文件。
+
+复制需要新版桌面和 `files` 1.1.0 或更高版本。一次最多复制 128 MiB、4096 项（包括所选项），子目录和文件深度不超过 32 层，处理预算为 6 秒。含链接或特殊文件的目录不支持复制。移动要求源和目标在同一文件系统。
+
+**删除前请核对路径**。右键文件或空目录选「删除」，在确认框中再次点「删除」会直接删除该项。非空目录不会被递归删除。
+
+使用 SSH 时，可在本机安装并启用「文件」，开启插件同步后[连接服务器](#连接并确认平台)。也可以在连接后选择 `files.zip` 手动安装到远端内核。安装并启用后，打开远端工作目录。桌面仍在本机绘制，同一套 JSON-RPC 请求由远端插件处理，保存和删除会直接改动服务器上的文件。
+
+### 切换文件和处理未保存的修改
+
+每打开一个文件，编辑区上方就会多一个标签。点击标签切换，底栏显示行列、语言、换行格式和相对路径。同名文件可通过路径区分。点文件树或编辑区右上角的「…」打开相应操作菜单。窄窗口可从菜单切换到另一侧，也可用原有快捷键。
+
+- 标签名前的圆点表示有修改，各标签独立自动保存。点「保存」立即写入当前文件。点击标签上的 × 时先保存，成功后关闭。若保存失败，感叹号提示有未保存的内容，可继续编辑或确认放弃修改。右键编辑区可剪切、复制、粘贴、全选、查找、替换和切换折行。Go 和 JSON 文件还可以选「格式化文档」。切换工作目录会保留原目录的编辑内容，回到原目录再点「文件」即可继续。
+- 提示「文件已被修改」时，磁盘上的版本和编辑区里的草稿都会保留。先把草稿复制到安全位置，再关闭这个文件，确认放弃编辑区里的旧副本。重新打开文件，核对两版差异，合并后保存。刷新文件树只刷新目录列表。
+- 关闭工作目录、停用插件、删除或重命名正在编辑的文件前，请先处理未保存的修改。草稿只在内存中，退出整个应用或远程连接意外断开前没有自动备份。退出应用时最多等待 3 秒完成保存。请先确认重要文件已写入，尤其是 SSH 工作区。
+
+### 快捷键与使用范围
+
+先点进编辑区。下表的 Ctrl/Cmd 在 Windows 上用 Ctrl，在 macOS 上用 Cmd。手动补全在各平台都用 Ctrl。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `Ctrl/Cmd+S` | 立即保存当前文件。遇到版本冲突，先复制未保存内容，再重新读取并合并修改 |
+| `Ctrl/Cmd+Z`、`Ctrl/Cmd+Shift+Z` | 撤销、重做 |
+| `Ctrl/Cmd+/` | 给当前行或选中的多行添加或取消行注释。适用于 Go、Python、JavaScript、SQL 等支持行注释的语言 |
+| `Alt+↑/↓`、`Alt+Shift+↑/↓` | 向上或向下移动、复制行。macOS 用 Option 代替 Alt |
+| `Alt+Z` | 切换自动折行，不修改文件内容 |
+| `Alt+Shift+F` | 格式化 Go 或缩进 JSON，修改会自动保存 |
+| `Ctrl/Cmd+F` | 在当前文本中查找。回车找下一处，`Aa` 切换大小写匹配，`.*` 切换正则表达式 |
+| `Ctrl/Cmd+H` | 替换当前匹配或点「全部」替换当前文件中的匹配。修改会自动保存 |
+| `Ctrl/Cmd+G` | 跳到行号或「行:列」，例如 `12:3`。行列都从 1 开始 |
+| `Ctrl/Cmd+Shift+F` | 搜索工作区。输入文本后按回车，按字面匹配，区分大小写 |
+| `Ctrl+Space` | 手动补全，按 Tab 接受候选。候选来自内置关键词和当前文档中的单词，不提供跨文件语义分析 |
+
+- **文本**支持不含 NUL 的 UTF-8 普通文件，正文最多 512 KiB。读取时去掉 UTF-8 BOM，保存时保留原有 BOM。JSON 转义后的整行回复还须小于 1 MiB，因此部分特殊字符密集的文件会更早达到限制。插件拒绝越出工作区的路径、符号链接和特殊文件。
+- **高亮和补全**由桌面处理。[Chroma 按文件名识别语法](../pages/code_syntax.go)，超过 256 KiB 或无法识别时跳过语法高亮。文档超过 65,536 个字符时，补全跳过文档取词。无需安装语言服务器。
+- **工作区搜索**跳过 `.git`、`node_modules`、无法读取或不符合文本要求的文件。最多返回 200 处，遍历预算为 3 秒、64 层目录。超出数量、时间、深度或回包大小限制时显示「仅部分结果」。可缩小工作目录或使用更具体的搜索词。
+
+### 如何验证文件插件
+
+在源码根目录运行 `go test -count=1 ./plugins/files ./pages`，可复查以下行为。
+
+- [插件进程测试](../plugins/files/main_test.go)用模拟宿主确认页面注册请求，再在临时工作区调用文件方法。[文件操作测试](../plugins/files/files_test.go)覆盖路径限制、并发保存、版本冲突和中文搜索位置。开发自己的文件页时，参照[注册流程和文件接口](internal-plugins.md#注册原生文件编辑器)。
+- [编辑器测试](../pages/code_syntax_test.go)覆盖 Go、Python、TypeScript、JSON 和 Dockerfile 的语法识别，以及行号、缩进、括号配对、中文补全和 CRLF 换行往返。[查找测试](../pages/code_find_test.go)覆盖匹配导航、正则分组替换、行列跳转和只读保护。
+- [中间页集成测试](../pages/code_page_integration_test.go)把插件安装到临时本机内核，验证工作区直接显示文件树，用键盘输入并保存，再检查切换工作目录、外部修改冲突、关闭保护和重新打开文件后的跳转。测试没有连接真实 SSH 服务器。
+
+## 让文件编辑器和 AI 对话并排显示
+
+1. 使用支持多区域页面的桌面版本。在「设置 → 插件管理」确认当前内核，分别从「官方插件」安装「文件」和「AI 对话」，或用「本机 ZIP」依次选择 `files.zip` 和 `acp.zip`。
+2. 启用两个插件。装过旧版时，先[停用并更新](#检查更新和卸载)，再重新启用。
+3. 打开工作目录，中间会显示文件树。点「AI 对话」，右侧出现对话。点对话右上角的加号，在同一区域新建独立对话。也可以点左上角的位置菜单，选择在中间、右侧或底部新建。每个区域可打开多个标签，点标题切换，点 × 关闭，标签太多时用左右箭头或滚轮切换。
+4. macOS 和 Windows 桌面都能直接显示网页。Windows 若显示「在浏览器中打开」，请检查 WebView2 运行时。实际发送消息前，在内核所在电脑安装并登录所选的 Agent，见 [ACP 配置与测试](../plugins/acp/README.md)。
+
+右键工作区文件夹，或点该行的「…」，选择「新建对话」。发出第一条消息后，目录下会显示标题和时间。点标题回到该对话，点标题旁的「…」可以置顶、取消置顶、重命名、创建分支、归档或删除。创建分支只复制本地消息，两个会话仍共用工作区文件。归档记录可从「对话历史 → 查看归档」恢复。置顶的记录排在前面，每个目录显示前 10 条，更多记录从「查看更多对话…」打开。删除前需要确认，正在回复的对话请先停止。历史保存在内核所在电脑的插件数据目录，SSH 对话记录留在远端。详见[对话恢复和保存范围](../plugins/acp/README.md#从工作区继续对话)。
+
+要给自己的插件加入同样的入口，参考 [Vue 页面注册示例](internal-plugins.md#在工作台中嵌入-vue-页面)。[ACP 的 Go 代码](../plugins/acp/main.go)把 [Vue 模块](../plugins/acp/page.js)和样式编进可执行文件，不必另外安装 Node.js 来渲染界面。
+
+## 开发和安装需要哪些文件
+
+**单平台的 JSON-RPC 或字节流插件至少需要两个文件**。包根目录放 `plugin.json`，清单指向与内核操作系统和架构匹配的原生可执行二进制文件。以下以 Linux x86-64 上的 Go 插件 `hello` 为例，左边是开发目录，右边是安装时选中的目录。
+
+~~~text
+plugins/hello/                  hello-package/
+├── main.go                     ├── plugin.json
+└── plugin.json                 └── hello
+~~~
+
+| 文件 | 开发时 | 发布和安装时 |
+| --- | --- | --- |
+| `main.go` | 第 2 步给出完整源码，用 `go build` 编译 | 发布编译产物。内核不编译或动态加载 Go 源码 |
+| `plugin.json` | 必需，可手写或在第 3 步由命令生成 | 必须放在插件包根目录，使用 UTF-8。ZIP 可[多包一层目录](#zip-包要求)，Git 则放在默认分支根目录 |
+| `hello` 或 `hello.exe` | 第 3 步编译生成 | 必需。文件名和相对路径要与 `entry` 一致。macOS 和 Linux 需要执行权限，Windows 使用 `.exe` |
+| `bin/<平台>/…` | 多平台包分别构建各目标程序 | 使用 `entries` 时按映射放置各平台的入口。单平台包可省略 `bin/`，见[多平台包](#多平台包用-entries) |
+| Vue 前端资源，如 `page.js` | 仅 Vue 页面需要 | 随包分发，供桌面渲染。插件在数据目录运行，用 `os.Executable()` 定位包内资源 |
+| `go.mod`、`go.sum`、`*_test.go`、构建脚本、README | 按项目需要准备。本例用标准库编译单个 Go 文件，无需新建模块 | 内核不读取这些文件。安装时会复制整个包，请只放运行必需的内容 |
+
+下面是与目录树匹配的完整 `plugin.json`。必填项为 `id`、`name`、`version` 和 `entry` 或 `entries` 其中一项。单入口包建议另写 `platform`，按实际内核平台替换示例值。
+
+~~~json
+{
+  "id": "hello",
+  "name": "问好",
+  "version": "1.0.0",
+  "entry": "hello",
+  "platform": "linux-amd64"
+}
+~~~
+
+普通 JSON-RPC 插件还要在程序里处理 `plugin.initialize`，返回业务方法列表，然后响应调用。方法、标签页和设置项都不需要独立的配置文件。静态侧栏放在清单的可选 `sidebar` 字段里，动态界面由运行中的程序[调用注册方法](internal-plugins.md#七个注册位置和两个管理方法)。
+
+**打开桌面应用，进入「设置 → 插件管理」，看清「当前内核」的主机和平台。** 第一次练习选「本机」。如果当前是服务器，到「设置 → SSH 服务器」找到「本机」，点「使用」或「连接」。记下类似 `darwin-arm64` 的平台名。
+
+桌面负责显示界面，内核负责安装和运行插件。服务端必须能直接运行，不依赖 Python、Node.js、JVM 等语言环境。Go 页面代码须在发布前编译。Vue 的 JavaScript 仅作前端资源，主题是纯数据。
+
+下面先用 Go 写一个 `hello`，让桌面显示「你好，小林！」。已有插件包可以直接看[安装指南](#第一次安装插件)。要构建仓库里的文件和 AI 对话插件，跳到[第 5 步](#5-从源码打包仓库插件)。
 
 ## 1. 准备工具和源码目录
 
@@ -10,12 +289,12 @@
 | --- | --- |
 | 本机 macOS | `darwin-amd64`（Intel）、`darwin-arm64`（Apple 芯片） |
 | 本机 Windows | `windows-amd64`、`windows-arm64` |
-| 本机 Linux | `linux-amd64`、`linux-arm64` |
+| Linux 服务端（无 Linux 桌面包） | `linux-amd64`、`linux-arm64` |
 | SSH 远端 | 仅 `linux-amd64`（x86_64）、`linux-arm64`（aarch64） |
 
-- 运行预制包需要完整的桌面应用及随包内核。本文的两个 Go 示例编译后都能独立运行，安装它们的主机无需 Go。用其他语言时，也要保证内核账户能直接启动入口，并备齐它需要的运行库。
+- 运行预制包需要完整的桌面应用及随包内核。编译这些示例只在开发机上需要 Go，安装插件的本机或 SSH 服务器无需另装 Go。
 - 开发示例需要文本编辑器和 Go。按[项目要求](../go.mod)使用 Go 1.26 或更高版本。`hello` 只用标准库，不需要插件 SDK。安装前只选择可信的程序，插件有内核账户的权限，工作区目录不会限制文件访问。
-- 在**本机**打开终端，进入项目根目录（有 `go.mod` 和 `packaging/` 的目录）。如果只做 `hello`，也可以选一个空的开发目录作为根目录。不要把项目放进安装目录。以下命令按系统二选一，第 1 至 3 步保留同一终端。
+- 在**本机**打开终端，为 `hello` 选择仓库外的空开发目录作为根目录。仓库的批量打包会扫描 `plugins/*/plugin.json`，单平台练习包不符合它的六平台要求。不要把项目放进安装目录。以下命令按系统二选一，第 1 至 3 步保留同一终端。
 
 **macOS / Linux，使用终端里的 shell**
 
@@ -40,13 +319,13 @@ Get-Location
 
 | 位置 | 应有什么 | 谁来写 |
 | --- | --- | --- |
-| 项目中的 `plugins/<id>/` | 源码和清单，例如 `plugins/hello/main.go`、`plugins/hello/plugin.json` | 开发者。仓库的外部插件统一放在这里 |
-| 可安装的包目录 | 根部有 `plugin.json`，还有清单所指的可执行文件和所需资源 | 下文用新的临时目录打包 `hello`，用 `dist/plugins/system/` 打包 `system` |
+| 练习目录中的 `plugins/hello/` | 源码 `main.go` 和清单 `plugin.json` | 开发者。与仓库中批量构建的插件分开存放 |
+| 可安装的包目录 | 根部有 `plugin.json`，还有清单所指的可执行文件和所需资源 | 下文用新的临时目录打包 `hello`，仓库插件的输出目录如 `dist/plugins/files/` |
 | 内核账户的 `~/AplaResearch/Plugins/<id>/` | 安装后复制到这里的包 | 内核。`~` 表示账户主目录，Windows 对应 `$HOME\AplaResearch\Plugins\<id>\` |
 
 ## 2. 写一个能问好的程序
 
-用编辑器在刚进入的 `plugins/hello/` 新建 **`main.go`**，按 UTF-8 保存下面的完整代码。检查文件名没有多出的 `.txt`。程序从标准输入读一行请求，先告诉内核它提供 `hello`，再根据 `name` 返回问候语。每条回复独占标准输出一行。
+用编辑器在刚进入的 `plugins/hello/` 新建 **`main.go`**，按 UTF-8 保存下面的完整代码。检查文件名没有多出的 `.txt`。这个最小示例只用 Go 标准库。程序逐行读标准输入，第一行响应 `plugin.initialize`，声明 `hello` 方法。第二行根据 `name` 返回问候语。每条回复独占标准输出一行。
 
 ~~~go
 package main
@@ -114,7 +393,7 @@ func main() {
 
 ## 3. 生成清单、编译并在终端调试
 
-仍在 **`plugins/hello/`**。下面的命令会在源码旁生成或覆盖示例的 `plugin.json`，并且每次新建一个包目录。清单里的 `id` 标识插件，`name` 显示在桌面，`entry` 指向编译出的程序，`platform` 标明适用的内核。
+仍在 **`plugins/hello/`**。下面的命令会在源码旁生成或覆盖示例的 `plugin.json`，并且每次新建一个包目录。清单里的 `id` 标识插件，`name` 显示在桌面，`version` 决定能否升级，`entry` 指向编译出的程序，`platform` 标明适用的内核。
 
 ### macOS / Linux
 
@@ -128,7 +407,7 @@ printf '%s\n' "$target"
 ~~~sh
 printf '{"id":"hello","name":"问好","version":"1.0.0","entry":"hello","platform":"%s"}\n' "$target" > plugin.json &&
   pkg=$(mktemp -d "$PWD/hello-package.XXXXXX") &&
-  go build -trimpath -o "$pkg/hello" main.go &&
+  CGO_ENABLED=0 go build -trimpath -o "$pkg/hello" main.go &&
   chmod +x "$pkg/hello" &&
   cp plugin.json "$pkg/" &&
   printf '%s\n' "$pkg"
@@ -184,63 +463,60 @@ $pkg
 
 ## 4. 在桌面安装、启用和调用
 
-1. 打开「设置 → 插件管理」，核对「当前内核」。点「＋ 安装插件」，在「来源」粘贴第 3 步打印的**包目录绝对路径**，或用文件夹按钮选择该目录。不要选 `main.go`、单个可执行文件或上一级目录。点「安装」。
-2. 「外部插件」应出现「问好」，新装默认停用。打开卡片右侧开关，点击名称或图标进入详情，确认状态为「已启用」。若找不到，清空搜索、选「全部」，再点「重新扫描」。
-3. 点「读取方法」，选 `hello`。在「请求参数」只填 `{"name":"小林"}`，点「调用方法」。在「返回结果」看到 `{"message":"你好，小林！"}` 就成功了。这里仅填写参数，桌面负责组装完整请求。
+1. 打开「设置 → 插件管理」，核对「当前内核」。点「＋ 安装插件 → 目录 / Git」，粘贴第 3 步打印的**包目录绝对路径**，或用文件夹按钮选择该目录。不要选 `main.go`、单个可执行文件或上一级目录。点「安装」。
+2. 「插件管理」应出现「问好」，新装默认停用。打开卡片右侧开关，点击名称或图标进入详情，确认右上角开关已打开。若找不到，清空搜索、选「全部」，再点「重新扫描」。
+3. 切换到「高级」，点「读取方法」，选 `hello`。在「请求参数」只填 `{"name":"小林"}`，点「调用方法」。在「返回结果」看到 `{"message":"你好，小林！"}` 就成功了。这里仅填写参数，桌面负责组装完整请求。
 4. 改填 `{}` 再调一次，应看到 `-32602` 和「name 必须是非空字符串」。说明插件也能把参数错误传回桌面。`hello` 没有声明侧栏，工作台不会多出按钮。
 
-修改源码后重新打包，已安装的副本不会跟着改变。打开原插件详情，点「停用」，等所有工作区中的调用结束并关闭活动流，再点「更新」，选择**新包目录**，确认后重新启用并读取方法。安装不能覆盖同 ID 插件。卸载也需要停用，只移除包，保留数据和日志。
+### 按版本安装和更新
 
-## 5. 用仓库示例 system 体验完整流程
+内核读取所选包内 `plugin.json` 的 `id` 和 `version`。官方插件、远程 ZIP、本机 ZIP、目录和 HTTPS Git 仓库遵循同一规则。Git 使用默认分支的最新提交，版本取自该提交里的清单，提交时间、标签和目录名不参与比较。同一内核账户对同一 ID 只保留一个已安装版本。
 
-另开终端进入 **AplaResearch 项目根目录**。源码在 [plugins/system/main.go](../plugins/system/main.go)，清单在 [plugins/system/plugin.json](../plugins/system/plugin.json)。macOS、Linux 和 PowerShell 都可以执行同一条命令。
+| 当前内核上的状态 | 选择新包后的结果 |
+| --- | --- |
+| 没有这个 ID | 点「安装」首次安装，默认停用 |
+| 已装 `1.9.0`，选 `1.10.0` | 先结束调用、关闭活动流并停用，再点「更新」。从「安装」入口选中更高版本的同 ID 官方包时，确认按钮也会变为「更新」。成功后手动启用 |
+| 已装 `1.0.0`，选 `v1.0.0` 或 `1.0.0+build.2` | 版本相同，保留原包。只改构建信息不会触发更新 |
+| 已装 `2.0.0`，选 `1.9.0` 或 `2.0.0-rc.1` | 所选版本较低，保留原包 |
+| 已装旧包缺少版本号或原版本字符串无法比较 | 现有包仍可用。停用后从原插件详情点「更新」，明确选择同 ID、带有效版本号的新包 |
+| 新包缺少 `version` 或格式错误 | 安装和更新均失败。修正清单后重试 |
 
-~~~sh
-go run ./packaging example
-~~~
+建议使用字符串形式的 `主版本.次版本.修订号`，例如 `"1.2.3"`。允许小写 `v` 前缀和 `"1"`、`"1.2"` 简写，省略的段按零计算。预发布和构建信息需要完整三段版本。预发布按语义化版本比较，例如 `1.2.0-rc.2 < 1.2.0-rc.10 < 1.2.0`。JSON 数字、`"latest"` 和 `"01.2.3"` 都无效。
 
-[打包程序](../packaging/build.go)会编译六个目标，成功时可能没有输出。检查下列目录，其中每个 `bin` 子目录各有一个程序。
+**更新问好示例。** 修改源码后，把第 3 步生成清单的命令中 `1.0.0` 改为 `1.0.1`，重新执行打包命令。打开原插件详情，点「停用」，等所有工作区中的调用结束并关闭活动流，再点「更新」，选择新目录。核对详情里的版本，重新启用并读取方法。显式更新要求新旧 ID 完全相同。卸载也需要先停用，只移除包，保留数据和日志。
 
-~~~text
-dist/plugins/system/
-├── plugin.json
-└── bin/
-    ├── darwin-amd64/system
-    ├── darwin-arm64/system
-    ├── linux-amd64/system
-    ├── linux-arm64/system
-    ├── windows-amd64/system.exe
-    └── windows-arm64/system.exe
-~~~
+## 5. 从源码打包仓库插件
 
-若找不到 `packaging`，确认当前目录有 `go.mod`。在根目录用 shell 执行 `(cd dist/plugins/system && pwd)`，PowerShell 执行 `(Resolve-Path .\dist\plugins\system).Path`，即可得到安装路径。按第 4 步安装或更新整个 `dist/plugins/system/`，启用「系统信息」。
+回到 **AplaResearch 仓库根目录**（有 `go.mod` 和 `packaging/`），使用 Go 1.26 或更高版本。只构建「文件」可直接使用 Go。构建 ACP 的六平台包需要使用 cgo 编译 macOS 的 AppKit 和 WebKit 代码，请在装有 Xcode 命令行工具的 Mac 上执行，或使用[GitHub Actions](#用-github-actions-打包和发布)。
 
-- 详情页读取方法，选 `info`，以 `{}` 调用。看 `os` 和 `arch` 是否与「当前内核」相符，`go` 是编译所用的 Go 版本，`cpus` 是逻辑处理器数。
-- 在工作台「打开文件夹」后，用 `{}` 调用 `hostInfo`，应看到 `workspace.path` 和 `layout`。这个方法会向宿主要两次数据，单独在终端运行时需要模拟宿主回复。
-- 回到工作台，点左栏顶部「系统信息」，或展开工作区文件夹点「运行环境」，中栏应显示运行环境。下一节用同一插件验证数据存储。
+| 目标 | Make 命令 | 直接用 Go | 产物 |
+| --- | --- | --- | --- |
+| 文件 | `make files` | `go run ./packaging files` | `dist/plugins/files/` 和 `dist/plugins/files.zip` |
+| AI 对话 | `make acp` | `go run ./packaging acp` | `dist/plugins/acp/` 和 `dist/plugins/acp.zip` |
+| 所有仓库插件及官方索引 | `make plugins` | `go run ./packaging plugins` | 每个插件的目录、ZIP 和一份 `dist/plugins/plugins.json` |
+
+单独构建某个插件不会更新索引。安装时直接选生成的 ZIP 或内核主机上的输出目录。每个插件 ZIP 已包含六种入口，内核会选择适合自己的那一个。要替换已装版本，先提高对应 `plugin.json` 的 `version` 再构建。
+
+[批量打包程序](../packaging/plugins.go)扫描 `plugins/*/plugin.json`。目录名必须与 `id` 相同，`name` 非空，版本有效。仓库里的 Go 插件必须用 `entries` 列出 `darwin`、`linux`、`windows` 各自的 `amd64` 和 `arm64`，路径为 `bin/<系统>-<架构>/<id>`，Windows 追加 `.exe`。不能同时写 `entry` 或 `platform`。可对照[文件清单](../plugins/files/plugin.json)和[AI 对话清单](../plugins/acp/plugin.json)。前面的单平台练习和纯主题包可以独立安装，请放在批量扫描范围外。
+
+打包时重新编译入口，复制清单、可选的 `README.md`、`LICENSE`、支持的前端资源和 `assets/`、`static/` 中的非隐藏普通文件。不要把凭据或本地数据放进资源目录。`plugins.json` 顶层的 `plugins` 数组为每个包记录 `id`、`name`、`version`、`description`、`asset`（`<id>.zip`）和 ZIP 的 `sha256`。请让同一次构建的索引和 ZIP 一起发布，重新压缩也会改变摘要。
 
 ## 6. 数据存储接口与重开验证
 
-### 先在桌面试一次
-
-准备两个不同的空文件夹 A、B，放在**同一台内核主机、同一个登录账户**下。用新目录可以避免覆盖已有的 `draft`。在工作台点「打开文件夹」，选 A。进入「设置 → 插件管理 → 系统信息」，点「读取方法」，选 **`storageDemo`**。每行只把表中的 JSON 填进「请求参数」，再点「调用方法」。切换或重开目录后，回到插件详情重新读取并选择方法。
-
-| 操作 | 请求参数 | 预期返回结果 |
-| --- | --- | --- |
-| 在 A 写入一句话 | `{"scope":"workspace","key":"draft","value":"你好"}` | `{"found":true,"value":"你好"}` |
-| 关闭工作区 A，再用「打开文件夹」打开同一路径，读取 | `{"scope":"workspace","key":"draft"}` | `{"found":true,"value":"你好"}` |
-| 打开并切换到 B，用相同的键读取 | `{"scope":"workspace","key":"draft"}` | `{"found":false}` |
-| 切回 A 再读 | `{"scope":"workspace","key":"draft"}` | `{"found":true,"value":"你好"}` |
-
-也可以退出应用后重开同一目录再读。若 B 也有值，用 `hostInfo` 配合 `{}` 核对实际路径，确认使用了不同的新目录。若没有 `storageDemo`，请核对详情页版本是否为 `1.3.0`，检查安装的是第 5 步新打的包，旧包需停用、更新、启用后重新读取方法。
-
-`storageDemo` 是 `system` 暴露给桌面的示例方法。传 `value` 时它先写再读，省略 `value` 时只读，所以两种操作都返回 `get` 的结果。传 `"value":null` 会真的写入空值，再读得到 `{"found":true,"value":null}`。需要在 A、B 间共享偏好时，把写入和读取的 `scope` 都改为 `global`，选一个未用过的键。
+要验证工作区隔离，可让自己的插件在目录 A 用 `apla.storage.set` 写入工作区键，关闭并重开 A 后用 `apla.storage.get` 读取。换到同一内核下从未写过此键的目录 B，应返回 `{"found":false}`。要跨工作区共享，请使用 `global`。
 
 ### 在自己的插件中调用存储接口
 
-打开「设置 → 插件管理」，向下滚动到「插件存储 · 公开方法」，或在搜索框输入 `apla.storage`，可以看到四个方法的说明。
+下面四个方法由内核处理。表中以当前工作区的 `draft` 键为例，参数和返回值均为 JSON 对象。
 
-只有**已启用的 JSON-RPC 插件在处理已注册业务方法时**才能反调。反调指插件在回复桌面之前，先通过标准输出向宿主发请求，再从标准输入读回复。存储请求由内核处理。初始化、单独运行的程序和 `stream` 都无法直接使用这组接口。桌面「请求参数」框只用于调用插件提供的方法。
+| 方法 | 用途 | `params` 示例 | 成功时的 `result` |
+| --- | --- | --- | --- |
+| `apla.storage.get` | 读取一个键 | `{"scope":"workspace","key":"draft"}` | 有值时返回 `{"found":true,"value":"你好"}`。键不存在时只返回 `{"found":false}` |
+| `apla.storage.set` | 新增或覆盖一个键 | `{"scope":"workspace","key":"draft","value":"你好"}` | `{"ok":true}` |
+| `apla.storage.delete` | 删除指定的键 | `{"scope":"workspace","key":"draft"}` | `{"ok":true}`，键已不存在时也成功 |
+| `apla.storage.keys` | 列出本插件在指定作用域内的键 | `{"scope":"workspace"}` | `{"keys":["draft"]}`，没有键时返回 `{"keys":[]}` |
+
+只有**已启用的 JSON-RPC 插件在处理已注册业务方法时**才能反调。反调指插件在回复桌面之前，先通过标准输出向宿主发请求，再从标准输入读回复。初始化、单独运行的程序和 `stream` 都无法直接使用这组接口。桌面「请求参数」框只用于调用插件提供的方法。
 
 | 参数 | 规则 |
 | --- | --- |
@@ -263,11 +539,13 @@ dist/plugins/system/
 {"jsonrpc":"2.0","id":"s5","result":{"found":false}}
 ~~~
 
-`set` 会新增或覆盖，`delete` 删除不存在的键也返回 `{"ok":true}`。`keys` 返回该作用域的键名，没数据时为 `{"keys":[]}`。上述请求共占用本次业务调用的 5 次反调额度。完成后仍要用原业务请求的 `id` 返回最终结果。
+上述请求共占用本次业务调用的 5 次[反调额度](#反调宿主)。完成后仍要用原业务请求的 `id` 返回最终结果。
 
 内核用 SQLite 保存数据，自动绑定插件 ID 和调用时的工作区路径，参数里不要传插件 ID、路径或其他额外字段。不同插件互相隔离，同一插件的 `global` 和各个 `workspace` 也相互独立。数据写到**内核主机**的 `~/AplaResearch/Config/state.vscdb`。SSH 下属于远端登录账户，和本机分开。数据库未加密，请勿保存口令、令牌或私钥。插件只通过接口读写，不直接执行 SQL。参见[参数校验](../internal/core/storage.go)、[内核绑定](../internal/core/server.go)与[持久化实现](../internal/state/state.go)。
 
 ## 7. 为目标平台准备插件包
+
+单平台和多平台入口仅适用于 `jsonrpc` 和 `stream`。制作原生主题时可直接查[清单与文件要求](#清单与文件要求)。
 
 ### 单平台包用 entry 和 platform
 
@@ -305,7 +583,7 @@ Windows ARM64 包则要放入实际编译的 `hello.exe`，清单写成下面这
 }
 ~~~
 
-在包根目录保存 `plugin.json`，按清单创建子目录，在 `plugins/hello/` 用对应的 `GOOS`、`GOARCH` 编译 `main.go` 到各自路径。内核检查所有声明的路径格式，按自身平台选择入口。少了当前平台就无法安装。要直接试一个完整的多平台包，用第 5 步的 `system`。
+在包根目录保存 `plugin.json`，按清单创建子目录，在 `plugins/hello/` 用对应的 `GOOS`、`GOARCH` 编译 `main.go` 到各自路径。内核检查所有声明的路径格式，按自身平台选择入口。少了当前平台就无法安装。要直接试一个完整的多平台包，用第 5 步的 `files.zip`。
 
 ### 清单与文件要求
 
@@ -313,25 +591,32 @@ Windows ARM64 包则要放入实际编译的 `hello.exe`，清单写成下面这
 | --- | --- |
 | `id` | 必填，匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`。不能以点结尾或使用 Windows 保留设备名（如 `CON`、`NUL`）。更新时 ID 必须完全一致 |
 | `name` | 必填，去除首尾空白后不能为空 |
-| `entry` 或 `entries` | 二选一。单入口填非空路径，多入口填非空的平台到路径的映射。平台名见第 1 步 |
-| `platform` | 单入口包建议填写目标平台，如 `linux-arm64`。多入口包通过 `entries` 的键声明平台，不能再填这个字段 |
-| `version`、`description` | 可选字符串，供桌面展示。更新不比较版本号 |
-| `protocol` | 省略或空字符串默认 `jsonrpc`，也可明确填 `jsonrpc` 或 `stream` |
+| `entry` 或 `entries` | 可执行插件二选一，主题禁用这两个字段。单入口填非空路径，多入口填非空的平台到路径的映射。平台名见第 1 步 |
+| `platform` | 主题禁用。单入口包建议填写目标平台，如 `linux-arm64`。多入口包通过 `entries` 的键声明平台，不能再填这个字段 |
+| `version` | 新装或更新必填，使用可比较的版本字符串，如 `"1.0.0"`。详见[按版本安装和更新](#按版本安装和更新) |
+| `description` | 可选字符串，在桌面展示插件用途 |
+| `protocol` | 省略或空字符串默认 `jsonrpc`。另可选 `stream`（双向字节流）或 `theme`（工作台配色） |
+| `colors` | 仅限 `theme` 且必填，键和值见[颜色表](#自己改一种颜色) |
 | `sidebar` | 可选，仅限 `jsonrpc`。至少提供一个按钮或设置 `folders: true` |
 
 - 系统保留 `apla.layout`、`apla.settings`、`apla.plugins`、`apla.workspace`、`apla.connection`、`apla.notification` 和 `apla.storage` 七个 ID，校验不区分大小写。
+- 内核按自身平台选中入口后，[检查文件头、架构和可执行入口](../internal/store/native.go)，校验时不启动程序。macOS 使用 Mach-O（通用二进制须包含目标架构），Linux 使用 ELF64，Windows 使用原生 PE32+。脚本、托管程序集、动态库和其他架构的程序不能用作入口。改变扩展名或添加执行权限不能替代编译。文件结构检查不能保证程序可信或依赖齐全。
 - 入口必须是包内普通文件。路径相对于 `plugin.json`，所有平台都用 `/`。不要用绝对路径、反斜杠、冒号、空路径段、`.` 或 `..`。Windows 入口必须以 `.exe` 结尾，文件名应符合 Windows 规则。macOS 和 Linux 的入口要有执行权限，例如在包目录运行 `chmod +x bin/linux-arm64/hello`。
-- 安装会复制整个目录，拒绝符号链接和特殊文件。包目录与内核 `Plugins` 目录不能相同或互相包含。方法在初始化时注册。可查阅[清单校验](../internal/store/store.go)和[入口选择与安装](../internal/store/packages.go)。
+- 安装会复制整个目录，拒绝符号链接和特殊文件。包目录与内核 `Plugins` 目录不能相同或互相包含。JSON-RPC 方法在初始化时注册。可查阅[清单校验](../internal/store/store.go)和[入口选择与安装](../internal/store/packages.go)。
 
 ## 8. 通过 SSH 部署到远端 Linux
 
 ### 连接并确认平台
 
-1. 在桌面「设置 → SSH 服务器」点「＋ 添加服务器」，填主机、端口、用户并选择认证方式，保存后点「连接」。首次连接先和管理员核对主机指纹，确认一致后再信任。
-2. 桌面检测远端系统与架构，校验并按需上传随包的 `apla-core` 到远端账户的 `~/AplaResearch/bin/`，启动内核后同步**这台机器已安装的插件信息**。远端无需事先安装内核。看到「已同步 0 个远端插件的信息」也可能是正常的，表示该账户还没有可列出的插件。
-3. 进入「插件管理」核对「当前内核」中的主机和平台。各台主机独立安装、启用、保存数据。连接不会自动复制本机的插件二进制，也不会沿用本机的启用状态。
+1. 在「设置 → SSH 服务器」添加或编辑服务器。需要同步时，勾选「连接时自动同步本机插件」，保存后连接或重新连接。这个开关针对当前服务器，默认关闭。首次连接先和管理员核对主机指纹，确认一致后再信任。
+2. 桌面检测远端系统与架构，校验并按需上传随包的 `apla-core` 到远端账户的 `~/AplaResearch/bin/`。内核启动后，桌面读取远端插件列表。打开同步开关后，桌面会逐个上传缺失或版本较旧的兼容插件，通知中心会显示本次安装或更新的数量和失败原因。
+3. 在「插件管理」核对主机、平台、版本和启用状态。新装插件沿用本机开关，已有插件保留远端开关。正在运行的插件保留原版，结束任务后可重连更新。单个插件失败不影响其他插件或 SSH 连接。
 
-例如，Apple 芯片 Mac 本机使用 `darwin-arm64`。连接 Linux x86-64 时要用 **`linux-amd64`**，连接 Linux ARM 服务器时要用 **`linux-arm64`**。已有包含对应入口的 `system` 多平台包可直接进入下面的安装步骤。
+同步仅在建立连接时从本机发往服务器。切换到已连接的主机不会重传。版本相同或远端较新时跳过，远端独有的插件会保留。要单独管理服务器上的版本或卸载后避免下次重装，请先关闭该服务器的同步开关。
+
+桌面从本机已安装的插件中提取清单、匹配 Linux 架构的原生入口和[支持的静态资源](../internal/store/export.go)。主题包只传清单。自定义插件若需要其他资源，请使用完整 ZIP 手动安装。缺少对应架构的程序时，请改用包含 Linux 入口的包。同步不复制本机的 Config、Data、Logs、Agent 程序、登录信息或会话历史。使用 AI 对话前，请在服务器上安装并登录 Agent。
+
+例如，Apple 芯片 Mac 本机使用 `darwin-arm64`。连接 Linux x86-64 时要用 **`linux-amd64`**，连接 Linux ARM 服务器时要用 **`linux-arm64`**。已有 `files.zip` 或 `acp.zip` 可直接[选择安装来源](#选择一种安装来源)。
 
 ### 在桌面电脑上为 Linux 构建 hello
 
@@ -372,19 +657,68 @@ $remotePkg
 
 ### 选择一种安装来源
 
-**方式一，远端目录。** 用你平时的文件传输工具把整个包目录传到服务器。例如把包里的两个文件放入远端登录账户的 `~/hello-package/`，确保没有多套一层目录。在**远端 Linux 终端**执行以下命令。
+**ZIP。** 在桌面确认当前内核是这台服务器，点「＋ 安装插件」。选「官方插件」、在「远程 ZIP」填 HTTPS 直链，或在「本机 ZIP」选桌面电脑上的文件。三种方式均由桌面上传给远端内核。上一步编译的 `hello` 若未打成[插件 ZIP](#zip-包要求)，可用下面的目录方式。
+
+**远端目录。** 用你平时的文件传输工具把整个包目录传到服务器。例如把包里的两个文件放入远端登录账户的 `~/hello-package/`，确保没有多套一层目录。在**远端 Linux 终端**执行以下命令。
 
 ~~~sh
 cd ~/hello-package && chmod +x hello && ls -l plugin.json hello && pwd
 ~~~
 
-应看到两个文件，`hello` 的权限有 `x`，末行是服务器上的绝对路径。在桌面确认当前内核仍是这台服务器，点「＋ 安装插件」，「来源」填这个**远端路径**或 `~/hello-package`，也可以浏览远端文件夹点「选择此目录」。若上传的是 `system`，选含 `plugin.json` 和 `bin/` 的目录，检查对应的 `bin/linux-amd64/system` 或 `bin/linux-arm64/system` 有执行权限。
+应看到两个文件，`hello` 的权限有 `x`，末行是服务器上的绝对路径。在桌面点「＋ 安装插件 → 目录 / Git」，填这个**远端路径**或 `~/hello-package`，也可以浏览远端文件夹点「选择此目录」。
 
-**方式二，Git。** 确认远端内核的 `PATH` 能找到 `git`，服务器可匿名访问目标仓库。在「来源」粘贴该仓库实际的 HTTPS 克隆地址。内核会取默认分支最新提交，根目录须直接包含 `plugin.json`、已编译的入口和资源。Unix 入口要把执行位提交到 Git。内核不会编译源码，也不能指定仓库中的子目录。
+**Git。** 确认远端内核的 `PATH` 能找到 `git`，服务器可匿名访问目标仓库。在「目录 / Git」粘贴该仓库实际的 HTTPS 克隆地址。内核会取默认分支最新提交，仓库根目录须直接包含 `plugin.json`。可执行插件还须提供清单指定的程序和所需资源，主题只需清单。Unix 入口要把执行位提交到 Git。内核不会编译源码，也不能指定仓库中的子目录。
 
 Git 地址不能含用户信息、查询或片段，不支持 SSH 地址、交互认证或 HTTP 重定向。拒绝子模块、符号链接和特殊文件。展开后目录及文件总计最多 4096 项，文件总大小最多 256 MiB。参见[仓库读取](../internal/repository/fetch.go)和[导出限制](../internal/repository/export.go)。
 
-**确认成功。** 点「安装」，在远端插件列表启用插件，按第 4 步调用 `hello`。若用 `system`，以 `{}` 调用 `info`，应返回 `"os":"linux"` 及目标 `arch`。再在远端打开文件夹，调用 `hostInfo`，核对 `workspace.path` 是远端目录。若连接阶段就失败，先检查桌面包中是否带有两种 Linux 内核、远端主目录的归属和写入权限、磁盘空间以及 `/bin/sh`、`uname`、`stat`、`sha256sum` 等命令。详见 [SSH 自动部署](../internal/transport/ssh_deploy.go)。
+**确认成功。** 点「安装」，在远端插件列表启用插件。若用 `hello`，按第 4 步调用。若用「文件」或「AI 对话」，打开远端工作目录，从侧栏进入对应功能。若连接阶段就失败，先检查桌面包中是否带有两种 Linux 内核、远端主目录的归属和写入权限、磁盘空间以及 `/bin/sh`、`uname`、`stat`、`sha256sum` 等命令。详见 [SSH 自动部署](../internal/transport/ssh_deploy.go)。
+
+## 用 GitHub Actions 打包和发布
+
+[Build and release 工作流](../.github/workflows/release.yml)从 `go.mod` 读取 Go 版本。想先拿安装包试用，请手动运行工作流。**向官方仓库推送以 `v` 开头的标签会触发公开发布**，不要拿这类标签试包。
+
+| 触发方式 | 验证 `verify` | 打包 `package` | 发布 `release` |
+| --- | --- | --- | --- |
+| Pull Request 或推送到分支 | 是 | 跳过 | 跳过 |
+| Actions 中手动运行（`workflow_dispatch`） | 是 | 上传构建产物 | 跳过 |
+| 在启用了该工作流的其他仓库推送 `v*` 标签 | 是 | 上传构建产物 | 跳过 |
+| 向 `solosw/AplaResearch` 推送 `v*` 标签 | 是 | 上传构建产物 | 校验通过后创建 GitHub Release |
+
+### 先手动打包试用
+
+1. 确认仓库已启用 Actions，默认分支已有该工作流。用有运行权限的账号进入 **Actions → Build and release → Run workflow**，选待验证的分支，再点 **Run workflow**。
+2. 打开本次运行。`verify` 在 Ubuntu 上执行 `go test ./packaging ./plugins/... ./internal/releases`，再构建 Linux 内核和 Windows amd64 桌面。验证通过后，`package` 在 macOS 上构建插件和服务端，用刚打好的 ZIP 测试安装流程，运行插件管理界面的自动化测试，再生成桌面安装包。若失败，查看首个失败步骤的日志，先核对插件清单和入口路径。
+3. 两项通过后，在运行摘要的 **Artifacts** 下载 `AplaResearch`，解压外层下载包。先检查下表中的文件，再在解压目录执行 `shasum -a 256 -c sha256sums`（macOS）或 `sha256sum --check sha256sums`（Linux）。Windows 可用 PowerShell 的 `Get-FileHash .\files.zip -Algorithm SHA256` 计算所选文件的摘要，与 `sha256sums` 中对应行核对。
+4. 按[桌面下载说明](../README.md#如何下载)选择并解压桌面 ZIP。启动应用后，在「本机 ZIP」里直接选内层的 `files.zip` 或 `acp.zip`。手动运行不会改变桌面读取的官方列表。
+
+| 文件 | 包含内容 | 本地构建位置 |
+| --- | --- | --- |
+| `<id>.zip` | 每个插件一份，当前有 `files.zip` 和 `acp.zip`，每份含六个平台入口 | `dist/plugins/` |
+| `plugins.json` | 同一批插件的版本、文件名和 SHA-256 | `dist/plugins/` |
+| `AplaResearch-<系统>-<架构>.zip` | `darwin` 和 `windows` 各有 `amd64`、`arm64` 两种。每包带本机内核和两种 Linux SSH 内核 | `dist/desktop/` |
+| `apla-core-<系统>-<架构>.zip` | 独立服务端，`darwin`、`linux`、`windows` 各有 `amd64`、`arm64` 两种。桌面自动部署的 SSH 目标仍限 Linux | `dist/servers/` |
+| `sha256sums` | 所有 ZIP 和 `plugins.json` 的 SHA-256 | 工作流汇总到 `release/` 后生成 |
+
+### 在本地复核打包命令
+
+在装有 Go、Make 和 Xcode 命令行工具的 Mac 上，从仓库根目录运行工作流使用的打包命令。生成文件会替换 `dist/` 下对应的旧产物。以下命令只在本机打包，不会创建标签或发布。
+
+~~~sh
+make plugins servers
+for arch in amd64 arm64; do
+  make desktop GOOS=darwin GOARCH="$arch"
+  make desktop GOOS=windows GOARCH="$arch"
+done
+~~~
+
+[打包器](../packaging/build.go)的 `app` 生成可直接运行的应用目录，`desktop` 生成指定平台的桌面 ZIP。`core` 只编译一个目标的内核，`servers` 生成六个[独立服务端 ZIP](../packaging/archive.go)。直接用 Go 时可执行 `go run ./packaging servers` 或 `go run ./packaging desktop -goos windows -goarch amd64`。macOS 应用使用本地临时签名（`codesign --sign -`），工作流未配置 Apple 公证或 Windows 代码签名。
+
+### 由维护者发布正式版
+
+1. 在准备发布的提交中提高有改动的插件清单版本。Git 标签标识整次发布，桌面检查更新比较的是各插件的 `version`。只换标签不会触发同版插件更新。先手动验证该提交的产物和摘要。
+2. 确认远端指向 `solosw/AplaResearch`、待发布提交无误且标签名未使用，再创建并推送一个 `v` 开头的版本标签。工作流匹配 `v*`，即使标签带 `-rc` 也会进入发布任务，当前命令没有设置 `--prerelease` 或 `--draft`。
+3. 在 Actions 检查三个任务。前两项成功后，只有官方仓库的标签推送才会启动 `release`。这个任务申请 `contents: write`，用 GitHub 提供的令牌下载本次产物，执行 `sha256sum --check sha256sums`，随后用 `gh release create` 验证远端标签、自动生成说明并上传所有 ZIP、`plugins.json` 和 `sha256sums`。发布权限不足或同名 Release 已存在时，检查该任务日志。
+4. 打开 [Releases](https://github.com/solosw/AplaResearch/releases) 核对 Assets。确认目标版本已成为 Latest，且 [官方索引](https://github.com/solosw/AplaResearch/releases/latest/download/plugins.json) 中每项的 `asset` 都与附件名一致。回到桌面刷新「官方插件」，用已装旧版的内核点「检查更新」，核对显示的目标版本。客户端只读取最新 Release，不会回查更早版本的附件。
 
 ## JSON-RPC 请求与错误
 
@@ -400,17 +734,17 @@ Git 地址不能含用户信息、查询或片段，不支持 SSH 地址、交�
 {"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"name 必须是非空字符串"}}
 ~~~
 
-常用错误码有 `-32700`（JSON 解析失败）、`-32600`（请求无效）、`-32601`（找不到方法）、`-32602`（参数无效）。`system` 用 `-32000` 报告宿主调用失败。内核默认给整个 RPC 进程 **10 秒**，包含初始化、反调和退出。桌面与内核的普通请求读写时限为 **15 秒**。详见[内核 RPC 实现](../internal/rpc/call.go)。
+常用错误码有 `-32700`（JSON 解析失败）、`-32600`（请求无效）、`-32601`（找不到方法）、`-32602`（参数无效）。内核默认给整个 RPC 进程 **10 秒**，包含初始化、反调和退出。桌面与内核的普通请求读写时限为 **15 秒**。详见[内核 RPC 实现](../internal/rpc/call.go)。
 
 ## 反调宿主
 
-只有已启用的 JSON-RPC 插件在处理注册方法时能反调宿主。初始化阶段和 `stream` 均不支持。每次外层调用最多反调 **16 次**，桌面方法和第 6 步的存储方法合并计数。
+宿主支持[查询桌面信息和发送通知](#桌面方法)、[存取插件数据](#在自己的插件中调用存储接口)、[管理目录操作和子项](#目录操作与多级子项)以及[注册界面和读取插件设置](internal-plugins.md)。只有已启用的 JSON-RPC 插件在处理自己注册的业务方法时才能反调。初始化阶段和 `stream` 均不支持。每次外层调用最多反调 **16 次**，各类方法合并计数。
 
-插件向 stdout 发一行请求，用自己的字符串或数字 `id`。从 stdin 读取同 ID 的响应，核对 `result` 或 `error`，最后再用外层请求的 ID 返回结果。下面展示 `system` 插件处理 `hostInfo` 时的完整对话。奇数行是插件接收的消息，偶数行是插件发出的消息，路径和布局仅为示例。
+插件向 stdout 发一行请求，用自己的字符串或数字 `id`。从 stdin 读取同 ID 的响应，核对 `result` 或 `error`，最后再用外层请求的 ID 返回结果。下面假设插件声明了 `hostInfo`，用它演示两次反调。奇数行是插件接收的消息，偶数行是插件发出的消息，路径和布局仅为示例。
 
 ~~~jsonl
 {"jsonrpc":"2.0","id":1,"method":"plugin.initialize","params":{}}
-{"jsonrpc":"2.0","id":1,"result":{"methods":["info","sidebar.items","sidebar.activate","hostInfo","storageDemo"]}}
+{"jsonrpc":"2.0","id":1,"result":{"methods":["hostInfo"]}}
 {"jsonrpc":"2.0","id":2,"method":"hostInfo","params":{}}
 {"jsonrpc":"2.0","id":"ws-1","method":"apla.workspace.current","params":{}}
 {"jsonrpc":"2.0","id":"ws-1","result":{"path":"/work/project"}}
@@ -419,24 +753,29 @@ Git 地址不能含用户信息、查询或片段，不支持 SSH 地址、交�
 {"jsonrpc":"2.0","id":2,"result":{"workspace":{"path":"/work/project"},"layout":{"leftVisible":true,"centerVisible":true,"rightVisible":true,"leftWidth":240,"rightWidth":300,"pairRatio":0.5}}}
 ~~~
 
-除第 6 步的四个存储方法外，「插件管理 → 系统内置 · 公开方法」还列出以下六个由桌面处理的接口。前五个方法无参数，用 `{}` 即可。切换工作区后，`apla.workspace.current` 仍返回发起调用时的目录。连接状态和外部插件列表来自原连接，布局和设置来自本机桌面。详见[桌面方法实现](../pages/host.go)。
+### 桌面方法
 
-| 方法 | `params` | `result` 示例 |
-| --- | --- | --- |
-| `apla.workspace.current` | `{}` | `{"path":"/work/project"}`，无目录时为 `{"path":""}` |
-| `apla.layout.get` | `{}` | `{"leftVisible":true,"centerVisible":true,"rightVisible":true,"leftWidth":240,"rightWidth":300,"pairRatio":0.5}` |
-| `apla.settings.get` | `{}` | `{"mute":false,"startOnDesktop":false}` |
-| `apla.plugins.list` | `{}` | `{"plugins":[{"id":"apla.workspace","name":"工作区","version":"","enabled":true,"methods":["apla.workspace.current"]},{"id":"hello","name":"问好","version":"1.0.0","enabled":true}]}`（节选） |
-| `apla.connection.status` | `{}` | `{"connected":true,"remote":true}`，`remote` 表示使用 SSH 内核 |
-| `apla.notification.show` | `{"message":"处理完成"}` | `{"ok":true}` |
+前五项查询都可传 `{}` 或 `[]`，也可省略 `params`。切换工作区后，已有调用仍绑定原来的目录和内核。布局和偏好取自本机桌面窗口。详见[桌面方法实现](../pages/host.go)。
 
-- 布局宽度以 dp 为单位，`pairRatio` 表示隐藏中栏时左栏所占的比例。宽度和比例为零时使用默认值。
-- 系统插件的 `version` 为空字符串，`enabled` 为 `true`，`methods` 给出完整公开方法名。外部插件条目省略 `methods`。
-- 通知只接受一个 `message` 字段，长度 1–500 个字符，不能全为空白，参数编码后不超过 8192 字节。通知中心会标明来源插件 ID。
+| 方法 | 用途 | `params` 示例 | 成功时的 `result` 示例 |
+| --- | --- | --- | --- |
+| `apla.workspace.current` | 获取本次调用所属的工作区绝对路径 | `{}` | `{"path":"/work/project"}`，无目录时返回 `{"path":""}` |
+| `apla.layout.get` | 查询工作台左、中、右栏的可见性和宽度设置 | `{}` | `{"leftVisible":true,"centerVisible":true,"rightVisible":true,"leftWidth":240,"rightWidth":300,"pairRatio":0.5}` |
+| `apla.settings.get` | 读取通知与启动偏好 | `{}` | `{"mute":false,"startOnDesktop":false}` |
+| `apla.plugins.list` | 查询内置服务及当前调用所在内核的外部插件，包括停用的插件 | `{}` | `{"plugins":[{"id":"apla.workspace","name":"工作区","version":"","enabled":true,"methods":["apla.workspace.current","apla.workspace.registerAction","apla.workspace.registerItem","apla.workspace.unregister","apla.workspace.clear","apla.workspace.refreshItems"]},{"id":"hello","name":"问好","version":"1.0.0","enabled":true}]}`（节选） |
+| `apla.connection.status` | 判断调用来自本机还是 SSH 内核 | `{}` | `{"connected":true,"remote":true}`。成功时 `connected` 为真，`remote` 仅在 SSH 连接下为真 |
+| `apla.notification.show` | 向通知中心发送一条带来源插件 ID 的消息 | `{"message":"处理完成"}` | `{"ok":true}` |
+
+- `leftWidth` 和 `rightWidth` 的单位是 dp。`pairRatio` 表示隐藏中栏时左栏所占的比例。宽度和比例为零时使用默认值。
+- `mute` 为真时关闭弹出提示，消息仍记入通知中心。`startOnDesktop` 为真时启动后打开桌面文件夹，为假时恢复上次工作区。
+- 内置服务的 `version` 为空字符串，`enabled` 为真，`methods` 列出可反调的方法全名。外部插件条目省略 `methods`，其业务方法通过 `plugin.initialize` 声明。
+- 通知只接受一个 `message` 字段。消息长度为 1–500 个字符，不能全为空白，显示时去掉首尾空白。整个参数对象用 UTF-8 编码后不能超过 8192 字节。
+
+反调失败时先检查同一 `id` 的 `error.code` 和 `error.message`。例如，传入标量参数会收到 `-32602`，宿主拒绝额外字段或存储作用域无效时会收到 `-32000`。插件仍需使用原业务请求的 ID 回复调用方。详见[反调校验与错误处理](../internal/rpc/call.go)。
 
 ## 侧栏按钮与文件夹子项
 
-在 `plugin.json` 顶层加入 `sidebar`。这是 [system 清单](../plugins/system/plugin.json)中对应的部分，可以只提供按钮、只提供文件夹子项或同时提供两者。
+在 `plugin.json` 顶层加入 `sidebar`。可以只提供按钮、只提供文件夹子项或同时提供两者。
 
 ~~~json
 {
@@ -447,7 +786,7 @@ Git 地址不能含用户信息、查询或片段，不支持 SSH 地址、交�
 }
 ~~~
 
-启用插件后才显示入口。插件在 `methods` 中注册 `sidebar.activate`，启用 `folders` 时还要注册 `sidebar.items`。
+启用插件后才显示入口。顶部按钮和直接返回的平铺子项都需要在 `methods` 中声明 `sidebar.activate`，启用 `folders` 时还要声明 `sidebar.items`。下表举例说明平铺方式。要分组，请看[目录操作与多级子项](#目录操作与多级子项)。
 
 每个插件最多有 16 个顶部按钮。按钮 `id` 在插件内唯一，匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`，最多 64 字节。`title` 去除首尾空白后为 1–64 个字符，不能含控制字符、U+2028 或 U+2029。
 
@@ -461,12 +800,101 @@ Git 地址不能含用户信息、查询或片段，不支持 SSH 地址、交�
 
 [桌面侧栏](../pages/sidebar_events.go)按需查询并缓存子项。同一工作区同时只执行一个 `sidebar.activate`，运行中重复点击不会重发。「返回工作区」只隐藏内容，再点原入口会恢复显示。执行完后可点「工作区」标题旁的刷新按钮，清除当前工作区的结果并重新查询子项。
 
+## 目录操作与多级子项
+
+左栏里的工作目录对应内核主机上的真实文件夹。下面添加的菜单项和分组由插件维护，创建和移除这些入口都不会改动磁盘文件。
+
+| 想让用户做什么 | 调用哪个宿主方法 | `params` 示例 |
+| --- | --- | --- |
+| 在目录旁的「…」里执行命令 | `apla.workspace.registerAction` | `{"id":"check","title":"检查目录","method":"sidebar.activate"}` |
+| 在目录下增加分组 | `apla.workspace.registerItem` | `{"id":"workspaceInfo","title":"工作区信息"}` |
+| 把可点击的子项放进分组 | `apla.workspace.registerItem` | `{"id":"path","title":"工作区路径","parent":"workspaceInfo","method":"sidebar.activate"}` |
+| 删除某个操作、子项或整棵分组 | `apla.workspace.unregister` | `{"id":"workspaceInfo"}` |
+| 刷新本插件在当前工作区的 `sidebar.items` 列表 | `apla.workspace.refreshItems` | `{}`，需要在清单声明 `sidebar.folders: true`。数据变化后调用，勿在 `sidebar.items` 内调用 |
+| 清空本插件在本目录注册的操作和子项 | `apla.workspace.clear` | `{}` |
+
+### 何时注册
+
+必须先打开工作目录。普通业务方法可以直接注册。想在用户首次展开目录时自动注册，就在清单中写 `"sidebar":{"folders":true}`，在 `plugin.initialize` 的 `methods` 里声明 `sidebar.items` 和点击后要调用的方法，再在 `sidebar.items` 中完成注册。折叠再展开会使用缓存，点刷新才会重新查询。
+
+下面模拟一个只提供「检查目录」和「工作区信息 → 工作区路径」的插件。收到 `sidebar.items` 后，插件向宿主逐行发送以下请求。**每发一行就等待并检查对应回包**，全部成功后再回复 `sidebar.items`。不要把这些行粘进「请求参数」。
+
+~~~jsonl
+{"jsonrpc":"2.0","id":"folder-check","method":"apla.workspace.registerAction","params":{"id":"check","title":"检查目录","method":"sidebar.activate"}}
+{"jsonrpc":"2.0","id":"folder-workspaceInfo","method":"apla.workspace.registerItem","params":{"id":"workspaceInfo","title":"工作区信息"}}
+{"jsonrpc":"2.0","id":"folder-path","method":"apla.workspace.registerItem","params":{"id":"path","title":"工作区路径","parent":"workspaceInfo","method":"sidebar.activate"}}
+~~~
+
+第一条成功回包是 `{"jsonrpc":"2.0","id":"folder-check","result":{"ok":true}}`。外层 `id` 用来配对消息，`params.id` 才是之后更新或删除入口时用的标识。如果原始 `sidebar.items` 请求的 ID 为 `2`，最后回复 `{"jsonrpc":"2.0","id":2,"result":{"items":[]}}`。这里的 `items` 只放其他需要平铺的子项，重复放入已经注册的子项会显示两次。
+
+### 如何响应点击
+
+点「检查目录」会调用该插件注册时指定的方法，`kind` 为 `action`。点「工作区路径」时 `kind` 为 `item`。下面两行是后者的一次请求与应答，第一行由内核发送，第二行由插件返回。
+
+~~~jsonl
+{"jsonrpc":"2.0","id":2,"method":"sidebar.activate","params":{"kind":"item","id":"path","folder":"/work/project"}}
+{"jsonrpc":"2.0","id":2,"result":{"title":"工作区路径","text":"/work/project"}}
+~~~
+
+桌面会先切到用户点击的目录。`folder` 是该目录在内核主机上的绝对路径。读取目录时应使用内核传入的 `APLA_WORKSPACE`，先确认它已设置且和 `folder` 一致。结果的 `title` 和 `text` 显示在中栏。若只需更新界面，可返回空对象 `{}`，不留结果面板。
+
+- 只有标题的分组在有子项时可点标题展开或折叠。分组同时有 `method` 时，点箭头展开，点标题执行方法。展开和折叠由桌面处理，不触发额外调用。
+- 同一目录一次只执行一个点击操作。点「返回工作区」会隐藏结果，随后重开刚才的子项会恢复已有结果。已结束的目录命令可再次执行，例如重新统计子项数量。
+
+### 给工作区子项添加操作
+
+用户点子项标题时打开内容，点右侧的「…」时展开操作菜单。比如一个笔记插件可以在 `sidebar.items` 的 `result` 中返回以下内容。
+
+~~~json
+{
+  "items": [{
+    "id": "note-7",
+    "title": "发布计划",
+    "actions": [
+      {"id": "pin", "title": "置顶"},
+      {"id": "rename", "title": "重命名", "input": "发布计划"},
+      {"id": "delete", "title": "删除", "confirm": "确认删除这篇笔记及其内容？"}
+    ]
+  }]
+}
+~~~
+
+也可以把同一组 `actions` 放在 `apla.workspace.registerItem` 的参数里，此时须提供处理点击的 `method`。一个子项最多有 16 个操作。各操作的 `id` 和 `title` 遵循下文的标识和标题规则，同一子项下分别不能重复。
+
+| 操作声明 | 用户看到什么 | 插件收到什么 |
+| --- | --- | --- |
+| 仅有 `id` 和 `title` | 点击后直接执行 | `action` 为所点操作的 ID |
+| 带 `input` | 单行输入框，初值可为空字符串 | 确认后多一个 `value` 字符串，插件负责校验内容 |
+| 带 `confirm` | 显示非空确认提示，必须点「确认」 | 取消时不会发送请求 |
+
+`input` 和 `confirm` 可一起使用，均为最多 512 个字符的单行文本。平铺子项调用 `sidebar.activate`，注册子项调用其 `method`。以下两行展示用户把「发布计划」改为「六月计划」时的一次往返。
+
+~~~jsonl
+{"jsonrpc":"2.0","id":2,"method":"sidebar.activate","params":{"kind":"item","id":"note-7","folder":"/work/project","action":"rename","value":"六月计划"}}
+{"jsonrpc":"2.0","id":2,"result":{"title":"笔记","text":"已重命名"}}
+~~~
+
+普通点击没有 `action`。执行操作前，请核对 `folder` 和 `APLA_WORKSPACE`，并确认记录属于这个目录。插件保存修改后再返回成功。宿主会显示通知并刷新该插件在该目录的平铺列表。注册的子项由插件重新注册或注销。使用 [ACP 的实现](../plugins/acp/history.go)可以看到如何保存置顶状态、修改标题和删除记录。
+
+### 更新、移动与删除
+
+1. 同一个插件在同一个目录内使用稳定的 `id`。要把「工作区路径」改名并移到顶层，再调 `apla.workspace.registerItem`，传 `{"id":"path","title":"项目路径","method":"sidebar.activate"}`。请传完整字段，省略 `parent` 表示放到目录下第一层，省略 `method` 表示没有点击方法。移动分组会带上后代，并保留展开状态。
+2. 先注册父项，再把其 ID 写到子项的 `parent`。可以继续嵌套。父项只能是本插件在同一目录注册的子项，不能选操作、自身或自己的后代。操作和子项不能共用同一 ID。要改变类型，先注销再注册。
+3. `unregister` 只收 `id`，移除指定项及其全部后代。重复删除不存在的 ID 也成功。`clear` 传空对象，仅清空本插件在该目录的注册。二者都不清理其他插件、其他目录、清单按钮或 `sidebar.items` 平铺列表。刷新时，如要移除过期注册，请显式注销它们。
+
+**参数与生命周期**
+
+- 每个请求的 `params` 为不超过 128 KiB 的 UTF-8 JSON 对象。注册操作必填 `id`、`title`、`method`。注册子项必填 `id`、`title`，可选 `parent`、`method` 和 `actions`。除 `actions` 数组外，各字段均为字符串。宿主从调用中确定插件、主机和工作目录，不接受额外的 `owner`、`folder` 等字段。
+- `id`、`parent` 和业务方法名须匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`。`method` 必须由本插件在初始化时声明，不能是 `plugin.initialize` 或以 `apla.`、`rpc.` 开头。`title` 长度为 1–64 个字符，不能全是空白，也不能含控制字符、U+2028 或 U+2029。
+- 一个插件在一个目录内最多同时保留 64 个操作和子项，分组也计数。单次业务调用最多反调宿主 16 次，含查询、注册和注销。各请求逐条生效，失败时可用原 ID 重试。可以先用 `apla.plugins.list` 确认宿主支持目录注册，再注册一个操作、一个分组、两个子项，共 5 次反调。
+- 同一路径在不同主机上分别管理。切换目录会保留各自的入口。关闭目录、断开连接、停用或更新插件后需要重新注册。实现见[注册与清理](../pages/folder_registry.go)、[目录树显示](../pages/folder_tree.go)和[点击与回包](../pages/sidebar_events.go)。
+
 ## 双向字节流
 
 **流由 Go 宿主发起，普通插件控制台不能直接调用流。** 只有宿主已有配套调用方时，才适合选择 `stream` 做长连接或自定义二进制通信。插件管理支持安装和启停，流插件不注册方法或侧栏。
 
 ~~~json
-{"id":"reader","name":"数据读取器","entry":"reader","platform":"linux-amd64","protocol":"stream"}
+{"id":"reader","name":"数据读取器","version":"1.0.0","entry":"reader","platform":"linux-amd64","protocol":"stream"}
 ~~~
 
 每次打开流都会启动独立进程。插件直接读取 stdin、写 stdout，双方约定消息边界、编码和超时。字节流支持零字节、换行和非 UTF-8 数据，不提供数据报边界或半关闭。诊断仍写 stderr。插件无需处理桌面与内核之间的握手或 Yamux 帧。
@@ -505,9 +933,12 @@ RPC 和流绑定提交时的内核和工作区。插件进程不继承宿主环�
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 安装失败或入口无法启动 | 选择的目录根部是否有 `plugin.json`，`entry` 或 `entries` 选中的文件路径、执行位和目标架构是否匹配 |
+| 原生主题未出现或暂时恢复默认 | 确认提供主题的主机仍在线、主题已启用，检查 `protocol` 和 `colors`。在插件详情中重新应用 |
+| 没有目录操作或分组 | 打开并展开工作目录，确认插件已启用，刷新工作区子项。自行开发时检查 `apla.plugins.list` 和注册回包 |
+| 程序安装失败或入口无法启动 | 确认所选目录根部有 `plugin.json`，核对 `entry` 或 `entries` 选中的文件、执行位和[原生格式](#清单与文件要求)。旧脚本包需要重新编译服务端并升版 |
+| 提示同版或低版 | 核对已装版本和新包根目录 `plugin.json` 的 `version`。重新发布时提高版本号，并检查实际选中的 ZIP、目录或 Git 默认分支 |
 | 连接后找不到本机插件 | 在远端单独安装、启用。确认主机和登录用户，点「重新扫描」 |
-| 存储失败或读不到上次的值 | 检查 `scope`、`key`、值大小、当前插件与主机。用 `hostInfo` 核对工作区，区分 `found:false` 和 `value:null` |
+| 存储失败或读不到上次的值 | 检查 `scope`、`key`、值大小、当前插件与主机。用 `apla.workspace.current` 核对工作区，区分 `found:false` 和 `value:null` |
 | 读取方法失败、EOF 或超时 | 查看内核主机日志。确认 stdout 只有单行协议消息，响应后及时刷新，收到 EOF 后退出 |
 | 方法未注册或侧栏没有更新 | 检查 `methods` 拼写，确认新包已更新并启用，再读取方法或刷新侧栏 |
 | 反调失败或一直等待 | 检查调用阶段、方法名、回包 ID 和 16 次上限。直接运行 `hostInfo` 时需提供两条宿主响应 |

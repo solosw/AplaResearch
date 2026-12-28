@@ -136,7 +136,7 @@ func TestUnboundSessionEntry(t *testing.T) {
 func TestWorkspacePage(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	p := Workspace()
-	if p.ID != "apla.workspace" || p.Title != "工作区" || p.Draw == nil || p.Side == nil {
+	if p.ID != "apla.workspace" || p.Title != "工作区" || p.Draw == nil || p.Side != nil {
 		t.Fatal("incomplete workspace plugin")
 	}
 	d := &Desktop{Theme: material.NewTheme(), endpoint: "本机", root: "/tmp/AplaResearch", buttons: make(map[string]*widget.Clickable), invalidate: func() {}}
@@ -155,14 +155,11 @@ func TestWorkspacePage(t *testing.T) {
 		if name := d.workspaceName(); name != tc.name {
 			t.Fatalf("workspace name %q", name)
 		}
-		for _, pane := range []struct {
-			draw  func(C, *Desktop) D
-			width int
-		}{{p.Draw, 376}, {p.Side, 266}} {
+		for _, width := range []int{376, 266} {
 			ops.Reset()
-			size := image.Pt(pane.width, 440)
+			size := image.Pt(width, 440)
 			g := layout.Context{Ops: &ops, Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(size)}
-			if dims := pane.draw(g, d); dims.Size != size {
+			if dims := p.Draw(g, d); dims.Size != size {
 				t.Fatalf("workspace pane size %v want %v", dims.Size, size)
 			}
 		}

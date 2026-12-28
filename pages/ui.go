@@ -17,18 +17,6 @@ type C = layout.Context
 type D = layout.Dimensions
 type W = layout.Widget
 
-var (
-	bg    = rgb(0xf0efed)
-	white = rgb(0xffffff)
-	ink   = rgb(0x25272b)
-	quiet = rgb(0x606572)
-	teal  = rgb(0x24675c)
-	mint  = rgb(0xe3eeea)
-	line  = rgb(0xe3e4e7)
-	paper = rgb(0xf6f7f8)
-	rust  = rgb(0xa9422b)
-)
-
 func rgb(v uint32) color.NRGBA {
 	return color.NRGBA{R: byte(v >> 16), G: byte(v >> 8), B: byte(v), A: 255}
 }
@@ -51,9 +39,9 @@ func row(gap unit.Dp, children ...layout.FlexChild) W {
 }
 func fixed(w W) layout.FlexChild { return layout.Rigid(w) }
 func grow(w W) layout.FlexChild  { return layout.Flexed(1, w) }
-func rule(g C) D {
+func (d *Desktop) rule(g C) D {
 	g.Constraints.Min = image.Pt(g.Constraints.Max.X, 1)
-	fill(g, line, 0)
+	fill(g, d.colors.Border, 0)
 	return D{Size: g.Constraints.Min}
 }
 func (d *Desktop) label(s string, size unit.Sp, c color.NRGBA, bold bool) W {
@@ -63,11 +51,12 @@ func (d *Desktop) label(s string, size unit.Sp, c color.NRGBA, bold bool) W {
 		if bold {
 			l.Font.Weight = font.Bold
 		}
+		l.Font = d.textFont(l.Font)
 		return l.Layout(g)
 	}
 }
-func (d *Desktop) title(s string) W { return d.label(s, 18, ink, true) }
-func (d *Desktop) sub(s string) W   { return d.label(s, 13, quiet, false) }
+func (d *Desktop) title(s string) W { return d.label(s, 18, d.colors.Text, true) }
+func (d *Desktop) sub(s string) W   { return d.label(s, 13, d.colors.Muted, false) }
 
 func (d *Desktop) button(id string) *widget.Clickable {
 	b := d.buttons[id]
@@ -89,25 +78,37 @@ func (d *Desktop) action(id, label string, primary, enabled bool, fn func()) W {
 			d.invalidate()
 		}
 		style := material.Button(d.Theme, b, label)
+		style.Font = d.textFont(style.Font)
 		style.TextSize = 13
 		style.Inset = layout.Inset{Top: 7, Bottom: 7, Left: 11, Right: 11}
 		style.CornerRadius = 7
-		if !primary {
-			style.Color = ink
-			style.Background = rgb(0xedeef0)
+		if primary {
+			style.Color = d.color("button.foreground", style.Color)
+			style.Background = d.color("button.background", style.Background)
+			if b.Hovered() && enabled {
+				style.Background = d.color("button.hoverBackground", style.Background)
+			}
+		} else {
+			style.Color = d.color("button.secondaryForeground", d.colors.Text)
+			style.Background = d.color("button.secondaryBackground", d.colors.shade(0xedeef0, d.colors.Selection))
+			if b.Hovered() && enabled {
+				style.Background = d.color("button.secondaryHoverBackground", style.Background)
+			}
 		}
 		return style.Layout(g)
 	}
 }
 func (d *Desktop) field(e *widget.Editor, hint string) W {
 	return func(g C) D {
-		edge := line
+		edge := d.color("input.border", d.colors.Border)
 		if g.Focused(e) {
-			edge = teal
+			edge = d.color("focusBorder", d.colors.Accent)
 		}
 		editor := material.Editor(d.Theme, e, hint)
-		editor.Color = ink
-		editor.HintColor = quiet
-		return box(edge, 8, inset(1, 1, box(white, 7, inset(10, 8, editor.Layout))))(g)
+		editor.Font = d.textFont(editor.Font)
+		editor.Color = d.color("input.foreground", d.colors.Text)
+		editor.HintColor = d.color("input.placeholderForeground", d.colors.Muted)
+		bg := d.color("input.background", d.colors.Surface)
+		return box(edge, 8, inset(1, 1, box(bg, 7, inset(10, 8, editor.Layout))))(g)
 	}
 }

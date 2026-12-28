@@ -1,0 +1,21 @@
+{
+  "id": "acp",
+  "name": "AI 对话",
+  "version": "1.9.0",
+  "description": "在工作区新建、查看和继续 ACP 对话，支持多面板和独立窗口。",
+  "settingsPage": true,
+  "usage": "在内核所在电脑安装并登录 Agent，再在设置中填写程序和参数。\n打开工作区的「…」菜单，点「新建对话」，自动连接可用的 Agent。点选模式即可切换。选择模型后点「确认」。点「…」调推理强度，点圆环查看上下文占用。\n从输入框的工具菜单配置常驻提示词、命令、MCP 或选择 Skill。用 / 调用命令，用 @ 引用文件。每轮结束后可查看文件变更。\n按 Enter 发送，按 Shift + Enter 换行。输入框下方可单独开关「免审批」，仅本次连接有效。仅对可信 Agent 开启，子代理和危险命令也会自动获准。\n用左上角的位置菜单在右侧、底部或中间新建对话，各页可选不同 Agent。\n点工作区中的对话标题继续会话，点时钟查看完整历史。",
+  "usageEn": "Install and sign in to the Agent on the core host, then set its command and arguments in Settings.\nChoose New chat from the workspace menu, and the first available Agent connects automatically. Click a mode to switch immediately. Select a model and click Confirm. Use … to adjust reasoning and the ring to check context usage.\nUse the composer menu for prompts, MCP and Skills. Type / for commands or @ for files. Review changes after a turn.\nPress Enter to send or Shift + Enter for a new line. The separate switch below the composer can auto-approve tool requests for this connection, including subagents and dangerous commands. Enable it only for trusted agents.\nUse the top-left menu to open chats on the right, at the bottom or in a center tab. Each can use a different Agent.\nClick a conversation in the workspace to resume it, or click the clock to browse history.",
+  "entries": {
+    "darwin-amd64": "bin/darwin-amd64/acp",
+    "darwin-arm64": "bin/darwin-arm64/acp",
+    "linux-amd64": "bin/linux-amd64/acp",
+    "linux-arm64": "bin/linux-arm64/acp",
+    "windows-amd64": "bin/windows-amd64/acp.exe",
+    "windows-arm64": "bin/windows-arm64/acp.exe"
+  },
+  "sidebar": {
+    "folders": true,
+    "buttons": [{"id": "chat", "title": "AI 对话"}]
+  }
+}

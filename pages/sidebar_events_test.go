@@ -102,6 +102,11 @@ func TestSidebarBackgroundSessions(t *testing.T) {
 	if len(items) != 2 || items[0].Title != path || len(d.sessionItems(c)) != 2 || d.sessionItems(c)[0].Title != second || len(d.sessionItems(b)) != 0 {
 		t.Fatal("folder results crossed sessions")
 	}
+	d.activateSessionItem(c, items[0])
+	d.activateSessionItem(a, a.events.buttons[0])
+	if d.active != b || d.sidebarRunning(a) || d.sidebarRunning(c) {
+		t.Fatal("a mismatched or empty folder stole focus")
+	}
 	d.activateSessionItem(a, items[0])
 	if d.active != a || !d.sidebarRunning(a) {
 		t.Fatal("background item did not focus and activate its workspace")
@@ -150,7 +155,7 @@ func TestSidebarBackgroundSessions(t *testing.T) {
 	}
 	snap.Plugins[0].Enabled = true
 	d.syncSidebar(snap)
-	queue <- sidebarReply{source: stale, plugin: "sessions", folder: path, items: []link.SidebarButton{{ID: "old", Title: "old"}}}
+	queue <- sidebarReply{source: stale, plugin: "sessions", folder: path, items: []sidebarListItem{{ID: "old", Title: "old"}}}
 	d.processSidebar()
 	if len(d.events.folders[path]) != 0 {
 		t.Fatal("a disabled provider's late reply returned after enabling it again")

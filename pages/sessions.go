@@ -3,6 +3,7 @@ package pages
 import (
 	"context"
 	"encoding/json"
+	"image"
 	"net"
 	"reflect"
 	"slices"
@@ -19,6 +20,7 @@ type desktopEndpoint struct {
 	name              string
 	client            *link.Client
 	snapshot          *link.Snapshot
+	themes            []themeChoice
 	selected, pending *workspaceSession
 }
 
@@ -28,6 +30,9 @@ type workspaceSession struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	events         sidebarState
+	folders        folderRegistry
+	ui             []*uiEntry
+	uiSources      atomic.Pointer[uiSources]
 	sidebarSynced  bool
 	*consoleState
 	workspacePage, pluginsPage Page
@@ -58,7 +63,8 @@ func newConsole() *consoleState {
 type sessionKey struct{}
 
 func (w *workspaceSession) bind(ctx context.Context) context.Context {
-	return context.WithValue(link.WithWorkspace(ctx, w.path), sessionKey{}, w)
+	ctx = context.WithValue(link.WithWorkspace(ctx, w.path), sessionKey{}, w)
+	return context.WithValue(ctx, uiSourceKey{}, w.uiSources.Load())
 }
 
 func sessionFromContext(ctx context.Context) *workspaceSession {
@@ -218,6 +224,10 @@ func (d *Desktop) closeSession(w *workspaceSession) {
 	if w == nil || w.path == "" || w.ctx.Err() != nil || d.busy {
 		return
 	}
+	if w.hasPendingFiles("") {
+		d.notify(d.tr("请先等待文件操作完成，并保存或关闭修改过的文件。", "Wait for file operations to finish and save or close modified files."), true)
+		return
+	}
 	d.beginChange(w, true)
 	d.startManagement(w, link.Request{Op: "workspace.close", Path: w.path}, false)
 }
@@ -236,6 +246,9 @@ func (d *Desktop) addSession(e *desktopEndpoint, path string) *workspaceSession 
 func (d *Desktop) removeSession(w *workspaceSession) {
 	d.stopSessionSidebar(w)
 	w.cancel()
+	for _, entry := range w.ui {
+		entry.page.close()
+	}
 	d.sessions = slices.DeleteFunc(d.sessions, func(item *workspaceSession) bool { return item == w })
 }
 
@@ -248,6 +261,15 @@ func (d *Desktop) display(e *desktopEndpoint, w *workspaceSession) {
 		d.clearPicker()
 		d.pluginModal = nil
 		if d.active != nil {
+			for _, entry := range d.active.ui {
+				entry.selected = entry.key == d.tool || entry.key == d.rightPanel || entry.key == d.bottomPanel
+				if page := entry.page; page != nil {
+					if page.visible {
+						page.view.show("", image.Rectangle{})
+					}
+					page.drawn, page.visible = false, false
+				}
+			}
 			d.active.events = d.events
 		}
 		d.events = sidebarState{}
@@ -278,6 +300,7 @@ func (d *Desktop) display(e *desktopEndpoint, w *workspaceSession) {
 		d.clientMu.Lock()
 		d.client, d.active = client, w
 		d.clientMu.Unlock()
+		d.switchUI()
 	}
 	d.disconnected = w == nil
 	if w == nil {
@@ -301,8 +324,9 @@ func (d *Desktop) updateSnapshot(e *desktopEndpoint, snapshot *link.Snapshot, r 
 	previous := e.snapshot
 	initial := previous == nil || r.connecting
 	e.snapshot = &s
+	e.themes = snapshotThemes(e.name, &s)
 	if s.OpenWorkspaces == nil {
-		s.Warning = "旧版内核仅支持一个工作区，请升级内核以同时打开多个文件夹。" + s.Warning
+		s.Warning = d.tr("旧版内核仅支持一个工作区，请升级内核以同时打开多个文件夹。", "Upgrade the core to open more than one folder. ") + s.Warning
 	}
 	var plugins []link.Plugin
 	if previous != nil {
@@ -346,6 +370,7 @@ func (d *Desktop) updateSnapshot(e *desktopEndpoint, snapshot *link.Snapshot, r 
 		}
 		w.syncPlugins(plugins, &s, changed)
 		if refresh || !w.sidebarSynced {
+			d.syncSessionUI(w, &s, changed)
 			d.syncSessionSidebar(w, &s)
 			w.sidebarSynced = true
 		}
@@ -423,9 +448,9 @@ func (d *Desktop) checkConnections() {
 		case <-e.client.Done():
 			d.detach(e)
 			if len(d.endpoints) == 0 {
-				d.warning = "内核已断开，可前往设置中的 SSH 服务器重新连接。"
+				d.warning = d.tr("内核已断开，可前往设置中的 SSH 服务器重新连接。", "Core disconnected. Reconnect in Settings → SSH servers.")
 			}
-			d.notify(e.name+" 已断开", true)
+			d.notify(d.connectionLabel(e.name)+d.tr(" 已断开", " disconnected"), true)
 		default:
 		}
 	}

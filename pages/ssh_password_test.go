@@ -1,10 +1,15 @@
 package pages
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,9 +24,13 @@ type memoryPasswords struct {
 	readErr, writeErr, removeErr error
 }
 
-func (m *memoryPasswords) get(account string) (string, error) {
+func (m *memoryPasswords) get(account string) ([]byte, error) {
 	m.reads++
-	return m.items[account], m.readErr
+	return []byte(m.items[account]), m.readErr
+}
+
+func (m *memoryPasswords) prepareWrite(account string) (func([]byte) error, error) {
+	return func(value []byte) error { return m.put(account, string(value)) }, nil
 }
 
 func (m *memoryPasswords) put(account, password string) error {
@@ -47,7 +56,7 @@ func passwordDesktop(t *testing.T, p sshProfile) (*Desktop, *memoryPasswords, fu
 	d.sshCoreDir = fixtureCoreDir(t)
 	t.Cleanup(d.Close)
 	m := &memoryPasswords{items: make(map[string]string)}
-	d.passwords.store = &sshVault{true, m.get, m.put, m.remove}
+	d.passwords.store = &sshVault{true, m.get, m.prepareWrite, m.remove}
 	d.prefs.Servers = []sshProfile{p}
 	if !d.savePrefs() {
 		t.Fatal("could not save fixture profile")
@@ -82,6 +91,171 @@ func finishPasswordDeletion(t *testing.T, d *Desktop, p sshProfile) {
 		d.pollSSHPasswords()
 	case <-time.After(3 * time.Second):
 		t.Fatal("password deletion did not finish")
+	}
+}
+
+func TestSSHDatabaseCredential(t *testing.T) {
+	const master = "master password for isolated test"
+	const phrase = "fixture key passphrase"
+	for _, kind := range []string{"password", "key", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			home := connectionHome(t)
+			newWindow := func() (*Desktop, func(string)) {
+				d := newDesktop(t.Context(), func() {})
+				d.sshCoreDir = fixtureCoreDir(t)
+				t.Cleanup(d.Close)
+				d.show("apla.connection")
+				return d, connectionUI(t, d, new(input.Router))
+			}
+			d, click := newWindow()
+			var p sshProfile
+			if kind == "key" {
+				_, secret, err := ed25519.GenerateKey(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, err := ssh.MarshalPrivateKeyWithPassphrase(secret, "fixture", []byte(phrase))
+				if err != nil {
+					t.Fatal(err)
+				}
+				public, err := ssh.NewPublicKey(secret.Public())
+				if err != nil {
+					t.Fatal(err)
+				}
+				p = connectionServerAuth(t, func(int) string { return "" }, serveFixtureCore, public)
+				p.Auth, p.KeyPath = "key", filepath.Join(home, "fixture-key")
+				if err := os.WriteFile(p.KeyPath, pem.EncodeToMemory(key), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				p = connectionServer(t, func(int) string { return "" })
+			}
+			var imports atomic.Int32
+			if kind == "legacy" {
+				if err := json.Unmarshal([]byte(`{"Remember":true}`), &p); err != nil || !p.LegacyPassword || p.Remember {
+					t.Fatal("old remember flag is not isolated")
+				}
+				d.passwords.legacyGet = func(account string) (string, error) {
+					imports.Add(1)
+					if account != p.passwordAccount() {
+						return "", vault.ErrNotFound
+					}
+					return fixturePassword, nil
+				}
+			}
+			d.prefs.Servers = []sshProfile{p}
+			if !d.savePrefs() {
+				t.Fatal("save profile")
+			}
+			click("0.connect")
+			if d.ssh.remember.Value || !d.ssh.createVault || d.ssh.master.Mask == 0 || d.ssh.repeat.Mask == 0 {
+				t.Fatal("invalid initial state")
+			}
+			if kind == "legacy" {
+				click("import")
+			} else {
+				d.ssh.remember.Value = true
+				if kind == "key" {
+					d.ssh.secret.Insert(phrase)
+				} else {
+					d.ssh.secret.Insert(fixturePassword)
+				}
+			}
+			a, b := d.ssh.master, d.ssh.repeat
+			a.Insert(master)
+			click("confirm")
+			if d.busy || d.ssh.problem == "" || imports.Load() != 0 {
+				t.Fatal("accepted unconfirmed master password")
+			}
+			b.Insert(master)
+			click("confirm")
+			completeOperation(t, d)
+			if d.client == nil || d.passwords.store == nil || !d.prefs.Servers[0].Remember || d.prefs.Servers[0].LegacyPassword || d.prefs.Servers[0].KeyPath != "" || a.Text() != "" || b.Text() != "" {
+				t.Fatal("credential not imported or fields not cleared", d.connectionError)
+			}
+			if kind == "legacy" && imports.Load() != 1 {
+				t.Fatal("expected exactly one Keychain import")
+			}
+			if kind == "key" {
+				if err := os.Remove(p.KeyPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkPasswordPrivacy(t, d)
+			data, err := os.ReadFile(filepath.Join(home, "AplaResearch", "Config", "state.vscdb"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, text := range []string{master, phrase, fixturePassword, "BEGIN OPENSSH PRIVATE KEY"} {
+				if bytes.Contains(data, []byte(text)) {
+					t.Fatal("plaintext credential leaked to SQLite")
+				}
+			}
+			other, press := newWindow()
+			press("0.connect")
+			if !other.ssh.remember.Value || other.ssh.createVault || other.passwords.store != nil {
+				t.Fatal("window did not start locked")
+			}
+			other.ssh.master.Insert("incorrect")
+			press("confirm")
+			completeOperation(t, other)
+			if other.client != nil || other.passwords.store != nil || other.ssh.manual || other.ssh.master.Text() != "" || other.connectionError == "" {
+				t.Fatal("incorrect master password was not rejected cleanly")
+			}
+			other.ssh.master.Insert(master)
+			press("confirm")
+			completeOperation(t, other)
+			if other.client == nil || other.connectionError != "" {
+				t.Fatal("database login failed", other.connectionError)
+			}
+			press("0.connect")
+			press("confirm")
+			completeOperation(t, other)
+			if other.connectionError != "" {
+				t.Fatal("unlocked window failed to reconnect", other.connectionError)
+			}
+			press("0.connect")
+			press("forget")
+			finishPasswordDeletion(t, other, p)
+			if _, err := other.passwords.store.get(p.passwordAccount()); !errors.Is(err, vault.ErrNotFound) {
+				t.Fatal("credential still present")
+			}
+		})
+	}
+}
+
+func TestSSHCredentialWindowClose(t *testing.T) {
+	p := connectionServer(t, func(int) string { return "" })
+	d, m, _ := passwordDesktop(t, p)
+	d.openSSH(0)
+	d.ssh.remember.Value = true
+	d.ssh.secret.Insert(fixturePassword)
+	d.submitSSH()
+	select {
+	case r := <-d.done:
+		if r.client == nil || len(m.items) != 1 {
+			t.Fatal("expected pending credential")
+		}
+		d.done <- r
+		d.Close()
+		if len(m.items) != 0 {
+			t.Fatal("closing before adoption left an orphan credential")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing connection response")
+	}
+}
+
+func TestSSHLegacyImportFailed(t *testing.T) {
+	p := sshProfile{Auth: "password", Target: "alice@lab", Fingerprint: "SHA256:fixture", LegacyPassword: true}
+	d, m, click := passwordDesktop(t, p)
+	d.passwords.legacyGet = func(string) (string, error) { return "", vault.ErrNotFound }
+	click("0.connect")
+	click("import")
+	click("confirm")
+	completeOperation(t, d)
+	if d.ssh.mode != "auth" || d.ssh.remember.Value || d.ssh.importLegacy || m.writes != 0 || !d.prefs.Servers[0].LegacyPassword {
+		t.Fatal("failed import selected password saving for manual input")
 	}
 }
 
@@ -175,8 +349,8 @@ func TestSSHPasswordErrors(t *testing.T) {
 	d.ssh.secret.Insert(replacementPassword)
 	click("confirm")
 	completeOperation(t, d)
-	if d.client == nil || d.connectionError != "" || m.reads != 2 || m.writes != 1 || m.items[p.passwordAccount()] != fixturePassword || !strings.Contains(d.notices.history[len(d.notices.history)-1].message, "钥匙串") {
-		t.Fatal("failed keychain write lost client, previous password, or warning")
+	if d.client == nil || d.connectionError != "" || m.reads != 2 || m.writes != 1 || m.items[p.passwordAccount()] != fixturePassword || !strings.Contains(d.notices.history[len(d.notices.history)-1].message, "应用数据库") {
+		t.Fatal("failed database write lost client, previous password, or warning")
 	}
 	m.removeErr = errors.New(fixturePassword)
 	click("0.connect")
@@ -281,14 +455,16 @@ func TestSSHPasswordNewSaveFailure(t *testing.T) {
 func pausePasswordWrite(t *testing.T, d *Desktop, m *memoryPasswords, value string) chan struct{} {
 	t.Helper()
 	started, proceed := make(chan struct{}), make(chan struct{})
-	d.passwords.store.put = func(account, value string) error {
-		close(started)
-		select {
-		case <-proceed:
-			return m.put(account, value)
-		case <-t.Context().Done():
-			return t.Context().Err()
-		}
+	d.passwords.store.prepareWrite = func(account string) (func([]byte) error, error) {
+		return func(value []byte) error {
+			close(started)
+			select {
+			case <-proceed:
+				return m.put(account, string(value))
+			case <-t.Context().Done():
+				return t.Context().Err()
+			}
+		}, nil
 	}
 	d.openSSH(0)
 	d.ssh.manual = true
@@ -330,7 +506,7 @@ func TestSSHPasswordReplacementAcrossWindows(t *testing.T) {
 			m.items[p.passwordAccount()] = fixturePassword
 			b := newDesktop(t.Context(), func() {})
 			t.Cleanup(b.Close)
-			b.passwords.store = &sshVault{true, m.get, m.put, m.remove}
+			b.passwords.store = &sshVault{true, m.get, m.prepareWrite, m.remove}
 			proceed := pausePasswordWrite(t, a, m, replacementPassword)
 			if change == "remove" {
 				click := connectionUI(t, b, new(input.Router))

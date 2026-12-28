@@ -1,21 +1,38 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"aplaresearch/internal/testplugin"
 )
+
+func tool(t *testing.T, version string) []byte {
+	t.Helper()
+	return testplugin.Binary(t, runtime.GOOS, runtime.GOARCH, version)
+}
+
+func expectTool(t *testing.T, path, version string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, tool(t, version)) {
+		t.Fatalf("%s: expected executable %s, %v", path, version, err)
+	}
+}
 
 func externalPackage(t *testing.T, id, version string) string {
 	t.Helper()
 	src := t.TempDir()
-	write(t, filepath.Join(src, "plugin.json"), fmt.Sprintf(`{"id":%q,"name":"test","entry":"bin/tool","version":%q,"protocol":"stream"}`, id, version))
-	write(t, filepath.Join(src, "bin/tool"), "tool "+version)
+	write(t, filepath.Join(src, "plugin.json"), fmt.Sprintf(`{"id":%q,"name":"test","entry":"bin/tool.exe","version":%q,"protocol":"stream"}`, id, version))
+	write(t, filepath.Join(src, "bin/tool.exe"), string(tool(t, version)))
 	write(t, filepath.Join(src, "assets/icon"), "icon "+version)
 	return src
 }
@@ -29,7 +46,7 @@ func expectFile(t *testing.T, path, want string) {
 }
 
 func TestPlatformEntry(t *testing.T) {
-	data, err := os.ReadFile("../../plugins/system/plugin.json")
+	data, err := os.ReadFile("../../plugins/files/plugin.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +56,7 @@ func TestPlatformEntry(t *testing.T) {
 	}
 	for _, target := range []string{"darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"} {
 		entry, err := selectEntry(target, nil, nil, manifest.Entries)
-		want := "bin/" + target + "/system"
+		want := "bin/" + target + "/files"
 		if strings.HasPrefix(target, "windows-") {
 			want += ".exe"
 		}
@@ -70,19 +87,19 @@ func TestInstallPlatformPackage(t *testing.T) {
 	if strings.HasPrefix(Platform, "windows-") {
 		name += ".exe"
 	}
-	write(t, filepath.Join(dir, name), "test")
+	testplugin.Write(t, filepath.Join(dir, name))
 	manifest := filepath.Join(dir, "plugin.json")
 	for _, fields := range []string{
 		`"entry":"bin/hello","platform":"invalid"`,
 		`"entry":"bin/hello","entries":{"linux-amd64":"bin/hello"}`,
 		`"platform":"linux-amd64","entries":{"linux-amd64":"bin/hello"}`,
 	} {
-		write(t, manifest, `{"id":"test","name":"Test",`+fields+"}")
+		write(t, manifest, `{"id":"test","name":"Test","version":"1",`+fields+"}")
 		if err := s.Install(dir); err == nil {
 			t.Fatalf("accepted %s", fields)
 		}
 	}
-	write(t, manifest, `{"id":"test","name":"Test","platform":"`+Platform+`","entry":"`+name+`"}`)
+	write(t, manifest, `{"id":"test","name":"Test","version":"1","platform":"`+Platform+`","entry":"`+name+`"}`)
 	if err := s.Install(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -118,14 +135,14 @@ func TestExternalLifecycle(t *testing.T) {
 	if s.Update(p.ID, externalPackage(t, "other", "2")) == nil {
 		t.Fatal("updated with wrong ID")
 	}
-	bad := externalPackage(t, p.ID, "bad")
+	bad := externalPackage(t, p.ID, "3")
 	if err = os.Symlink(old, filepath.Join(bad, "link")); err != nil {
 		t.Fatal(err)
 	}
 	if s.Update(p.ID, bad) == nil {
 		t.Fatal("accepted linked resource")
 	}
-	expectFile(t, p.Executable, "tool 1")
+	expectTool(t, p.Executable, "1")
 	if err = s.Update(p.ID, next); err != nil {
 		t.Fatal(err)
 	}
@@ -133,19 +150,101 @@ func TestExternalLifecycle(t *testing.T) {
 	if err != nil || len(ps) != 1 || ps[0].Version != "2" || s.Enabled(p.ID) {
 		t.Fatal(ps, err)
 	}
-	expectFile(t, p.Executable, "tool 2")
+	expectTool(t, p.Executable, "2")
 	expectFile(t, filepath.Join(s.Root, "Plugins/demo/assets/icon"), "icon 2")
 	if err = s.Uninstall(p.ID); err != nil {
 		t.Fatal(err)
 	}
 	expectFile(t, filepath.Join(p.DataPath, "state"), "saved")
 	expectFile(t, p.LogPath, "saved log")
-	expectFile(t, filepath.Join(next, "bin/tool"), "tool 2")
+	expectTool(t, filepath.Join(next, "bin/tool.exe"), "2")
 	if entries, err := os.ReadDir(filepath.Join(s.Root, "Plugins")); err != nil || len(entries) != 0 {
 		t.Fatal(entries, err)
 	}
 	if s.Uninstall(p.ID) == nil || s.Update(p.ID, next) == nil || s.SetEnabled(p.ID, true) == nil {
 		t.Fatal("mutated missing plugin")
+	}
+}
+
+func TestPackageVersions(t *testing.T) {
+	s := openStore(t)
+	for _, version := range []string{"v1", "1.9", "v1.10.0-rc.2", "1.10.0-rc.10+ci", "1.10"} {
+		if err := s.Install(externalPackage(t, "demo", version)); err != nil {
+			t.Fatalf("install %s: %v", version, err)
+		}
+	}
+	for _, tc := range []struct {
+		version string
+		same    bool
+	}{
+		{"1.10", true}, {"v1.10.0", true}, {"1.10.0+build.123", true},
+		{"1.9.99", false}, {"1.10.0-rc.11", false},
+	} {
+		src := externalPackage(t, "demo", tc.version)
+		for _, err := range []error{s.Install(src), s.Update("demo", src)} {
+			if err == nil || errors.Is(err, os.ErrExist) != tc.same || !strings.Contains(err.Error(), "1.10") || !strings.Contains(err.Error(), tc.version) {
+				t.Errorf("1.10 -> %s: %v", tc.version, err)
+			}
+		}
+	}
+	ps, err := s.Plugins()
+	if err != nil || len(ps) != 1 || ps[0].Version != "1.10" || ps[0].Enabled {
+		t.Fatal(ps, err)
+	}
+	expectTool(t, ps[0].Executable, "1.10")
+	expectFile(t, filepath.Join(s.Root, "Plugins/demo/assets/icon"), "icon 1.10")
+}
+
+func TestInvalidPackageVersion(t *testing.T) {
+	s := openStore(t)
+	src := externalPackage(t, "demo", "2")
+	for _, field := range []string{
+		``, `,"version":null`, `,"version":2`, `,"version":""`, `,"version":"dev"`,
+		`,"version":"V2"`, `,"version":"vv2"`, `,"version":"02.0.0"`, `,"version":"2.0.0-01"`,
+	} {
+		write(t, filepath.Join(src, "plugin.json"), `{"id":"demo","name":"Demo","entry":"bin/tool.exe"`+field+"}")
+		if err := s.Install(src); err == nil {
+			t.Fatalf("installed invalid version %s", field)
+		}
+	}
+	if err := s.Install(externalPackage(t, "demo", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update("demo", src); err == nil {
+		t.Fatal("updated to an invalid version")
+	}
+	expectTool(t, filepath.Join(s.Root, "Plugins/demo/bin/tool.exe"), "1")
+}
+
+func TestLegacyPackageVersion(t *testing.T) {
+	for _, field := range []string{``, `,"version":"nightly"`} {
+		s := openStore(t)
+		dir := filepath.Join(s.Root, "Plugins/demo")
+		write(t, filepath.Join(dir, "plugin.json"), `{"id":"demo","name":"Demo","entry":"run.exe"`+field+"}")
+		testplugin.Write(t, filepath.Join(dir, "run.exe"))
+		if ps, err := s.Plugins(); err != nil || len(ps) != 1 {
+			t.Fatal(ps, err)
+		}
+		if err := s.SetEnabled("demo", true); err != nil {
+			t.Fatal(err)
+		}
+		_, release, err := s.Acquire("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if err := s.SetEnabled("demo", false); err != nil {
+			t.Fatal(err)
+		}
+		next := externalPackage(t, "demo", "1.0.0")
+		if err := s.Install(next); err == nil || !strings.Contains(err.Error(), "更新") {
+			t.Fatalf("implicit legacy upgrade: %v", err)
+		}
+		expectTool(t, filepath.Join(dir, "run.exe"), "")
+		if err := s.Update("demo", next); err != nil {
+			t.Fatal(err)
+		}
+		expectTool(t, filepath.Join(dir, "bin/tool.exe"), "1.0.0")
 	}
 }
 
@@ -180,11 +279,11 @@ func TestRejectBadPackages(t *testing.T) {
 					defer l.Close()
 				}
 			case "permission":
-				err = os.Chmod(filepath.Join(src, "bin/tool"), 0600)
+				err = os.Chmod(filepath.Join(src, "bin/tool.exe"), 0600)
 			case "protocol":
-				write(t, filepath.Join(src, "plugin.json"), `{"id":"demo","name":"demo","entry":"bin/tool","protocol":"nope"}`)
+				write(t, filepath.Join(src, "plugin.json"), `{"id":"demo","name":"demo","version":"1","entry":"bin/tool.exe","protocol":"nope"}`)
 			case "escape":
-				write(t, filepath.Join(src, "plugin.json"), `{"id":"demo","name":"demo","entry":"../bin/tool"}`)
+				write(t, filepath.Join(src, "plugin.json"), `{"id":"demo","name":"demo","version":"1","entry":"../bin/tool.exe"}`)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -207,15 +306,15 @@ func TestNoNestedPackageOrStaleEnable(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, dir := range []string{s.Root, filepath.Join(s.Root, "Plugins/sub"), filepath.Join(s.Root, "Plugins")} {
-		write(t, filepath.Join(dir, "plugin.json"), `{"id":"demo","name":"demo","entry":"run"}`)
-		write(t, filepath.Join(dir, "run"), "run")
+		write(t, filepath.Join(dir, "plugin.json"), `{"id":"demo","name":"demo","version":"1","entry":"run.exe"}`)
+		testplugin.Write(t, filepath.Join(dir, "run.exe"))
 		if s.Install(dir) == nil {
 			t.Fatal("nested package accepted", dir)
 		}
 	}
 	src := filepath.Join(os.Getenv("HOME"), "package")
-	write(t, filepath.Join(src, "plugin.json"), `{"id":"demo","name":"demo","entry":"run"}`)
-	write(t, filepath.Join(src, "run"), "run")
+	write(t, filepath.Join(src, "plugin.json"), `{"id":"demo","name":"demo","version":"1","entry":"run.exe"}`)
+	testplugin.Write(t, filepath.Join(src, "run.exe"))
 	if err = s.Install("~/package"); err != nil {
 		t.Fatal(err)
 	}

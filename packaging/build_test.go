@@ -1,46 +1,115 @@
 package main
 
 import (
+	"archive/zip"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
-func TestExampleManifest(t *testing.T) {
-	data, err := os.ReadFile("../plugins/system/plugin.json")
+func TestPluginManifests(t *testing.T) {
+	t.Chdir("..")
+	paths, err := filepath.Glob("plugins/*/plugin.json")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("plugin manifests: %v, %v", paths, err)
+	}
+	for _, path := range paths {
+		name := filepath.Base(filepath.Dir(path))
+		t.Run(name, func(t *testing.T) {
+			if _, err := readManifest(name); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m struct {
+				ID       string
+				Entry    json.RawMessage
+				Platform json.RawMessage
+				Entries  map[string]string
+			}
+			if err := json.Unmarshal(data, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.ID != name || m.Entry != nil || m.Platform != nil || len(m.Entries) != 6 {
+				t.Fatalf("invalid multi-platform manifest: %s", data)
+			}
+			for _, goos := range systems {
+				for _, arch := range architectures {
+					key := goos + "-" + arch
+					if got, want := m.Entries[key], (target{goos, arch}).pluginEntry(name); got != want {
+						t.Errorf("%s: manifest points to %q, build produces %q", key, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPluginArchive(t *testing.T) {
+	src, dir := t.TempDir(), t.TempDir()
+	assets := []string{"plugin.json", "page.js", "chat.css", "assets/icons/test.svg", "static/data.json"}
+	for _, name := range append(assets, "bin/old", "main.go", "agents.json", "Memory.md", "history/test.js") {
+		path := filepath.Join(src, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyPluginAssets(src, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runner"), []byte("test"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "test.zip")
+	digest, err := zipDir(dir, dest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var m struct {
-		ID       string
-		Entry    json.RawMessage
-		Platform json.RawMessage
-		Entries  map[string]string
+	data, err := os.ReadFile(dest)
+	if err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(data)) {
+		t.Fatalf("incorrect ZIP digest %s: %v", digest, err)
 	}
-	if err := json.Unmarshal(data, &m); err != nil {
+	z, err := zip.OpenReader(dest)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if m.ID != "system" || m.Entry != nil || m.Platform != nil || len(m.Entries) != 6 {
-		t.Fatalf("invalid multi-platform manifest: %s", data)
-	}
-	for _, goos := range systems {
-		for _, arch := range architectures {
-			key := goos + "-" + arch
-			if got, want := m.Entries[key], (target{goos, arch}).exampleEntry(); got != want {
-				t.Errorf("%s: manifest points to %q, build produces %q", key, got, want)
-			}
+	defer z.Close()
+	var count int
+	for _, file := range z.File {
+		if !file.FileInfo().IsDir() {
+			count++
 		}
+	}
+	if count != len(assets)+1 {
+		t.Fatalf("unexpected ZIP files: %v", z.File)
+	}
+	for _, name := range assets {
+		if b, err := fs.ReadFile(&z.Reader, name); err != nil || string(b) != name {
+			t.Fatalf("bad asset %s: %q, %v", name, b, err)
+		}
+	}
+	if info, err := fs.Stat(&z.Reader, "runner"); err != nil || (runtime.GOOS != "windows" && info.Mode()&0111 == 0) {
+		t.Fatalf("runner mode: %v, %v", info, err)
 	}
 }
 
 func TestPackageRebuild(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), "system")
+	dest := filepath.Join(t.TempDir(), "sample")
 	if err := os.Mkdir(dest, 0755); err != nil {
 		t.Fatal(err)
 	}
-	legacy := filepath.Join(dest, "system")
+	legacy := filepath.Join(dest, "sample")
 	if err := os.WriteFile(legacy, nil, 0755); err != nil {
 		t.Fatal(err)
 	}

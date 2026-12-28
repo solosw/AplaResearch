@@ -1,0 +1,238 @@
+// Package vuepage serves one plugin's Vue component on a private loopback origin.
+// The URL grants access to its source and RPC bridge. Do not log or persist it.
+package vuepage
+
+import (
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// Vue's global build compiles templates using new Function. Inline scripts,
+// external dependencies, workers and framing remain disabled.
+const policy = "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'self'; " +
+	"style-src 'unsafe-inline'; img-src data:; worker-src 'none'; base-uri 'none'; " +
+	"form-action 'none'; frame-ancestors 'none'; sandbox allow-scripts allow-same-origin"
+
+const maxBytes = 1 << 20
+
+var (
+	//go:embed index.html
+	index string
+	//go:embed app.js
+	app string
+	// Vue 3.5.34, MIT. Serve the copyright and permission notice with the code.
+	//go:embed vue.LICENSE
+	license string
+	//go:embed vue.global.prod.js
+	vue string
+)
+
+// Page owns a single listener. Its URL is valid until Close.
+type Page struct {
+	url   string
+	theme *themeFeed
+	close func()
+}
+
+// URL returns the page's absolute URL including its random path and trailing slash.
+func (p *Page) URL() string { return p.url }
+
+// Close cancels requests and stops serving without waiting for callbacks.
+// It may be called repeatedly, concurrently, or from a callback.
+func (p *Page) Close() { p.close() }
+
+// Validate checks a registration without opening a listener for inactive tabs.
+func Validate(source string, methods []string) error {
+	if len(source) > maxBytes || !utf8.ValidString(source) || strings.TrimSpace(source) == "" {
+		return errors.New("页面代码必须是 1 MiB 以内的非空 UTF-8 文本")
+	}
+	allowed := make(map[string]bool, len(methods))
+	for _, method := range methods {
+		if method == "" || strings.TrimSpace(method) != method || !utf8.ValidString(method) || allowed[method] ||
+			method == "plugin.initialize" || strings.HasPrefix(method, "apla.") || strings.HasPrefix(method, "rpc.") {
+			return errors.New("页面调用方法无效、重复或属于保留方法")
+		}
+		allowed[method] = true
+	}
+	return nil
+}
+
+// Open mounts a UTF-8 ES module default-exporting a Vue component. Vue and
+// apla.call(method, params) are globals. Only listed plugin methods can be
+// invoked. Params are an object (default {}) or array. The source, request and
+// result are each limited to 1 MiB. The callback must honor context cancellation
+// and its 10-second deadline. It can run concurrently for up to eight requests.
+func Open(source string, methods []string, call func(context.Context, string, json.RawMessage) (json.RawMessage, error)) (*Page, error) {
+	if err := Validate(source, methods); err != nil {
+		return nil, err
+	}
+	if len(methods) > 0 && call == nil {
+		return nil, errors.New("页面未提供插件调用接口")
+	}
+	allowed := make(map[string]bool, len(methods))
+	for _, method := range methods {
+		allowed[method] = true
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &handler{
+		host: listener.Addr().String(), path: "/" + rand.Text() + "/",
+		source: source, allowed: allowed, call: call, slots: make(chan struct{}, 8),
+		theme: themeFeed{current: defaultTheme, changed: make(chan struct{})},
+	}
+	srv := &http.Server{
+		Handler: h, BaseContext: func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
+		WriteTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
+	go srv.Serve(listener)
+	return &Page{
+		url:   "http://" + h.host + h.path,
+		theme: &h.theme,
+		close: sync.OnceFunc(func() {
+			cancel()
+			listener.Close()
+			go srv.Close()
+		}),
+	}, nil
+}
+
+type handler struct {
+	host, path, source string
+	allowed            map[string]bool
+	call               func(context.Context, string, json.RawMessage) (json.RawMessage, error)
+	slots              chan struct{}
+	theme              themeFeed
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	headers := w.Header()
+	headers.Set("Cache-Control", "no-store")
+	headers.Set("Content-Security-Policy", policy)
+	headers.Set("Referrer-Policy", "same-origin")
+	headers.Set("X-Content-Type-Options", "nosniff")
+	headers.Set("Cross-Origin-Resource-Policy", "same-origin")
+	headers.Set("Cross-Origin-Opener-Policy", "same-origin")
+	headers.Set("X-DNS-Prefetch-Control", "off")
+	headers.Set("Content-Type", "application/json; charset=utf-8")
+
+	// Match the raw path without cleaning, decoding or redirecting it. Nothing
+	// outside this page's in-memory resources is routed.
+	file, ok := strings.CutPrefix(r.RequestURI, h.path)
+	if !ok || r.Host != h.host || r.Context().Err() != nil {
+		fail(w, http.StatusNotFound, "页面不存在")
+		return
+	}
+	origins := r.Header.Values("Origin")
+	site := r.Header.Get("Sec-Fetch-Site")
+	validOrigin := len(origins) == 1 && origins[0] == "http://"+h.host
+	if (len(origins) != 0 || file == "call") && !validOrigin ||
+		site != "" && site != "none" && site != "same-origin" {
+		fail(w, http.StatusForbidden, "页面来源无效")
+		return
+	}
+	if file == "call" {
+		// Bound the browser's wait even if the plugin is slow to acknowledge
+		// cancellation. Its slot stays occupied until the callback returns.
+		http.TimeoutHandler(http.HandlerFunc(h.invoke), 10*time.Second, `{"error":"插件调用超时"}`).ServeHTTP(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		fail(w, http.StatusMethodNotAllowed, "仅允许 GET 请求")
+		return
+	}
+	headers.Set("Content-Type", "text/javascript; charset=utf-8")
+	switch file {
+	case "":
+		headers.Set("Content-Type", "text/html; charset=utf-8")
+		theme, _ := h.theme.snapshot()
+		io.WriteString(w, strings.NewReplacer("$themeKind", theme.kind, "$themeCSS", theme.css).Replace(index))
+	case "theme":
+		h.theme.stream(w, r)
+	case "vue.js":
+		io.WriteString(w, "/*\n"+license+"*/\n")
+		io.WriteString(w, vue)
+	case "app.js":
+		io.WriteString(w, app)
+	case "page.js":
+		io.WriteString(w, h.source)
+	default:
+		fail(w, http.StatusNotFound, "资源不存在")
+	}
+}
+
+func (h *handler) invoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, "仅允许 POST 请求")
+		return
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		fail(w, http.StatusUnsupportedMediaType, "请求类型必须为 application/json")
+		return
+	}
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		fail(w, http.StatusTooManyRequests, "页面并发调用过多")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		fail(w, http.StatusRequestEntityTooLarge, "请求超过 1 MiB")
+		return
+	}
+	var req struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err != nil || !utf8.Valid(body) || json.Unmarshal(body, &req) != nil || req.Method == "" {
+		fail(w, http.StatusBadRequest, "无效的页面请求")
+		return
+	}
+	if !h.allowed[req.Method] {
+		fail(w, http.StatusForbidden, "页面未注册此方法")
+		return
+	}
+	if req.Params == nil {
+		req.Params = json.RawMessage("{}")
+	} else if req.Params[0] != '{' && req.Params[0] != '[' {
+		fail(w, http.StatusBadRequest, "参数必须为对象或数组")
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	result, err := h.call(r.Context(), req.Method, req.Params)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		fail(w, http.StatusGatewayTimeout, "插件调用超时")
+	case err != nil:
+		fail(w, http.StatusBadGateway, err.Error())
+	case len(result) > maxBytes || !utf8.Valid(result) || !json.Valid(result):
+		fail(w, http.StatusBadGateway, "插件返回的 JSON 无效或超过 1 MiB")
+	default:
+		json.NewEncoder(w).Encode(map[string]json.RawMessage{"result": result})
+	}
+}
+
+func fail(w http.ResponseWriter, code int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": message})
+}

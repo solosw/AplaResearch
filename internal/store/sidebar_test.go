@@ -5,14 +5,18 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"aplaresearch/internal/testplugin"
 )
 
 func TestSidebarManifest(t *testing.T) {
 	s := openStore(t)
 	src := t.TempDir()
-	write(t, filepath.Join(src, "run"), "binary")
+	testplugin.Write(t, filepath.Join(src, "run.exe"))
+	version := 0
 	manifest := func(protocol, sidebar string) {
-		write(t, filepath.Join(src, "plugin.json"), fmt.Sprintf(`{"id":"demo","name":"Demo","entry":"run","protocol":%q,"sidebar":%s}`, protocol, sidebar))
+		version++
+		write(t, filepath.Join(src, "plugin.json"), fmt.Sprintf(`{"id":"demo","name":"Demo","version":"%d","entry":"run.exe","protocol":%q,"sidebar":%s}`, version, protocol, sidebar))
 	}
 	manifest("", `{"plugin":"forged","buttons":[{"id":"info","title":" 系统信息 "}],"folders":true}`)
 	if err := s.Install(src); err != nil {

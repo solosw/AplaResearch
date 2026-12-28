@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+
+	"golang.org/x/mod/semver"
 )
 
 // Platform identifies the core that selects and launches plugin executables.
@@ -153,17 +156,35 @@ func copyPackage(src, dst string) error {
 	})
 }
 
-// Install copies a directory from the core's host and leaves it disabled.
-func (s *Store) Install(path string) error { return s.putPackage("", path) }
+// Install installs a new package or upgrades an older version, leaving it disabled.
+func (s *Store) Install(path string) error { return s.putPackage("", path, nil) }
+
+// InstallWithLock lets the core pin the ID from the staged manifest while
+// publishing it. No server or registry lock is held during the copy.
+func (s *Store) InstallWithLock(path string, lock func(string) (func(), error)) error {
+	return s.putPackage("", path, lock)
+}
 
 func (s *Store) Update(id, path string) error {
 	if !externalID(id) {
 		return fmt.Errorf("invalid plugin ID: %q", id)
 	}
-	return s.putPackage(id, path)
+	return s.putPackage(id, path, nil)
 }
 
-func (s *Store) putPackage(id, path string) error {
+type sameVersionError struct{ id, installed, selected string }
+
+func (e sameVersionError) Error() string {
+	return fmt.Sprintf("插件 %s 已安装 %s，所选版本 %s 与其相同，无需重复安装", e.id, e.installed, e.selected)
+}
+
+func (sameVersionError) Unwrap() error { return fs.ErrExist }
+
+func packageVersion(version string) string {
+	return semver.Canonical("v" + strings.TrimPrefix(version, "v"))
+}
+
+func (s *Store) putPackage(id, path string, lock func(string) (func(), error)) error {
 	if strings.HasPrefix(path, "~/") {
 		path = filepath.Join(filepath.Dir(s.Root), path[2:])
 	}
@@ -186,6 +207,21 @@ func (s *Store) putPackage(id, path string) error {
 		return err
 	}
 
+	return s.stagePackage(context.Background(), base, packageChange{update: id != ""}, lock, func(next string) (Plugin, error) {
+		if err := copyPackage(src, next); err != nil {
+			return Plugin{}, err
+		}
+		return readPackage(next, p.ID)
+	})
+}
+
+type packageChange struct {
+	update bool // Require an existing installation.
+	sync   bool // Preserve remote preferences when upgrading an idle plugin.
+	enable bool // Initial preference for a new synced installation only.
+}
+
+func (s *Store) stagePackage(ctx context.Context, base string, change packageChange, lock func(string) (func(), error), prepare func(string) (Plugin, error)) error {
 	// Only publish a fully copied and revalidated package. Discovery skips the
 	// private staging directory, including when another core scans concurrently.
 	work, err := os.MkdirTemp(base, ".package-*")
@@ -199,26 +235,33 @@ func (s *Store) putPackage(id, path string) error {
 		}
 	}()
 	next := filepath.Join(work, "new")
-	if err = copyPackage(src, next); err != nil {
+	p, err := prepare(next)
+	if err != nil {
 		return err
 	}
-	if _, err = readPackage(next, p.ID); err != nil {
-		return err
+	version := packageVersion(p.Version)
+	if version == "" {
+		return fmt.Errorf("插件 %s 的 plugin.json 缺少有效的 version 字符串，请填写版本号，例如 1.2.3", p.ID)
 	}
-	// Stage without blocking other plugins. Recheck under the write lock and
-	// keep both locks across publication, including any rollback.
+	// Match the core's lock order before checking the installed version.
+	if lock != nil {
+		unlock, err := lock(p.ID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	registry, enabled, err := s.registry(true)
 	if err != nil {
 		return err
 	}
 	defer registry.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dest := filepath.Join(base, p.ID)
-	if id == "" {
-		if _, err = os.Lstat(dest); err == nil {
-			return fmt.Errorf("%s: %w", p.ID, fs.ErrExist)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
+	_, err = os.Lstat(dest)
+	if !change.update && errors.Is(err, fs.ErrNotExist) {
 		// A previously hand-removed package may have left an opt-in behind.
 		pin, err := s.lock(".run-"+p.ID, true, true)
 		if err != nil {
@@ -231,13 +274,47 @@ func (s *Store) putPackage(id, path string) error {
 				return err
 			}
 		}
-		return os.Rename(next, dest)
+		if err = os.Rename(next, dest); err != nil {
+			return err
+		}
+		if change.sync && change.enable {
+			enabled[p.ID] = true
+			if err = s.writeEnabled(enabled); err != nil {
+				return errors.Join(err, os.Rename(dest, next))
+			}
+		}
+		return nil
 	}
-	pin, err := s.lockInactive(dest, id, enabled)
+	if err != nil {
+		return err
+	}
+	current, err := readPackage(dest, p.ID)
+	if err != nil {
+		return err
+	}
+	installed := packageVersion(current.Version)
+	if installed == "" {
+		if !change.update {
+			return fmt.Errorf("插件 %s 的已装版本无法比较，请停用后通过「更新」升级到 %s", p.ID, p.Version)
+		}
+	} else {
+		switch semver.Compare(version, installed) {
+		case 0:
+			return sameVersionError{p.ID, current.Version, p.Version}
+		case -1:
+			return fmt.Errorf("插件 %s 已安装 %s，所选版本 %s 更低，不支持降级", p.ID, current.Version, p.Version)
+		}
+	}
+	// Sync never toggles an existing installation. The exclusive run lock
+	// still prevents replacement while another core is using the plugin.
+	pin, err := s.pinInactive(p.ID, !change.sync && enabled[p.ID])
 	if err != nil {
 		return err
 	}
 	defer pin.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cleanup, err = replacePackage(dest, next, filepath.Join(work, "old"))
 	return err
 }
@@ -257,11 +334,15 @@ func replacePackage(dest, next, old string) (cleanup bool, err error) {
 }
 
 func (s *Store) lockInactive(dir, id string, enabled map[string]bool) (*os.File, error) {
-	if enabled[id] {
-		return nil, errors.New("请先停用插件")
-	}
 	if _, err := readPackage(dir, id); err != nil {
 		return nil, err
+	}
+	return s.pinInactive(id, enabled[id])
+}
+
+func (s *Store) pinInactive(id string, mustDisable bool) (*os.File, error) {
+	if mustDisable {
+		return nil, errors.New("请先停用插件")
 	}
 	return s.lock(".run-"+id, true, true)
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
+	"aplaresearch/internal/testplugin"
 )
 
 func TestWorkspaceStreamLifetime(t *testing.T) {
@@ -28,19 +29,11 @@ func TestWorkspaceStreamLifetime(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	const manifest = `{"id":"echo","name":"Echo","version":"1","entry":"run","protocol":"stream"}`
-	const script = `#!/bin/sh
-printf '%s\n' "$$"
-while IFS= read -r message; do
-    printf '%s %s %s\n' "$$" "$APLA_WORKSPACE" "$message"
-done
-`
+	const manifest = `{"id":"echo","name":"Echo","version":"1","entry":"pid.exe","protocol":"stream"}`
 	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testplugin.Write(t, filepath.Join(dir, "pid.exe"))
 	d.manage(link.Request{Op: "enable", ID: "echo", Enabled: true})
 	completeOperation(t, d)
 

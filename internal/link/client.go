@@ -166,6 +166,9 @@ func (c *Client) hostCall(parent context.Context, deadline time.Time, handler ho
 }
 
 func (c *Client) Update(ctx context.Context, req Request) (*Snapshot, error) {
+	if req.ArchiveVersion != "" || req.ArchiveSize != 0 || req.Op == ArchiveOp {
+		return nil, errors.New("请通过 UpdateArchive 上传 ZIP 插件包")
+	}
 	rep, _, err := c.exchange(ctx, req)
 	if err == nil && rep.Snapshot == nil {
 		err = errors.New("内核未返回插件列表")

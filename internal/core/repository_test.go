@@ -16,6 +16,7 @@ import (
 
 	"aplaresearch/internal/link"
 	"aplaresearch/internal/store"
+	"aplaresearch/internal/testplugin"
 )
 
 func TestRepositoryChanges(t *testing.T) {
@@ -49,13 +50,11 @@ func TestRepositoryChanges(t *testing.T) {
 			}
 			srv.mu.Unlock()
 			dir := t.TempDir()
-			manifest := fmt.Sprintf(`{"id":"demo","name":"Demo","entry":"run","version":%q}`, version)
+			manifest := fmt.Sprintf(`{"id":"demo","name":"Demo","entry":"marker.exe","version":%q}`, version)
 			if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, "run"), []byte("#!/bin/sh\n: > ran\n"), 0700); err != nil {
-				t.Fatal(err)
-			}
+			testplugin.Write(t, filepath.Join(dir, "marker.exe"))
 			if during != nil {
 				during(ctx, client)
 			}
@@ -134,6 +133,32 @@ func TestRepositoryChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("2")
+	version = "v2.0.0+rebuild"
+	if err := change(install); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("same version: %v", err)
+	}
+	version = "3"
+	during = func(context.Context, net.Conn) { srv.running["demo"] = 1 }
+	if err := change(install); !errors.Is(err, errRunning) {
+		t.Fatalf("install over running plugin: %v", err)
+	}
+	delete(srv.running, "demo")
+	during = func(context.Context, net.Conn) { enable(true) }
+	if err := change(install); err == nil || !s.Enabled("demo") {
+		t.Fatal("installed over a plugin enabled during fetch")
+	}
+	enable(false)
+	check("2")
+	during = nil
+	if err := change(install); err != nil {
+		t.Fatal(err)
+	}
+	check("3")
+	version = "2.9"
+	if err := change(update); err == nil {
+		t.Fatal("downgraded plugin via repository update")
+	}
+	check("3")
 	if err := s.Uninstall("demo"); err != nil {
 		t.Fatal(err)
 	}

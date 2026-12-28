@@ -1,0 +1,347 @@
+* { box-sizing: border-box }
+:root {
+  --ink: var(--vscode-editor-foreground);
+  --dim: var(--vscode-descriptionForeground);
+  --fill: var(--vscode-editorWidget-background);
+  --thin: var(--vscode-contrastBorder, var(--vscode-panel-border));
+  --hover: var(--vscode-list-hoverBackground);
+  --focus: var(--vscode-focusBorder);
+  --input: var(--vscode-input-background);
+  --bubble: var(--vscode-chat-requestBackground, var(--fill));
+  --bubble-border: var(--vscode-chat-requestBorder, var(--thin));
+  --input-ink: var(--vscode-input-foreground);
+  --input-border: var(--vscode-contrastBorder, var(--vscode-input-border));
+}
+body { font: 13px/1.55 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif }
+main { height: 100vh; display: flex; flex-direction: column; max-width: 900px; margin: auto; padding: 0 6px 5px; position: relative }
+button, input, textarea { color: inherit; font: inherit; border: none; background: none }
+button { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 7px; padding: 5px 9px; min-height: 26px; white-space: nowrap }
+button:hover:not(:disabled) { background: var(--hover); color: var(--vscode-list-hoverForeground) }
+button:disabled { opacity: .52; cursor: default }
+button:focus-visible, .dialog input:focus, .dialog textarea:focus { outline: 2px solid var(--focus); outline-offset: 1px }
+.icon { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none }
+.icon-btn { width: 27px; height: 27px; padding: 0; color: var(--dim); flex: none }
+header, .bar, .folder, .item, .actions, .tool summary, .progress, .alert, .connected, .record-row, .plan summary, .plan li, h2 { display: flex; align-items: center; gap: 7px }
+header { height: 32px; flex: none; color: var(--dim); gap: 3px; font-weight: 500; font-size: 12px; position: relative; z-index: 1 }
+.top-actions { display: flex }
+.top-toggle, .top-actions span { display: none }
+.top-toggle .icon { stroke-width: 3 }
+.top-actions .icon-btn { width: 25px }
+.title, .selector span, .item span, .tool span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left }
+.title { margin: 0 4px; min-width: 0; font-weight: 600 }
+.feed { flex: 1; overflow-y: auto; min-height: 0; position: relative; padding: 4px clamp(9px,3.4vw,24px) 16px; overscroll-behavior: contain; scrollbar-width: thin; overflow-wrap: anywhere }
+.empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: var(--dim); padding-bottom: 5vh }
+.empty > .icon { width: 28px; height: 28px; stroke-width: 1.35 }
+h1 { font-size: 17px; color: var(--ink); margin: 2px 0; font-weight: 550 }
+.folder { font-size: 12px; max-width: 90%; color: var(--dim) }
+.quiet { margin-top: 9px; background: var(--fill); font-size: 12px }
+.jump { position: relative; height: 0; flex: none }
+.jump button { position: absolute; bottom: 6px; left: calc(50% - 14px); background: var(--fill); border-radius: 50%; border: 1px solid var(--thin); box-shadow: 0 2px 8px #0001 }
+article { margin: 11px 0; position: relative; white-space: pre-wrap; line-height: 1.65; font-size: 13.5px }
+.card { border: 1px solid var(--thin); border-radius: 11px; background: var(--fill) }
+article.user { padding: 9px 11px; margin: 10px 0 17px auto; font-size: 13.5px; width: fit-content; max-width: 87%; background: var(--bubble); border: 1px solid var(--bubble-border); border-radius: 11px 11px 3px 11px }
+.sent-attachments { display: block; margin-top: 4px }
+.copy { position: absolute; right: 1px; top: -10px; opacity: 0; background: var(--vscode-editor-background); border: 1px solid var(--thin); transition: opacity .12s }
+article:hover .copy, .copy:focus-visible { opacity: 1 }
+article.tool { font-size: 12px; padding: 3px 0; margin: 3px 0; color: var(--dim) }
+.tool summary:not(.plain):hover, .subagent summary:hover { color: var(--ink) }
+.tool summary { list-style: none }
+.tool summary::-webkit-details-marker { display: none }
+.tool summary.plain { cursor: default; pointer-events: none }
+.tool details[open] summary .icon:last-child { transform: rotate(180deg) }
+.tool pre, .permission pre { margin: 6px 0 0; background: var(--vscode-editor-background); color: var(--ink); max-height: 35vh; overflow: auto }
+.activity { flex: none; margin: 0 7px 6px; max-height: 32vh; overflow: auto; scrollbar-width: thin; display: grid; gap: 5px; grid-auto-rows: max-content; grid-template-columns: minmax(0,1fr) }
+.plan, .worker, article.subagent { font-size: 12px; font-variant-numeric: tabular-nums; white-space: normal }
+.plan details, .worker, .subagent details { background: var(--fill); border: 1px solid var(--thin); border-radius: 9px; overflow: hidden }
+.activity details, .worker { border-radius: 16px; background: var(--bubble); border-color: var(--bubble-border) }
+.plan summary, .subagent summary, .worker { padding: 5px 9px; gap: 6px; min-height: 31px; list-style: none }
+.plan summary::-webkit-details-marker { display: none }
+.worker { justify-content: flex-start; min-width: 0; width: 100% }
+.worker strong, .plan strong, .subagent summary small { flex: none; font-weight: 550 }
+.plan summary span, .worker span { flex: 1; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; text-align: left; color: var(--dim) }
+.worker small, .plan summary small { font-size: 11px; flex: none }
+.plan summary > .icon, .subagent summary .icon:last-child, .worker .icon:last-child { color: var(--dim); width: 12px }
+.plan details[open] summary > .icon { transform: rotate(180deg) }
+.worker .icon:last-child { transform: rotate(-90deg) }
+.plan ol { padding: 4px 9px 7px; margin: 0; border-top: 1px solid var(--thin) }
+.plan li { padding: 4px 0; align-items: flex-start; overflow-wrap: anywhere; color: var(--dim) }
+.step { font: 550 10px/1 system-ui; display: grid; place-items: center; width: 17px; height: 17px; border: 1px solid var(--bubble-border); border-radius: 50%; flex: none }
+.step .icon { width: 12px; height: 12px; stroke-width: 2.5 }
+.plan .in_progress { color: var(--ink); font-weight: 600 }
+.plan .completed .step { color: var(--vscode-testing-iconPassed,var(--focus)) }
+.plan .in_progress .step, .plan summary .step:not(.completed) { color: var(--focus); border-color: currentColor; background: color-mix(in srgb,var(--focus) 9%,transparent) }
+.worker .icon:first-child, .subagent summary .icon:first-child, .subagent .in_progress, .worker small { color: var(--focus) }
+.completed, .connected { color: var(--vscode-testing-iconPassed, var(--vscode-textLink-foreground)) }
+article.thought, article.done, .progress, .meta { font-size: 12px; color: var(--dim) }
+summary { cursor: pointer; user-select: none }
+pre, code { font: 12px/1.6 ui-monospace, monospace; background: var(--fill); border-radius: 5px; padding: 2px 4px }
+pre { white-space: pre; overflow-x: auto; padding: 10px 12px; border-radius: 9px }
+.progress i { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--vscode-progressBar-background, var(--focus)); border-right-color: transparent; animation: spin .85s linear infinite }
+@keyframes spin { to { transform: rotate(1turn) } }
+@media (prefers-reduced-motion: reduce) { .progress i { animation: none } }
+.meta, .meta span { display: flex; align-items: center; gap: 5px }
+.meta { font-size: 11.5px; gap: 10px; flex-wrap: wrap; font-variant-numeric: tabular-nums }
+.meta .icon { width: 13px; height: 13px }
+.composer { padding: 10px 6px 6px; flex: none; border-radius: 12px; position: relative; background: var(--vscode-chat-requestBackground, var(--input)); color: var(--input-ink); border-color: var(--vscode-chat-requestBorder, var(--input-border)) }
+.composer:focus-within { border-color: var(--vscode-contrastBorder, color-mix(in srgb, var(--focus) 25%, var(--input-border))) }
+textarea { resize: none; display: block; width: 100% }
+.composer textarea { padding: 0 6px; outline: none; min-height: 46px; max-height: min(15.5em,33vh); font-size: 13.5px; margin-bottom: 6px }
+textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholderForeground); opacity: 1 }
+.bar { color: var(--dim); font-size: 12px; gap: 6px }
+.session-pickers, .agent-actions { display: flex; align-items: center; min-width: 0; gap: 2px }
+.session-pickers { flex: 1; gap: 0 }
+.agent-actions { flex: none; margin-left: auto }
+.selector { max-width: 30%; color: var(--dim) }
+.selector .icon { width: 14px }
+.model::before { content: '/'; color: var(--dim); opacity: .6 }
+.approval { gap: 4px; padding: 2px 5px; font-size: 11px; font-weight: 500 }
+.approval::before { content: ''; width: 18px; height: 10px; border-radius: 6px; background: radial-gradient(circle at 5px, Canvas 3px, transparent 3.5px), currentColor }
+.approval[aria-checked=true] { color: var(--vscode-errorForeground, #ce5844); background: color-mix(in srgb,currentColor 10%,transparent) }
+.approval[aria-checked=true]::before { transform: rotate(180deg) }
+.mode, .model, .selector { min-width: 0; padding: 2px 5px; gap: 4px; font-weight: 500 }
+.mode { background: var(--hover); max-width: 43%; margin-right: 3px }
+.model { flex: 0 1 auto; justify-content: flex-start; color: var(--input-ink) }
+.mode span, .model span, .selector span { overflow: hidden; text-overflow: ellipsis; min-width: 0 }
+.mode .icon:last-child, .model .icon, .selector .icon:last-child { width: 11px; color: var(--dim) }
+.mode .icon:first-child { width: 13px }
+.options { width: 23px; stroke-width: 2.5 }
+.connect { padding: 2px 5px; gap: 3px; color: var(--vscode-textLink-foreground) }
+.extras { border-radius: 50%; width: 24px; height: 24px }
+.bar .send, .bar .enqueue { margin-left: 2px }
+.bar button:disabled:not(.send) { opacity: .78 }
+.menu.tools-menu, .menu.skills { left: auto; right: 0 }
+.tools-menu button { gap: 10px; font-size: 12px; white-space: normal; text-align: left }
+.tools-menu button span { margin-left: auto; color: var(--dim) }
+.tools-menu .extensions-link { border-top: 1px solid var(--thin); margin-top: 3px; padding-top: 8px }
+.skill-chips { display: flex; gap: 5px; overflow-x: auto; padding: 0 3px 5px; scrollbar-width: thin; max-width: 100% }
+.skill-chips button { background: var(--fill); flex: none; max-width: 75%; font-size: 11px; min-height: 22px; padding: 2px 6px; color: var(--vscode-textLink-foreground) }
+.skill-chips span { overflow: hidden; text-overflow: ellipsis }
+.skill-chips .icon { width: 12px; height: 12px }
+.usage { margin-left: auto; padding: 2px 5px; gap: 4px; font-size: 11px; font-variant-numeric: tabular-nums }
+.usage svg { width: 15px; height: 15px; stroke-width: 2.5; stroke: currentColor; fill: none; transform: rotate(-90deg) }
+.usage.full { color: var(--vscode-editorWarning-foreground, var(--ink)) }
+.menu.context-detail { left: auto; right: 0; padding: 12px; font-size: 12px; font-variant-numeric: tabular-nums }
+.context-detail strong, .context-detail div { display: flex; justify-content: space-between; gap: 5px; flex-wrap: wrap }
+.context-detail div { color: var(--dim) }
+.context-detail span { color: var(--ink) }
+.context-detail progress { width: 100%; display: block; height: 6px; margin: 10px 0; accent-color: var(--vscode-button-background) }
+.menu.context-detail small { padding: 6px 0 0; font-size: 11px }
+button[aria-expanded=true], .menu button[aria-selected=true] { background: var(--vscode-menu-selectionBackground, var(--hover)); color: var(--vscode-menu-selectionForeground, var(--ink)) }
+.send { border-radius: 50%; width: 25px; height: 25px; padding: 0; flex: none }
+.send, .primary { color: var(--vscode-button-foreground); background: var(--vscode-button-background); font-weight: 500 }
+.send { background: var(--vscode-chat-sendBackground,var(--vscode-button-background)); color: var(--vscode-chat-sendForeground,var(--vscode-button-foreground)) }
+button.send:hover:not(:disabled), button.primary:hover:not(:disabled) { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); color: var(--vscode-button-foreground) }
+.send:disabled { background: var(--thin); color: var(--dim); opacity: .85 }
+.send .icon { stroke-width: 2.4 }
+.send[title='停止'] .icon { fill: currentColor }
+.menu, .dialog { background: var(--vscode-menu-background, var(--vscode-editor-background, Canvas)); color: var(--vscode-menu-foreground, inherit); padding: 6px; box-shadow: 0 8px 26px var(--vscode-widget-shadow, color-mix(in srgb, var(--ink) 12%, transparent)); overflow: auto }
+.menu { position: absolute; bottom: calc(100% + 7px); left: 0; padding: 4px; border-radius: 8px; width: min(260px,100%); max-height: min(440px, calc(100vh - 100% - 26px)); z-index: 2; scrollbar-width: thin; overscroll-behavior: contain }
+.menu > button, .item button:first-child { justify-content: flex-start; width: 100%; min-width: 0 }
+small { font-size: 12px; color: var(--dim) }
+.menu small { display: block; padding: 6px }
+.menu.session-options, .menu.commands { width: min(340px,100%) }
+.session-options.choosing { display: flex; flex-direction: column; overflow: hidden; padding: 6px; border-radius: 12px }
+.choosing .choices { min-height: 0; overflow-y: auto; scrollbar-width: thin; padding: 3px 0 }
+.choosing .choices button { width: 100%; justify-content: flex-start }
+.choosing .choices [aria-pressed=true] { background: color-mix(in srgb,var(--focus) 10%,transparent) }
+.choosing .actions { margin: 0; padding: 5px 0 0; border-top: 1px solid var(--thin) }
+.choosing .actions button { min-width: 56px }
+.choosing .menu-title { flex: none; gap: 4px }
+.choosing .menu-title small { margin-left: auto; font-weight: 400 }
+.session-options button, .commands button { text-align: left; white-space: normal; overflow-wrap: anywhere; gap: 10px; font-size: 12px }
+.session-options button span, .commands button span { flex: 1; min-width: 0 }
+.session-options b { font-weight: 500; color: var(--dim); max-width: 42% }
+.session-options b + span { text-align: right }
+.session-options b ~ .icon { transform: rotate(-90deg); width: 12px }
+.session-options .menu-title { position: sticky; top: -6px; background: var(--vscode-menu-background, var(--vscode-editor-background, Canvas)); color: var(--dim); font-weight: 500; border-bottom: 1px solid var(--thin); border-radius: 0 }
+.session-options button[aria-pressed=true] { color: var(--vscode-textLink-foreground) }
+.session-options button small, .commands small { font-size: 11px; padding: 1px 0 0; opacity: .8; color: inherit }
+.menu.commands { width: min(600px,100%); max-height: min(250px, calc(100vh - 100% - 26px)); padding: 4px }
+.commands button { height: 30px; padding: 0 6px; gap: 8px }
+.commands b, .commands button span, .commands small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.commands b { font: 600 12px ui-monospace, monospace; max-width: 60% }
+.commands span { opacity: .76 }
+.commands small { max-width: 28% }
+.shade { position: absolute; inset: 0; z-index: 3; background: color-mix(in srgb, var(--vscode-editor-background) 65%, transparent); display: grid; place-items: center; padding: 13px }
+.dialog { border-radius: 15px; width: min(100%,390px); max-height: calc(100vh - 26px); padding: 16px }
+h2 { justify-content: space-between; font-size: 15px; margin: 0 0 13px }
+label { display: block; margin-bottom: 11px; color: var(--dim); font-size: 12px }
+.dialog input, .dialog textarea { display: block; margin-top: 4px; width: 100%; border-radius: 7px; background: var(--input); border: 1px solid var(--input-border); padding: 7px 9px; font-size: 13px; color: var(--input-ink) }
+.actions { margin-top: 14px; justify-content: flex-end; flex-wrap: wrap }
+.permission::backdrop { background: #16161738 }
+.permission[open] { display: flex; flex-direction: column; width: min(410px, calc(100vw - 20px)); max-height: calc(100vh - 20px); color: var(--ink); overflow: hidden; overflow-wrap: anywhere; padding: 13px; box-shadow: 0 8px 30px #0002 }
+.permission h2 { flex: none; justify-content: flex-start; margin-bottom: 8px; font-size: 14px }
+.permission h2:focus { outline: none }
+.permission h2 .icon { color: var(--focus) }
+.permission h2 small { margin-left: auto }
+.request-body { min-height: 0; overflow-y: auto; scrollbar-width: thin }
+.request-body strong { display: block; white-space: pre-wrap; margin-bottom: 8px; font-weight: 500 }
+.request-body details { color: var(--dim); font-size: 12px; margin-bottom: 10px }
+.request-body pre { background: var(--fill); white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px }
+.request-body label { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--ink); padding: 8px 10px; border: 1px solid var(--thin); border-radius: 9px; margin: 5px 0; cursor: pointer }
+.request-body label:hover { background: var(--hover) }
+.request-body label.chosen { border-color: var(--focus); background: color-mix(in srgb,var(--focus) 8%,transparent) }
+.request-body input[type=radio] { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--focus) }
+.request-body label small { display: block; font-size: 11px }
+.permission .actions { flex: none; margin-top: 8px }
+.permission .actions button { min-width: 64px }
+.alert, .failed, .error, [role='alert'] { color: var(--vscode-errorForeground) }
+.alert { font-size: 12px; padding: 7px; justify-content: space-between; max-height: 22vh; overflow: auto; overflow-wrap: anywhere }
+.placement { position: relative; display: inline-flex; align-items: center; gap: 4px; color: inherit; padding: 4px; margin: 0; border-radius: 6px; flex: none }
+.placement:hover { background: var(--hover) }
+.placement:focus-within { outline: 2px solid var(--focus) }
+.placement .icon:last-of-type { width: 11px }
+.placement select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer }
+.folder, .dialog, .bar, .composer, .actions, .item { min-width: 0; overflow-wrap: anywhere }
+.shade { grid-template-columns: minmax(0,1fr) }
+.dialog.extensions, .dialog.changes { width: min(100%,640px); padding: clamp(8px,3vw,16px) }
+.extensions fieldset { margin: 10px 0 0; padding: 0; border: none; min-width: 0 }
+.extensions .tabs, .extension-row > div, .changes .round, .subagent summary { display: flex; align-items: center; gap: 5px }
+.tabs { border-bottom: 1px solid var(--thin) }
+.tabs button { font-size: 12px; padding-inline: clamp(2px,2vw,10px); color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent }
+.tabs button[aria-pressed=true] { color: var(--ink); border-color: var(--focus) }
+.extension-row { margin-block: 10px; border-left: 2px solid var(--thin); padding-left: 8px }
+.extension-row input { min-width: 0 }
+.extensions .prompt-option, .extensions .trust { display: flex; align-items: flex-start; margin: 12px 0 0; gap: 6px }
+.extensions .prompt-option input, .extensions .trust input { margin: 3px 0 0; flex: none; width: auto; accent-color: var(--focus) }
+.subagent summary { list-style: none }
+.subagent summary::-webkit-details-marker { display: none }
+.subagent summary span { flex: 1; min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden }
+.subagent details[open] summary .icon:last-child { transform: rotate(180deg) }
+.subagent .nested { padding: 8px 10px; border-top: 1px solid var(--thin); white-space: pre-wrap }
+.nested small { display: block; font-size: 11px; margin-bottom: 5px }
+.subagent .child { margin-left: 12px }
+.lineage { max-width: 35%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.dock { max-height: 22vh; overflow: auto; padding: 6px 10px; margin-bottom: 6px; overflow-wrap: anywhere; font-size: 12px }
+.open-changes { color: var(--dim); font-size: 12px; padding: 2px 0 }
+.open-changes.compact { display: none }
+.review-bar { flex: none; margin: 0 8px 6px; padding: 6px 10px; background: var(--bubble); border: 1px solid var(--bubble-border); border-radius: 12px; justify-content: start; font-variant-numeric: tabular-nums }
+.review-bar span { overflow: hidden; text-overflow: ellipsis }
+.review-bar b { font-weight: 500 }
+.review-bar .icon:last-child { margin-left: auto; transform: rotate(-90deg) }
+.vscode-light .added { color: var(--vscode-gitDecoration-addedResourceForeground, #387126) }
+.changes .round { position: sticky; top: -8px; background: var(--vscode-menu-background, var(--vscode-editor-background, Canvas)); padding-block: 3px 8px }
+.round select, .extension-row select { font: inherit; color: var(--ink); padding: 4px; background: var(--input); border: 1px solid var(--thin); border-radius: 6px; min-width: 0 }
+.extension-row select { width: 100%; margin-top: 5px }
+.queue > div { display: flex; align-items: center; gap: 4px }
+.queue span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.queue button, .bar .enqueue { width: 22px; height: 22px; min-height: 22px }
+.bar .enqueue { color: var(--vscode-textLink-foreground) }
+.round button { margin-left: auto }
+.changes .file, .changes .diff-path { width: 100%; justify-content: flex-start; text-align: left; white-space: normal; overflow-wrap: anywhere; font-size: 12px; padding: 7px 4px }
+.file small { flex: none }
+.file span { flex: 1 }
+.added { color: var(--vscode-gitDecoration-addedResourceForeground, var(--vscode-testing-iconPassed, var(--vscode-textLink-foreground))) }
+.deleted { color: var(--vscode-gitDecoration-deletedResourceForeground, var(--vscode-errorForeground)) }
+.diff { margin: 4px 0; padding: 6px 0; overflow: auto; max-height: 65vh; background: var(--vscode-editor-background) }
+.diff span { display: block; width: max-content; min-width: 100%; min-height: 1.6em; padding: 0 8px }
+.diff .added { background: var(--vscode-diffEditor-insertedLineBackground, #3ba56022) }
+.diff .deleted { background: var(--vscode-diffEditor-removedLineBackground, #cc484822) }
+.diff .hunk { color: var(--dim); background: var(--fill) }
+.records { overflow-y: auto }
+.history-filter { margin-left: auto; font-weight: 400; font-size: 12px; color: var(--dim) }
+.record { min-width: 0; flex: 1; display: grid; justify-content: stretch; text-align: left; gap: 2px; padding-block: 8px }
+.record strong, .record small { overflow: hidden; text-overflow: ellipsis; font-weight: 500 }
+.record small, .notice { color: var(--dim); font-size: 12px }
+.record-more .icon { stroke-width: 3 }
+.menu.record-menu { position: fixed; width: min(148px, 90vw); left: auto; bottom: auto; max-height: calc(100vh - 8px); padding: 4px }
+.record-menu button { gap: 10px }
+.record-menu button:last-child { margin-top: 3px; border-top: 1px solid var(--thin) }
+@media (max-width: 500px) {
+  .bar { gap: 2px }
+  .bar .usage span, .mode .icon:last-child { display: none }
+  .bar button { padding-inline: 3px; gap: 3px }
+  .bar .selector { max-width: 26% }
+  .bar .mode { max-width: 40% }
+  .bar .approval { padding-inline: 2px }
+}
+@media (max-width: 390px) {
+  .bar .selector span { display: none }
+  .bar .selector { flex: none; padding-inline: 5px }
+  .bar .model::before { display: none }
+  .bar .model { flex: 1 }
+  .bar .mode { flex: 0 1 auto }
+  .bar .options { width: 20px }
+  .bar .usage { min-width: 20px }
+}
+@media (max-width: 299px) {
+  .bar { flex-direction: column; align-items: stretch; gap: 2px }
+  .session-pickers, .agent-actions { flex: none; margin: 0 }
+  .bar .selector { flex: 0 1 auto }
+  .bar .selector span, .bar .usage span { display: inline }
+  .activity { margin-inline: 0 }
+  .worker strong, .activity .plan summary small { display: none }
+}
+@media (max-width: 410px) {
+  .selector { gap: 3px; padding-inline: 4px }
+  .selector .icon:last-child, .placement span, .placement .icon:last-of-type { display: none }
+  .usage { padding-inline: 2px }
+}
+@media (max-width: 340px) {
+  main { padding: 0 5px 5px }
+  header { padding-left: 0; gap: 1px }
+  .title { margin: 0 2px }
+  .feed { padding: 4px 3px 8px }
+  .review-bar { margin-inline: 2px; padding: 5px 6px; gap: 4px }
+  .top-toggle { display: inline-flex }
+  .top-actions { display: none }
+  .top-actions.expanded { display: grid; position: absolute; right: 0; top: 100%; padding: 4px; width: min(184px,100%); max-height: calc(100vh - 40px); overflow-y: auto; background: var(--vscode-menu-background,var(--vscode-editor-background)); border-radius: 8px; border: 1px solid var(--thin); box-shadow: 0 5px 20px #0002 }
+  .top-actions.expanded button { width: 100%; justify-content: flex-start; padding: 0 9px; gap: 9px }
+  .top-actions span { display: inline }
+  .connect { padding-inline: 4px; gap: 3px }
+  .dialog { padding: 9px }
+  .composer { padding-inline: 4px }
+  .menu { left: 3px; width: calc(100% - 6px) }
+}
+@media (max-width: 265px) {
+  .selector .icon, .connect .icon, .mode .icon:first-child { display: none }
+  .agent-actions { gap: 0 }
+  .usage { gap: 2px }
+}
+@media (max-width: 200px) {
+  header .icon-btn { width: 23px }
+  .shade { padding: 4px }
+}
+@media (max-height: 320px) {
+  main { padding-bottom: 3px }
+  header { height: 29px }
+  .feed, .composer { padding-block: 3px }
+  .review-bar { display: none }
+  .open-changes.compact { display: inline-flex }
+  .jump { display: none }
+  .empty { padding: 0; gap: 1px; justify-content: safe center }
+  .empty > .icon, .empty .quiet, .empty h1 { display: none }
+  .composer textarea { min-height: 22px; max-height: 17vh; margin: 0 }
+  .menu, .menu.commands { bottom: calc(100% + 4px); max-height: max(38px, calc(100vh - 100% - 38px)) }
+  .dock { padding: 1px 5px; margin-bottom: 2px; max-height: 24vh }
+  .permission[open] { padding: 7px; max-height: calc(100vh - 8px) }
+  .permission h2, .permission .actions { margin: 0 }
+  .permission label { padding: 4px 6px }
+  .activity { max-height: 30vh; margin: 0 0 3px; gap: 2px }
+  .activity summary, .worker { padding-block: 2px; min-height: 22px }
+  .session-options.choosing { position: fixed; inset: auto 6px 6px; max-height: calc(100vh - 12px); width: min(340px,calc(100vw - 12px)); margin: auto }
+  .alert { padding: 2px 6px }
+  .dialog { padding: 8px }
+}
+@media (max-height: 205px) and (min-width: 590px) {
+  .composer { display: flex; align-items: center }
+  .composer textarea { flex: 1; min-width: 0 }
+  .bar { width: min(63%,520px) }
+  .bar .selector span, .bar .usage span, .bar .model::before { display: none }
+  .bar .selector { flex: none }
+  .composer textarea { white-space: nowrap; overflow-x: auto; min-height: 22px; max-height: 22px }
+  .composer textarea::placeholder { white-space: nowrap; text-overflow: ellipsis }
+  .skill-chips { max-width: 22%; padding-bottom: 0 }
+  .skill-chips button { max-width: 100% }
+  .menu { left: auto; right: 4px; padding: 3px }
+  .commands button { height: 25px }
+  .session-options.choosing:has(.approval-policy) {
+    display: grid; grid-template-columns: minmax(0,1fr) 230px; grid-template-rows: auto minmax(0,1fr);
+    width: min(590px,calc(100vw - 12px)); column-gap: 8px; padding: 3px 6px
+  }
+  .choosing .approval-policy { grid-column: 2; grid-row: 1; border: none; padding: 0; line-height: 1.25 }
+  .choosing .actions { align-self: end; padding-top: 3px; flex-wrap: nowrap }
+  .choosing .choices { grid-column: 1; grid-row: 2 }
+  .session-options .menu-title { position: static }
+  .session-options button, .commands button { min-height: 22px; padding: 2px 6px }
+}

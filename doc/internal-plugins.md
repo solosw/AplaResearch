@@ -1,0 +1,242 @@
+# AplaResearch 内部插件与界面注册
+
+## 开发需要哪些文件
+
+给桌面增加一个随应用发布的功能，只要写 Go 代码并在窗口创建时调用它。要做能通过「安装插件」独立分发的程序，请看[外部插件必备文件](external-plugins.md#开发和安装需要哪些文件)。两种方式都可以在工作台和设置中添加控件。
+
+| 目的 | 必须准备 | 可选 |
+| --- | --- | --- |
+| 内置 Go 功能 | 一段注册代码和窗口启动时的一次调用。下面把代码放进 `cmd/aplaresearch/notes.go`，在已有的 `cmd/aplaresearch/main.go` 接入 | 自定义 Gio 控件、测试、运行时用到的资源。已有项目共用根目录的 `go.mod` 和 `go.sum` |
+| VS Code 颜色主题 | 独立主题 JSON/JSONC，或带 `package.json` 和配色文件的主题包。见[导入和制作说明](external-plugins.md#导入-vs-code-颜色主题) | 在「外观」导入，无需注册界面 |
+| 原生工作台主题 | 一份声明 `protocol: "theme"` 和 `colors` 的 `plugin.json`，所有平台共用。见[原生主题和配色字段](external-plugins.md#安装原生主题) | 可添加说明文字。无需可执行程序、平台、侧栏或注册调用 |
+| 外部可执行插件 | 包根部的 `plugin.json` 和符合[内核平台要求](external-plugins.md#清单与文件要求)的原生二进制程序。JSON-RPC 和 `stream` 服务端均须独立运行，无需其他语言环境 | Vue 页面可携带前端 JS 资源。完整 Go 源码、清单和打包命令见[问好插件](external-plugins.md#开发和安装需要哪些文件) |
+
+内置 Go 页面随桌面应用编译，修改后要重新构建应用。运行时不加载 `.go` 源码，无需单独安装内置页面。主题只提供配色数据。桌面的「插件管理」只列外部包和它们提供的业务方法。内置服务的调用方式在本文和[外部插件指南](external-plugins.md)中查阅。
+
+## 用 Go 添加标签页、按钮和设置
+
+在项目根目录下新建 `cmd/aplaresearch/notes.go`。先注册按钮要打开的视图，再注册指向它们的按钮。示例同时演示中间标签页、右栏、底部面板、侧栏、工具栏、状态栏和设置。
+
+~~~go
+package main
+
+import "aplaresearch/pages"
+
+func registerNotes(d *pages.Desktop) error {
+	const owner = "notes"
+	items := []struct {
+		region pages.UIRegion
+		item   pages.UIItem
+	}{
+		{pages.UITab, pages.UIItem{ID: "list", Title: "笔记", Text: "第一篇笔记"}},
+		{pages.UIRight, pages.UIItem{ID: "detail", Title: "笔记详情", Text: "已载入 1 篇"}},
+		{pages.UIBottom, pages.UIItem{ID: "log", Title: "笔记日志", Text: "加载完成"}},
+		{pages.UISettings, pages.UIItem{
+			ID: "display", Title: "笔记外观", Text: "调整列表的显示方式",
+			Fields: []pages.SettingField{
+				{ID: "dates", Title: "显示日期", Type: "toggle", Default: "true"},
+				{ID: "prefix", Title: "标题前缀", Type: "text"},
+				{ID: "density", Title: "行间距", Type: "select", Options: []string{"标准", "紧凑"}},
+			},
+		}},
+		{pages.UISidebar, pages.UIItem{ID: "open", Title: "查看笔记", Target: "list"}},
+		{pages.UIToolbar, pages.UIItem{ID: "options", Title: "笔记外观", Target: "display"}},
+		{pages.UIStatus, pages.UIItem{ID: "count", Title: "1 篇笔记", Target: "log"}},
+	}
+	for _, entry := range items {
+		if err := d.RegisterUI(owner, entry.region, entry.item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+~~~
+
+在 [cmd/aplaresearch/main.go](../cmd/aplaresearch/main.go) 的 `run` 函数中，保留已有的 `pages.New` 与 `defer desktop.Close()`，紧接着插入这段代码，位置在 `var ops op.Ops` 之前。
+
+~~~go
+if err := registerNotes(desktop); err != nil {
+	return err
+}
+~~~
+
+从项目根目录运行 `go run ./packaging app`，启动 `dist/` 下新生成的应用。点左侧「查看笔记」打开中间页，关闭标签后再点可以重开。右栏选「笔记详情」查看计数。点状态栏「1 篇笔记」展开底部日志，再点折叠。点顶部「笔记外观」或在设置中搜索「行间距」可打开同一分类。
+
+示例的笔记内容是固定文本。要让设置影响内容，在生成内容时调用 `d.SettingValue("notes", "display", "dates")`，处理返回的错误和字符串值，再用原 ID 注册更新后的文本。需要随每帧变化时可改用 `Draw`。
+
+### Go 方法
+
+在 Gio 窗口的事件循环所在 goroutine 调用，避免每一帧重复注册。`owner` 是内置功能的稳定标识，示例使用 `notes`。函数签名和校验规则见 [plugin_ui.go](../pages/plugin_ui.go)。
+
+| 方法 | 作用 |
+| --- | --- |
+| `d.RegisterUI(owner, region, item) error` | 注册一项或刷新同一区域、同一 ID 的已有项。新标签加入标签栏，保留当前焦点 |
+| `d.OpenUI(owner, id) error` | 打开标签、面板或设置分类。传入目标视图 ID，例如 `list` |
+| `d.CloseUI(owner, id)` | 隐藏指定视图，保留注册和按钮 |
+| `d.UnregisterUI(owner, id)` | 注销指定项，注销视图也会移除指向它的按钮。Go 调用可传空 ID 移除该 owner 的全部项 |
+| `d.SettingValue(owner, section, field) (string, error)` | 读取已注册字段的已保存值或默认值，未知分类或字段返回错误 |
+
+内置代码可用 `Draw func(pages.C, *pages.Desktop) pages.D` 自行绘制视图，和视图的 `Text` 二选一。设置分类也能用 `Draw` 代替 `Fields`，自绘控件自行管理数据。按钮在 `Target` 和 `OnClick func(*pages.Desktop)` 中选择一种。外部插件通过下文的宿主方法传递数据或页面模块，不能直接传入 Go 回调。
+
+## 外部插件如何注册界面
+
+先安装并启用 JSON-RPC 插件，打开工作区。在处理已声明的业务方法时向标准输出逐行发送请求，每发一条就从标准输入读一条回复，核对请求 ID 并处理错误。完成后再回复原业务调用。初始化阶段和 `stream` 插件不能反调，主题包不运行进程。桌面「请求参数」只填业务方法的参数。可参照[文件插件的页面注册](../plugins/files/main.go)和[安装步骤](external-plugins.md#第一次使用文件插件)。
+
+例如，先创建笔记页，再通过侧栏按钮打开。下表中的 `id` 是控件标识，外层 `jsonrpc` 消息中的 `id` 只用于配对请求和回复。以下四行按插件发送、宿主回复交替排列。
+
+~~~jsonl
+{"jsonrpc":"2.0","id":"r1","method":"apla.layout.registerTab","params":{"id":"list","title":"笔记","text":"第一篇笔记"}}
+{"jsonrpc":"2.0","id":"r1","result":{"ok":true}}
+{"jsonrpc":"2.0","id":"r2","method":"apla.layout.registerSidebarButton","params":{"id":"open","title":"查看笔记","target":"list"}}
+{"jsonrpc":"2.0","id":"r2","result":{"ok":true}}
+~~~
+
+### 七个注册位置和两个管理方法
+
+| 位置或操作 | Go 区域或方法 | 外部反调方法 | `params` 示例 |
+| --- | --- | --- | --- |
+| 中间标签页 | `pages.UITab` | `apla.layout.registerTab` | `{"id":"list","title":"笔记","text":"第一篇笔记"}` |
+| 原生文件编辑器 | 仅 `pages.UITab` | `apla.layout.registerPage` | `{"id":"files","title":"文件","kind":"editor","open":true}`，见[七个文件方法](#注册原生文件编辑器) |
+| [Vue 交互页面](#在工作台中嵌入-vue-页面) | `tab`、`right`、`bottom`、`settings` | `apla.layout.registerPage` | `{"id":"detail","title":"详情","entry":"detail.js","source":"export default {template:'<p>详情</p>'}","open":true}`，见 [ACP](../plugins/acp/) |
+| 右侧面板 | `pages.UIRight` | `apla.layout.registerRightPanel` | `{"id":"detail","title":"笔记详情","text":"已载入 1 篇"}` |
+| 底部面板 | `pages.UIBottom` | `apla.layout.registerBottomPanel` | `{"id":"log","title":"笔记日志","text":"加载完成"}` |
+| 设置分类 | `pages.UISettings` | `apla.settings.registerSection` | `{"id":"display","title":"笔记外观","fields":[{"id":"dates","title":"显示日期","type":"toggle","default":"true"}]}` |
+| 侧栏按钮 | `pages.UISidebar` | `apla.layout.registerSidebarButton` | `{"id":"open","title":"查看笔记","target":"list"}` |
+| 顶部工具栏按钮 | `pages.UIToolbar` | `apla.layout.registerToolbarButton` | `{"id":"options","title":"笔记外观","target":"display"}` |
+| 底部状态栏项 | `pages.UIStatus` | `apla.layout.registerStatusItem` | `{"id":"count","title":"1 篇笔记","target":"log"}` |
+| 读取设置 | `SettingValue` | `apla.settings.getValue` | `{"id":"display","field":"dates"}` |
+| 注销 | `UnregisterUI` | `apla.layout.unregister` | `{"id":"list"}` |
+
+注册和注销成功返回 `{"ok":true}`，读取设置返回形如 `{"value":"true"}` 的对象。外部注销必须指定 ID，重复注销同一 ID 也成功。需要启用后立即可见、点击时再运行插件的入口时，使用[清单中的侧栏入口](external-plugins.md#侧栏按钮与文件夹子项)。动态按钮直接打开已注册的目标。
+
+### 注册原生文件编辑器
+
+先按[文件插件入门](external-plugins.md#第一次使用文件插件)安装试用。这个页面分两处编译。
+
+- **桌面**用 `make app` 或 `go run ./packaging app` 编译 Gio 控件，包括[中间页与文件标签](../pages/code_page.go)、[文件树](../pages/file_tree.go)、[gvcode v0.8.2 编辑器与补全](../pages/code_syntax.go)和[查找替换](../pages/code_find.go)。新增或修改这些控件需要重新编译桌面。
+- **插件**用 `make files` 或 `go run ./packaging files` 把[页面注册](../plugins/files/main.go)、[目录操作](../plugins/files/files.go)、[文本读写](../plugins/files/text.go)和[搜索](../plugins/files/search.go)编进原生程序。安装时可在「本机 ZIP」选择 `dist/plugins/files.zip`，或在「目录 / Git」选择内核主机上的 `dist/plugins/files/`。插件与桌面之间只传协议数据，不动态加载 Go 源码或传递 Gio 控件。
+
+新版桌面检测到已启用的 `files` 插件和工作区后，会自动固定「文件」页，调用 `files.list` 列出工作目录。此时桌面会隐藏[清单](../plugins/files/plugin.json)中的重复按钮。其他插件也可以通过下面的请求注册编辑器。第二行是宿主的确认。
+
+~~~jsonl
+{"jsonrpc":"2.0","id":"files-page","method":"apla.layout.registerPage","params":{"id":"files","title":"文件","kind":"editor","open":true}}
+{"jsonrpc":"2.0","id":"files-page","result":{"ok":true}}
+~~~
+
+`kind:"editor"` **仅支持中间标签页**，省略 `region` 或填 `tab`。`open:true` 请求立即打开。不要传 Vue 的 `entry`、`source` 或 `methods`。**注册页面的插件自己提供下表中的 `files.*` 方法**。桌面按注册方的插件身份发起普通业务调用，方法名前缀固定，不随页面 ID 改名，也不占宿主反调次数。
+
+| 方法 | `params` 示例 | 成功时的 `result` 示例 |
+| --- | --- | --- |
+| `files.list` | `{"path":""}` 列出根目录，子目录传相对路径 | `{"entries":[{"name":"demo.go","dir":false}]}` |
+| `files.read` | `{"path":"demo.go"}` | `{"text":"package demo","revision":"…"}` |
+| `files.write` | `{"path":"demo.go","text":"package app","revision":"…"}` | `{"revision":"…"}`，返回写入后的版本 |
+| `files.create` | `{"path":"new.go","dir":false}` 新建空文件，建目录时传 `true` | `{"ok":true}` |
+| `files.copy` | `{"path":"new.go","to":"src/new.go"}`，复制文件或目录树，目标父目录须存在，目标不能已存在。文件插件 1.1.0 起支持 | `{"ok":true}` |
+| `files.rename` | `{"path":"new.go","to":"main.go"}`，可在同一文件系统内跨目录移动，目标不能已存在 | `{"ok":true}` |
+| `files.delete` | `{"path":"main.go"}`，只删文件或空目录 | `{"ok":true}` |
+| `files.search` | `{"query":"app"}`，区分大小写的字面搜索 | `{"matches":[{"path":"demo.go","line":1,"column":9,"text":"package app"}],"truncated":false}` |
+
+本机与 SSH 远端使用同一协议。所有文件方法都要求已打开工作目录。插件以所在内核提供的 `APLA_WORKSPACE` 为根，`path` 和 `to` 只传用 `/` 分隔的相对路径。搜索结果的行、列从 1 开始，列按 Unicode 码点计数。`truncated:true` 表示只返回部分结果。[文本和搜索限制](external-plugins.md#快捷键与使用范围)同样适用于远端。
+
+表中的 `…` 代表实际版本值。写入已有文件时传完整正文和最近一次读取或保存返回的 `revision`。示例插件按原始字节（含 BOM）计算 SHA-256，提交前再次核对版本。遇到冲突先保留编辑内容，重新读取并合并，再用新版本保存。
+
+### 在工作台中嵌入 Vue 页面
+
+[ACP 对话](external-plugins.md#让文件编辑器和-ai-对话并排显示)使用 `apla.layout.registerPage`。自己的 JSON-RPC 插件也能用相同的接口。以下是一条可直接由插件在处理 `sidebar.activate` 时写到标准输出的消息。发送后换行并刷新，等待相同 ID 的成功响应，再返回原侧栏调用的结果。
+
+~~~json
+{"jsonrpc":"2.0","id":"show-counter","method":"apla.layout.registerPage","params":{"id":"counter-right","title":"计数器","region":"right","open":true,"entry":"counter.js","source":"export default {data(){return {n:0}},template:'<button @click=\"n++\">已点击 {{n}} 次</button>'}"}}
+~~~
+
+| `region` | 显示位置 | 同时使用时的行为 |
+| --- | --- | --- |
+| `tab` 或省略 | 中间标签 | 选中该标签，其他标签保留 |
+| `right` | 右侧面板 | 可与中间的文件编辑器并排使用 |
+| `bottom` | 底部面板 | 点标题折叠，再点展开 |
+| `settings` | 设置页 | 直接注册时出现在设置导航中，也可从所属插件的详情访问 |
+
+- `open:true` 会立即选中当前工作区的目标页面。省略时只注册。同一区域也可以开多个页面，每个页面使用不同的 `id`。例如用 `counter-right-2` 再发一次上例，会出现第二个独立计数器。重用相同区域和 ID 时，保持入口、源码、类型和方法列表不变即可复用已挂载的页面。
+- `entry` 是以 `.js` 结尾的文件名。桌面执行的是 `source` 里的模块内容。需要调用插件时，在 `methods` 数组列出允许的方法名，在页面中用 `await apla.call('chat.info', {})` 这样的形式调用本插件。此例的计数器只使用 Vue 本地状态。
+- macOS 使用 WKWebView，Windows 使用 WebView2。每个页面都有独立视图，切换同一工作区的标签或折叠底部面板不会清空计数。Windows 缺少运行时或初始化失败时可用浏览器打开。切换工作区会保留各自的页面实例。关闭标签或工作区、停用插件或注销页面会断开相应页面服务，需要持久化的内容请提前保存。
+- 只改已有页面的标题时，调用 `apla.layout.updatePage`，传 `{"id":"counter-right","title":"第二轮计数"}`。该接口仅操作本插件在当前工作区的页面，返回 `{"ok":true}`。页面不存在时不会新建，已打开的页面保留当前选中状态和内容。
+
+### 提供插件设置页
+
+要让用户点击插件卡片时直接看到自己的 Vue 页面，在 JSON-RPC 插件的 `plugin.json` 中加入以下字段，保留原有 ID、版本和入口。
+
+~~~json
+{
+  "settingsPage": true,
+  "usage": "打开工作区。\n在设置中检查连接。",
+  "usageEn": "Open a workspace.\nCheck the connection in Settings."
+}
+~~~
+
+在 `plugin.initialize` 返回的方法列表里加入 `settings.page`。用户已启用插件并打开工作区后，首次进入详情中的「设置」时，桌面调用此方法，参数为 `{"language":"zh-CN"}` 或 `{"language":"en"}`。浏览列表只读取清单。返回值示例如下，使用与 `apla.layout.registerPage` 相同的页面格式，必须指定 `region: "settings"`，省略 `open` 或设为 `false`。
+
+~~~json
+{"id":"preferences","title":"连接设置","region":"settings","entry":"settings.js","source":"export default {template:'<p>连接由当前工作区管理。</p>'}","methods":[]}
+~~~
+
+桌面只在插件详情中挂载这个页面。为不同语言保持相同的页面 ID，切换语言后宿主会重新请求模块。需要读写配置时，在 `methods` 中列出本插件允许页面调用的方法，并用 `apla.call` 调用。实例见 [AI 对话的页面返回值](../plugins/acp/main.go)和 [Agent 编辑表单](../plugins/acp/settings.js)。页面按工作区和插件隔离，保存范围由插件自己的存储实现决定。
+
+简单开关、文本或选项也可以用 `apla.settings.registerSection` 注册。已注册的表单会显示在所属插件详情中。需要独立设置导航入口时，可在业务调用期间直接反调 `apla.layout.registerPage` 并指定 `region: "settings"`。此时可用 `open: true` 立即打开。
+
+### 让 Vue 页面跟随主题
+
+在组件样式中引用宿主提供的 CSS 变量。将颜色键中的点换成短横线，保留大小写并加上 `--vscode-` 前缀。例如，`sideBar.background` 对应 `var(--vscode-sideBar-background, #e0f5ec)`，逗号后是缺少该变量时的备用色。
+
+[页面宿主](../internal/vuepage/)随首屏提供配色，收到新配色时更新样式，无需重新挂载组件。需要手动重绘图表时，先读 `document.body.dataset.vscodeThemeKind`，再在 `window` 上监听 `apla-theme-change`。`event.detail.kind` 与 `body` 的主题类名一致，取值为 `vscode-light`、`vscode-dark`、`vscode-high-contrast` 或 `vscode-high-contrast-light`。同一类型下颜色也可能变化，重绘时从 `getComputedStyle(document.documentElement)` 重新读取 CSS 变量。
+
+调用 `apla.theme()` 可以取得当前 `{kind, colors}` 配色快照。`kind` 取值为 `vs`、`vs-dark`、`hc-black` 或 `hc-light`。`colors` 中的键省略 `--vscode-` 前缀，例如 `editor-background`。ACP 的独立 macOS 窗口在启动时使用这份快照，工作台内嵌页面则实时跟随编辑器。
+
+### 工作目录操作与子项
+
+左侧「已打开」中的每个目录都有独立的操作和子项。可查看[完整 JSON 交互和字段要求](external-plugins.md#目录操作与多级子项)。以下五个方法供已启用的 JSON-RPC 插件在打开的工作目录中反调。使用这些方法时，桌面从原调用取得目录和插件身份。
+
+| 方法 | 操作 | `params` 示例 |
+| --- | --- | --- |
+| `apla.workspace.registerAction` | 在目录旁的「…」中添加命令 | `{"id":"check","title":"检查目录","method":"sidebar.activate"}` |
+| `apla.workspace.registerItem` | 添加分组或可点击子项。先注册父项，再在子项中填写 `parent` | `{"id":"workspaceInfo","title":"工作区信息"}`，然后传 `{"id":"path","title":"工作区路径","parent":"workspaceInfo","method":"sidebar.activate"}` |
+| `apla.workspace.unregister` | 删除一个操作或一个子项及其后代 | `{"id":"workspaceInfo"}` |
+| `apla.workspace.refreshItems` | 当前目录重新查询本插件的 `sidebar.items`。用于动态刷新会话等列表，需要清单声明 `sidebar.folders: true` | `{}` |
+| `apla.workspace.clear` | 清空该插件在本目录中动态注册的操作与子项 | `{}` |
+
+以上方法成功时都返回 `{"ok":true}`。每个插件在每个目录最多注册 64 个操作和子项，与标签、按钮等控件分开计数。点击时桌面传入 `kind`（`action` 或 `item`）、`id`、`folder`。要提供重命名、置顶等额外命令，请为可点击子项声明 [actions 菜单](external-plugins.md#给工作区子项添加操作)。收起分组只改变可见性。关闭目录或停用插件会清理对应入口。代码见[目录注册](../pages/folder_registry.go)和[目录树](../pages/folder_tree.go)。
+
+### 字段与设置
+
+- 控件、字段和内置 owner 的 ID 长度为 1–64 个 ASCII 字符。首字符为字母或数字，后续还允许点、下划线和连字符。同一插件的控件 ID 跨区域唯一，同一设置分类内的字段 ID 唯一。
+- `title` 和选择项为 1–64 个字符，不能全为空白。标题、选择项、设置说明和单行文本不能含控制字符或换行。视图 `text` 使用 1–65536 字节的 UTF-8 非空白纯文本，可换行、滚动和选择。
+- 按钮的 `target` 只能指向本插件已经注册的标签、面板或设置分类。刷新同 ID 的内容不会强行重开已关闭的标签。外部控件标题带插件 ID，以便区分来源。
+- 设置分类的 `text` 和字段的 `description` 可省略，各最多 512 个字符。`fields` 包含 1–16 个字段。每个字段必填 `id`、`title`、`type`。用户可以按标题、说明和选项搜索。所有默认值与读取结果均为字符串。
+
+| `type` | 可用值与默认值 | 保存方式 |
+| --- | --- | --- |
+| `toggle` | `"true"` 或 `"false"`，默认 `"false"` | 切换时保存 |
+| `text` | 最多 512 个字符，默认空字符串 | 按回车或点「保存」 |
+| `select` | 必填 `options`，含 1–16 个互不重复的选项。`default` 取其中一项，省略时使用第一项 | 选择时保存 |
+
+### 作用范围与移除
+
+每次业务调用最多反调 16 次，所有方法合计。单条界面请求的 `params` 最多 128 KiB，`apla.layout.registerPage` 允许最多 1 MiB，仍要遵守[整行消息的长度限制](external-plugins.md#json-rpc-请求与错误)。每个外部插件在每个工作区会话最多注册 64 个界面控件。宿主根据客户端、会话和插件 ID 确定归属，参数中不要传 `owner`。请求按条生效，后续失败时可用原 ID 重试或逐项注销。
+
+内置注册跟随窗口。外部动态控件跟随工作区会话，切换工作区后分别显示。关闭工作区、断开连接、停用、升级、卸载或重启后需要重新注册。已失效的请求无法恢复旧控件。
+
+设置值保存在桌面账户的 `~/AplaResearch/Config/state.vscdb`。内置和外部插件分开保存，外部还按内核连接和根目录区分。同一内核上的不同工作区共享同一插件的已保存偏好。注销或停用保留配置。若旧值不再适用于新选项，读取时回到默认值。只在这里存放普通偏好，不存密码或令牌。
+
+## 内部服务方法索引
+
+[桌面入口](../pages/desktop.go)用 `pages.Page` 描述六个内置页面，包含 ID、标题、说明以及主视图 `Draw` 和侧栏 `Side`。内核另提供存储服务。插件可以用 `apla.plugins.list` 查询可用服务。[公开方法清单](../pages/host.go)共有 25 个方法，其中 10 个用于界面和插件设置，5 个用于工作目录操作与子项。下面列出另外 10 个方法，详见[桌面请求与返回值](external-plugins.md#桌面方法)和[存储参数](external-plugins.md#在自己的插件中调用存储接口)。
+
+| 服务 | 方法 | 用途 |
+| --- | --- | --- |
+| 工作区 | `apla.workspace.current` | 获取本次调用所属的目录 |
+| 布局 | `apla.layout.get` | 查询各栏可见性、宽度和比例 |
+| 设置 | `apla.settings.get` | 查询通知静音和启动偏好。读取插件字段用 `apla.settings.getValue` |
+| 插件 | `apla.plugins.list` | 列出内置服务及其公开方法和当前内核的外部包 |
+| 连接 | `apla.connection.status` | 获取连接状态和远端标记 |
+| 通知 | `apla.notification.show` | 将 `{"message":"加载完成"}` 发送到通知中心 |
+| 存储 | `apla.storage.get`、`apla.storage.set`、`apla.storage.delete`、`apla.storage.keys` | 按插件和 `global` 或 `workspace` 作用域读写数据 |
+
+Go 页面访问外部服务可使用 `Desktop.Call` 或 `Desktop.OpenStream`。这两个操作可能阻塞，应在窗口事件循环之外执行。外部协议见[调用流程](external-plugins.md#反调宿主)和[双向字节流](external-plugins.md#双向字节流)。

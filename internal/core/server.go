@@ -73,7 +73,14 @@ func snapshot(s *store.Store) *link.Snapshot {
 		out.Plugins = append(out.Plugins, link.Plugin{
 			ID: p.ID, Name: p.Name, Description: p.Description, Protocol: p.Protocol,
 			Executable: p.Executable, Version: p.Version, Enabled: enabled,
+			SettingsPage: p.SettingsPage, Usage: p.Usage, UsageEn: p.UsageEn,
 		})
+		if enabled && p.Protocol == "theme" {
+			if out.Themes == nil {
+				out.Themes = make(map[string]link.Theme)
+			}
+			out.Themes[p.ID] = p.Colors
+		}
 		if enabled && p.Protocol == "jsonrpc" && p.Sidebar != nil {
 			out.Sidebars = append(out.Sidebars, *p.Sidebar)
 		}
@@ -97,9 +104,14 @@ func (srv *server) dispatch(ctx context.Context, stream net.Conn, req link.Reque
 	if req.Version != link.Version {
 		return fmt.Errorf("不兼容的内核协议版本 %d", req.Version)
 	}
+	if req.Op != link.ArchiveOp && (req.ArchiveVersion != "" || req.ArchiveSize != 0) {
+		return errors.New("ZIP 上传参数不能用于普通请求")
+	}
 	s := srv.store
 	var err error
 	switch req.Op {
+	case link.ArchiveOp:
+		err = srv.receiveArchive(ctx, stream, req)
 	case "list":
 	case "workspace.browse":
 		path, folders, err := s.Browse(req.Path)
@@ -204,8 +216,8 @@ func (srv *server) changePackage(ctx context.Context, stream net.Conn, req link.
 				return err
 			}
 		}
-		// Download without holding either lock. Recheck running here and
-		// let Store.Update revalidate the installed package and opt-in.
+		// Download without holding either lock. Both operations recheck
+		// the current version and enabled state before publication.
 		download, cancel := context.WithTimeout(ctx, 100*time.Second)
 		defer cancel()
 		dir, cleanup, err := srv.fetch(download, req.Path)
@@ -218,21 +230,34 @@ func (srv *server) changePackage(ctx context.Context, stream net.Conn, req link.
 		}
 		req.Path = dir
 	}
+	lock := srv.packageLock(ctx)
 	if req.Op == "install" {
-		return srv.store.Install(req.Path)
+		return srv.store.InstallWithLock(req.Path, lock)
 	}
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	unlock, err := lock(req.ID)
+	if err != nil {
 		return err
 	}
-	if srv.running[req.ID] != 0 {
-		return errRunning
-	}
+	defer unlock()
 	if req.Op == "update" {
 		return srv.store.Update(req.ID, req.Path)
 	}
 	return srv.store.Uninstall(req.ID)
+}
+
+func (srv *server) packageLock(ctx context.Context) func(string) (func(), error) {
+	return func(id string) (func(), error) {
+		srv.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			srv.mu.Unlock()
+			return nil, err
+		}
+		if srv.running[id] != 0 {
+			srv.mu.Unlock()
+			return nil, errRunning
+		}
+		return srv.mu.Unlock, nil
+	}
 }
 
 func (srv *server) find(id string) (store.Plugin, error) {

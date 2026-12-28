@@ -15,6 +15,8 @@ const Version = 2
 type Plugin struct {
 	ID, Name, Description, Protocol, Executable, Version string
 	Enabled                                              bool
+	SettingsPage                                         bool   `json:",omitempty"`
+	Usage, UsageEn                                       string `json:",omitempty"`
 }
 type Snapshot struct {
 	Platform        string // Core GOOS-GOARCH. Empty on older v2 cores.
@@ -22,7 +24,8 @@ type Snapshot struct {
 	Recent          []string
 	OpenWorkspaces  []string // Missing on older v2 cores.
 	Plugins         []Plugin
-	Sidebars        []Sidebar `json:",omitempty"`
+	Sidebars        []Sidebar        `json:",omitempty"`
+	Themes          map[string]Theme `json:",omitempty"`
 	Warning         string
 }
 type Request struct {
@@ -32,12 +35,15 @@ type Request struct {
 	Params               json.RawMessage
 	HostCalls            bool    `json:",omitempty"`
 	Workspace            *string `json:",omitempty"`
+	ArchiveVersion       string  `json:",omitempty"`
+	ArchiveSize          int64   `json:",omitempty"`
 }
 type Reply struct {
-	Error    string
-	Snapshot *Snapshot
-	Result   json.RawMessage
-	Callback *Request `json:",omitempty"`
+	Error        string
+	Snapshot     *Snapshot
+	Result       json.RawMessage
+	Callback     *Request `json:",omitempty"`
+	ArchiveReady bool     `json:",omitempty"`
 }
 
 var repositoryURL = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)

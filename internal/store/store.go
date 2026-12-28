@@ -26,8 +26,11 @@ type Store struct {
 type Plugin struct {
 	Enabled                                  bool
 	ID, Name, Description, Protocol, Version string
+	SettingsPage                             bool
+	Usage, UsageEn                           string
 	Executable, DataPath, LogPath            string
 	Sidebar                                  *link.Sidebar
+	Colors                                   link.Theme
 }
 
 var validID = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
@@ -191,6 +194,10 @@ func externalID(id string) bool {
 
 // readPackage validates a source, staged or installed package without executing it.
 func readPackage(dir, id string) (Plugin, error) {
+	return validatePackage(dir, id, false)
+}
+
+func validatePackage(dir, id string, restoreEntryMode bool) (Plugin, error) {
 	if err := directory(dir, false); err != nil {
 		return Plugin{}, err
 	}
@@ -204,8 +211,10 @@ func readPackage(dir, id string) (Plugin, error) {
 	}
 	var m struct {
 		ID, Name, Description, Protocol, Version string
+		SettingsPage, Usage, UsageEn             json.RawMessage
 		Entry, Platform, Entries                 json.RawMessage
 		Sidebar                                  *link.Sidebar
+		Colors                                   link.Theme
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return Plugin{}, err
@@ -215,6 +224,34 @@ func readPackage(dir, id string) (Plugin, error) {
 	}
 	if m.Protocol == "" {
 		m.Protocol = "jsonrpc"
+	}
+	p := Plugin{ID: m.ID, Name: m.Name, Description: m.Description, Protocol: m.Protocol, Version: m.Version}
+	if m.SettingsPage != nil {
+		if string(m.SettingsPage) == "null" || json.Unmarshal(m.SettingsPage, &p.SettingsPage) != nil {
+			return Plugin{}, errors.New("settingsPage must be a boolean")
+		}
+		if p.SettingsPage && m.Protocol != "jsonrpc" {
+			return Plugin{}, errors.New("settingsPage requires jsonrpc")
+		}
+	}
+	if p.Usage, err = parseUsage(m.Usage); err != nil {
+		return Plugin{}, fmt.Errorf("usage: %w", err)
+	}
+	if p.UsageEn, err = parseUsage(m.UsageEn); err != nil {
+		return Plugin{}, fmt.Errorf("usageEn: %w", err)
+	}
+	if m.Protocol == "theme" {
+		if m.Entry != nil || m.Platform != nil || m.Entries != nil || m.Sidebar != nil {
+			return Plugin{}, errors.New("主题包不能包含可执行入口、平台或侧栏")
+		}
+		if err := m.Colors.Validate(); err != nil {
+			return Plugin{}, err
+		}
+		p.Colors = m.Colors
+		return p, nil
+	}
+	if m.Colors != nil {
+		return Plugin{}, errors.New("只有 theme 插件可以声明 colors")
 	}
 	if m.Protocol != "jsonrpc" && m.Protocol != "stream" {
 		return Plugin{}, fmt.Errorf("unsupported protocol: %q", m.Protocol)
@@ -243,10 +280,36 @@ func readPackage(dir, id string) (Plugin, error) {
 	if err != nil {
 		return Plugin{}, err
 	}
-	if !strings.HasPrefix(Platform, "windows-") && mode&0111 == 0 {
+	needsExec := !strings.HasPrefix(Platform, "windows-") && mode&0111 == 0
+	if needsExec && !restoreEntryMode {
 		return Plugin{}, fmt.Errorf("entry is not executable: %s (请在内核主机上为入口添加执行权限)", executable)
 	}
-	return Plugin{ID: m.ID, Name: m.Name, Description: m.Description, Protocol: m.Protocol, Version: m.Version, Executable: executable, Sidebar: m.Sidebar}, nil
+	if err := checkNative(executable, Platform); err != nil {
+		return Plugin{}, err
+	}
+	if needsExec {
+		if err := os.Chmod(executable, 0700); err != nil {
+			return Plugin{}, err
+		}
+	}
+	p.Executable, p.Sidebar = executable, m.Sidebar
+	return p, nil
+}
+
+func parseUsage(raw json.RawMessage) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	var text string
+	if raw[0] != '"' || !utf8.Valid(raw) || json.Unmarshal(raw, &text) != nil || len(text) > 4096 {
+		return "", errors.New("expected a UTF-8 string of at most 4096 bytes")
+	}
+	for _, r := range text {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+			return "", errors.New("invalid control character")
+		}
+	}
+	return text, nil
 }
 
 func validateSidebar(sidebar *link.Sidebar) error {

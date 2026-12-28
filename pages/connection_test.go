@@ -386,6 +386,16 @@ func fixtureCoreDir(t *testing.T) string {
 // The loopback server speaks the core wire protocol over an in-process SSH channel.
 func connectionServer(t *testing.T, outcome func(int) string) sshProfile {
 	t.Helper()
+	return connectionServerWithCore(t, outcome, serveFixtureCore)
+}
+
+func connectionServerWithCore(t *testing.T, outcome func(int) string, serve func(ssh.Channel, string)) sshProfile {
+	t.Helper()
+	return connectionServerAuth(t, outcome, serve, nil)
+}
+
+func connectionServerAuth(t *testing.T, outcome func(int) string, serve func(ssh.Channel, string), public ssh.PublicKey) sshProfile {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -405,6 +415,15 @@ func connectionServer(t *testing.T, outcome func(int) string) sshProfile {
 		}
 		return nil, errors.New("unexpected credentials")
 	}}
+	if public != nil {
+		server.PasswordCallback = nil
+		server.PublicKeyCallback = func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if meta.User() == "alice" && slices.Equal(public.Marshal(), key.Marshal()) {
+				return nil, nil
+			}
+			return nil, errors.New("unexpected public key")
+		}
+	}
 	server.AddHostKey(signer)
 	go func() {
 		for n := 0; ; n++ {
@@ -412,7 +431,7 @@ func connectionServer(t *testing.T, outcome func(int) string) sshProfile {
 			if err != nil {
 				return
 			}
-			go serveConnectionFixture(raw, server, outcome(n))
+			go serveConnectionFixture(raw, server, outcome(n), serve)
 		}
 	}()
 	return sshProfile{Target: "alice@127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, Auth: "password", Fingerprint: ssh.FingerprintSHA256(signer.PublicKey())}
@@ -547,7 +566,7 @@ func TestConnectionSyncProgress(t *testing.T) {
 	}
 }
 
-func serveConnectionFixture(raw net.Conn, server *ssh.ServerConfig, failure string) {
+func serveConnectionFixture(raw net.Conn, server *ssh.ServerConfig, failure string, serve func(ssh.Channel, string)) {
 	defer raw.Close()
 	raw.SetDeadline(time.Now().Add(15 * time.Second))
 	conn, chans, reqs, err := ssh.NewServerConn(raw, server)
@@ -589,7 +608,7 @@ func serveConnectionFixture(raw net.Conn, server *ssh.ServerConfig, failure stri
 				return
 			}
 		case "start":
-			serveFixtureCore(stream, failure)
+			serve(stream, failure)
 			return
 		}
 		stream.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))

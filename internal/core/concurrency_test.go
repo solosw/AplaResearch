@@ -55,8 +55,8 @@ func TestCloseWorkspaceWithBlockedStdin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fixture(t, s.Root, "blocked", "stream", `printf '%s' "$$" > pid; exec /bin/sleep 60`)
-	fixture(t, s.Root, "echo", "stream", "exec /bin/cat")
+	fixture(t, s.Root, "blocked", "stream", "blocked")
+	fixture(t, s.Root, "echo", "stream", "cat")
 	for _, id := range []string{"blocked", "echo"} {
 		if err := s.SetEnabled(id, true); err != nil {
 			t.Fatal(err)
@@ -144,8 +144,8 @@ func TestConcurrentCores(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	a, first := startCore(t)
-	fixture(t, a.Root, "demo", "stream", "read -r finish")
-	fixture(t, a.Root, "other", "stream", "exit 0")
+	fixture(t, a.Root, "demo", "stream", "wait")
+	fixture(t, a.Root, "other", "stream", "noop")
 	if err := a.SetEnabled("demo", true); err != nil {
 		t.Fatal(err)
 	}
@@ -154,8 +154,12 @@ func TestConcurrentCores(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(next, "Plugins"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	fixture(t, next, "demo", "stream", ": > ran")
+	fixture(t, next, "demo", "stream", "marker")
 	src := filepath.Join(next, "Plugins/demo")
+	manifest := `{"id":"demo","name":"demo","version":"2","protocol":"stream","entry":"marker.exe"}`
+	if err := os.WriteFile(filepath.Join(src, "plugin.json"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var streams []net.Conn
 	// Close the second core first. Its Store must still see the first core's lock.
 	for _, c := range []*link.Client{second, first} {
@@ -177,7 +181,7 @@ func TestConcurrentCores(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ch := range streams {
-		for _, err := range []error{b.CheckUpdate("demo"), b.Update("demo", src), b.Uninstall("demo")} {
+		for _, err := range []error{b.CheckUpdate("demo"), b.Install(src), b.Update("demo", src), b.Uninstall("demo")} {
 			if !errors.Is(err, store.ErrRunning) {
 				t.Fatalf("expected running plugin: %v", err)
 			}

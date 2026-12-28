@@ -7,6 +7,7 @@ import (
 
 	"aplaresearch/internal/link"
 
+	"gioui.org/font"
 	"gioui.org/io/pointer"
 	"gioui.org/io/semantic"
 	"gioui.org/layout"
@@ -21,22 +22,39 @@ import (
 func LayoutPlugin() Page {
 	var splitter paneSplitter
 	return Page{ID: "apla.layout", Title: "布局", Description: "插件入口、工作区目录树与三栏布局。", Draw: func(g C, d *Desktop) D {
-		workspace := d.page("apla.workspace")
-		if d.prefs.HideLeft && d.prefs.HideCenter && (d.prefs.HideRight || workspace.Side == nil) {
+		right := d.uiItems(UIRight)
+		hasRight := len(right) != 0
+		if d.prefs.HideLeft && d.prefs.HideCenter && (d.prefs.HideRight || !hasRight) {
 			d.prefs.HideCenter = false
 		}
 		var panes [3]W
-		if !d.prefs.HideLeft {
-			panes[0] = d.sidebar
+		if d.prefs.HideLeft {
+			d.tree.menu.dismiss(d)
+		} else {
+			panes[0] = box(d.color("sideBar.background", d.colors.Background), 0, d.sidebar)
 		}
 		if !d.prefs.HideCenter {
-			panes[1] = toolPane(d, workspace.Draw)
+			panes[1] = d.workbenchPane(UITab, d.openTabs())
 		}
-		if !d.prefs.HideRight && workspace.Side != nil {
-			panes[2] = toolPane(d, workspace.Side)
+		if !d.prefs.HideRight && hasRight {
+			panes[2] = d.workbenchPane(UIRight, right)
 		}
 		body := func(g C) D { return splitter.layout(g, d, panes) }
-		workbench := inset(8, 8, col(5, fixed(d.workspaceHeader), grow(body)))
+		rows := []layout.FlexChild{}
+		if d.prefs.HideCenter {
+			rows = append(rows, fixed(func(g C) D {
+				return d.workspaceHeader(g, inset(8, 5, d.singleLine(d.workspaceName(), d.colors.Muted)), nil)
+			}))
+		}
+		rows = append(rows, grow(body))
+		if panels := d.uiItems(UIBottom); len(panels) != 0 {
+			rows = append(rows, fixed(d.bottomArea(panels)))
+		}
+		if status := d.uiItems(UIStatus); len(status) != 0 {
+			bar := d.uiStrip(&d.uiBars.status, status, "")
+			rows = append(rows, fixed(box(d.color("statusBar.background", d.colors.Background), 6, bar)))
+		}
+		workbench := inset(8, 0, col(5, rows...))
 		w := d.tree.closing
 		if w == nil {
 			return workbench(g)
@@ -54,6 +72,22 @@ func LayoutPlugin() Page {
 	}}
 }
 
+func (d *Desktop) workbenchPane(region UIRegion, entries []*uiEntry) W {
+	pane := d.uiPane(region, entries)
+	bg := d.color("editor.background", d.colors.Surface)
+	if region == UIRight {
+		bg = d.color("panel.background", d.colors.Surface)
+	}
+	border := widget.Border{Width: 1, CornerRadius: 16, Color: d.color("panel.border", d.colors.Border)}
+	return inset(0, 8, func(g C) D {
+		return border.Layout(g, func(g C) D {
+			defer clip.UniformRRect(image.Rectangle{Max: g.Constraints.Max}, g.Dp(16)).Push(g.Ops).Pop()
+			fill(g, bg, 0)
+			return pane(g)
+		})
+	})
+}
+
 func (d *Desktop) revealWorkspace() {
 	if d.prefs.HideCenter {
 		d.prefs.HideCenter = false
@@ -62,9 +96,12 @@ func (d *Desktop) revealWorkspace() {
 	d.show("apla.workspace")
 }
 
-func toolPane(d *Desktop, draw func(C, *Desktop) D) W {
-	return box(white, 14, func(g C) D {
-		defer clip.UniformRRect(image.Rectangle{Max: g.Constraints.Max}, g.Dp(14)).Push(g.Ops).Pop()
+func toolPane(d *Desktop, region UIRegion, draw func(C, *Desktop) D) W {
+	bg := d.color("editor.background", d.colors.Surface)
+	if region != UITab {
+		bg = d.color("panel.background", d.colors.Surface)
+	}
+	return box(bg, 0, func(g C) D {
 		pad := unit.Dp(18)
 		if g.Constraints.Max.X < g.Dp(450) {
 			pad = 12
@@ -87,6 +124,7 @@ var toolIcons = map[string]*widget.Icon{
 	"apla.connection":   navIcon(icons.ContentLink),
 	"apla.notification": navIcon(icons.SocialNotificationsNone),
 	"apla.settings":     navIcon(icons.ActionSettings),
+	"apla.appearance":   navIcon(icons.ImagePalette),
 }
 var (
 	closeIcon     = navIcon(icons.NavigationClose)
@@ -99,6 +137,7 @@ var (
 	expandIcon    = navIcon(icons.NavigationChevronLeft)
 	collapseIcon  = navIcon(icons.NavigationChevronRight)
 	hostIcon      = navIcon(icons.HardwareDesktopMac)
+	chatIcon      = navIcon(icons.CommunicationChatBubbleOutline)
 )
 
 func glyph(icon *widget.Icon, size unit.Dp, fg color.NRGBA) W {
@@ -113,14 +152,54 @@ func (d *Desktop) singleLine(s string, fg color.NRGBA) W {
 		l := material.Label(d.Theme, 13, s)
 		l.Color = fg
 		l.MaxLines = 1
+		l.Font = d.textFont(l.Font)
 		return l.Layout(g)
 	}
 }
 
 // Navigation controls use quiet hover feedback and a single clickable hit area.
 func (d *Desktop) navButton(id, title string, selected bool, child W, activate func()) W {
+	return d.navControl(id, title, selected, func(hot bool) W {
+		if hot {
+			return box(d.color("toolbar.hoverBackground", d.colors.hover()), 7, child)
+		}
+		return child
+	}, activate)
+}
+
+type listText struct {
+	normal, muted, accent color.NRGBA
+}
+
+// Selection and hover colors apply to the whole row, including secondary labels.
+func (d *Desktop) listColors(selected, hot bool) listText {
+	key := "sideBar.foreground"
+	if hot {
+		key = "list.hoverForeground"
+	} else if selected {
+		key = "list.activeSelectionForeground"
+	}
+	return listText{d.color(key, d.colors.Text), d.color(key, d.colors.Muted), d.color(key, d.colors.Accent)}
+}
+
+func (d *Desktop) listButton(id, title string, selected bool, child func(listText) W, activate func()) W {
+	return d.navControl(id, title, selected, func(hot bool) W {
+		content := child(d.listColors(selected, hot && !selected))
+		if hot && !selected {
+			return box(d.color("list.hoverBackground", d.colors.hover()), 5, content)
+		}
+		return content
+	}, activate)
+}
+
+func (d *Desktop) navControl(id, title string, selected bool, content func(hot bool) W, activate func()) W {
 	return func(g C) D {
-		b := d.button("layout:" + id)
+		return d.navClickable(d.button("layout:"+id), title, selected, content, activate)(g)
+	}
+}
+
+func (d *Desktop) navClickable(b *widget.Clickable, title string, selected bool, content func(hot bool) W, activate func()) W {
+	return func(g C) D {
 		if b.Clicked(g) {
 			activate()
 			d.invalidate()
@@ -130,10 +209,7 @@ func (d *Desktop) navButton(id, title string, selected bool, child W, activate f
 			semantic.DescriptionOp(title).Add(g.Ops)
 			semantic.SelectedOp(selected).Add(g.Ops)
 			pointer.CursorPointer.Add(g.Ops)
-			if b.Hovered() || g.Focused(b) {
-				return box(color.NRGBA{A: 12}, 7, child)(g)
-			}
-			return child(g)
+			return content(b.Hovered() || g.Focused(b))(g)
 		})
 	}
 }
@@ -143,72 +219,136 @@ type treeState struct {
 	expanded         map[string]bool
 	current          string
 	closing          *workspaceSession
+	menu             workspaceMenu
+	hovered          *widget.Clickable
+	heights          []int
+	drawing          int
 }
 
 func (d *Desktop) sidebar(g C) D {
 	var parts []layout.FlexChild
-	if buttons := d.sidebarButtons(); len(buttons) > 0 {
+	buttons, entries := d.sidebarButtons(), d.uiItems(UISidebar)
+	if count := len(buttons) + len(entries); count > 0 {
 		parts = append(parts, fixed(func(g C) D {
 			g.Constraints.Max.Y /= 3
 			d.tree.entries.Axis = layout.Vertical
-			return material.List(d.Theme, &d.tree.entries).Layout(g, len(buttons), func(g C, i int) D {
-				return d.pluginEntry(g, buttons[i], nil)
+			return d.themedList(&d.tree.entries).Layout(g, count, func(g C, i int) D {
+				if i < len(buttons) {
+					return d.pluginEntry(g, buttons[i], nil)
+				}
+				return d.uiButton(entries[i-len(buttons)], false)(g)
 			})
 		}))
 	}
-	heading := row(2, grow(inset(8, 0, d.label("工作区", 12, quiet, true))),
-		fixed(d.navButton("refresh", "刷新工作区子项", false, inset(5, 6, glyph(refreshIcon, 16, quiet)), d.refreshSidebar)),
-		fixed(d.navButton("open", "打开文件夹", false, inset(5, 6, glyph(addFolderIcon, 18, ink)), d.pickFolder)),
-		fixed(d.navButton("open-remote", "选择文件夹所在的主机", false, inset(4, 6, glyph(downIcon, 18, ink)), d.chooseWorkspaceTarget)))
-	settings := []layout.FlexChild{fixed(glyph(toolIcons["apla.settings"], 17, ink)), grow(d.label("设置", 14, ink, false))}
+	fg := d.color("sideBar.foreground", d.colors.Text)
+	muted := d.color("sideBar.foreground", d.colors.Muted)
+	heading := row(0, grow(inset(6, 0, d.treeLabel(d.tr("工作区", "Workspace"), d.color("sideBarTitle.foreground", fg), true))),
+		fixed(d.navButton("refresh", d.tr("刷新工作区子项", "Refresh workspace items"), false, inset(5, 6, glyph(refreshIcon, 16, muted)), d.refreshSidebar)),
+		fixed(d.navButton("open", d.tr("打开文件夹", "Open folder"), false, inset(5, 6, glyph(addFolderIcon, 18, fg)), d.pickFolder)),
+		fixed(d.navButton("open-remote", d.tr("选择文件夹所在的主机", "Choose host"), false, inset(4, 6, glyph(downIcon, 18, fg)), d.chooseWorkspaceTarget)))
+	settings := []layout.FlexChild{fixed(glyph(toolIcons["apla.settings"], 17, fg)), grow(d.label(d.tr("设置", "Settings"), 14, fg, false))}
 	if n := d.unread(); n > 0 {
-		settings = append(settings, fixed(box(teal, 10, inset(6, 2, d.label(strconv.Itoa(n), 11, white, true)))))
+		settings = append(settings, fixed(box(d.colors.Accent, 10, inset(6, 2, d.label(strconv.Itoa(n), 11, d.colors.OnAccent, true)))))
 	}
-	parts = append(parts, fixed(inset(8, 3, rule)), fixed(heading), grow(d.folderTree), fixed(inset(8, 3, rule)),
-		fixed(d.navButton("apla.settings", "设置", false, inset(10, 9, row(9, settings...)), func() { d.show("apla.settings") })))
-	return inset(3, 4, col(4, parts...))(g)
+	parts = append(parts, fixed(heading), grow(d.folderTree), fixed(inset(8, 3, d.rule)),
+		fixed(d.navButton("apla.settings", d.tr("设置", "Settings"), false, inset(10, 9, row(9, settings...)), func() { d.show("apla.settings") })))
+	return inset(3, 8, col(3, parts...))(g)
 }
 
 func folderKey(endpoint, dir string) string {
 	return endpoint + "\x00" + dir
 }
 
+func (d *Desktop) treeLabel(text string, fg color.NRGBA, heading bool) W {
+	return func(g C) D {
+		label := material.Label(d.Theme, 12.5, text)
+		label.Color, label.MaxLines = fg, 1
+		if heading {
+			label.Font.Weight = font.SemiBold
+		}
+		label.Font = d.textFont(label.Font)
+		return label.Layout(g)
+	}
+}
+
 func (d *Desktop) pluginEntry(g C, item sidebarItem, w *workspaceSession) D {
+	title := d.sidebarItemTitle(item)
+	chat := item.Folder == "" && item.Plugin == "acp" && item.ID == "chat"
 	g.Constraints.Min.X = g.Constraints.Max.X
-	fg := ink
-	if item.Active {
-		fg = teal
+	label := func(c listText) W {
+		fg := c.normal
+		if item.Active && !item.chatRecord() {
+			fg = c.accent
+		}
+		if item.Folder == "" {
+			icon := toolIcons["apla.plugins"]
+			if chat {
+				return inset(11, 8, row(8, fixed(glyph(chatIcon, 17, fg)), grow(d.treeLabel(title, fg, true))))
+			}
+			return inset(8, 7, row(7, fixed(glyph(icon, 16, fg)), grow(d.singleLine(title, fg))))
+		}
+		left := unit.Dp(28)
+		text := d.treeLabel(title, fg, false)
+		if item.chatRecord() {
+			name, _, pinned := item.chatLabel()
+			text = d.treeLabel(name, fg, false)
+			if pinned {
+				left = 8
+				text = row(6, fixed(glyph(workspacePin, 14, c.muted)), grow(text))
+			}
+		}
+		return func(g C) D {
+			return layout.Inset{Left: left, Right: 4}.Layout(g, func(g C) D {
+				return layout.Center.Layout(g, func(g C) D { g.Constraints.Min.X = g.Constraints.Max.X; return text(g) })
+			})
+		}
 	}
-	enabled := !item.Disabled && (w != nil || !d.disconnected)
-	if !enabled {
-		fg = quiet
-	}
-	label := d.singleLine(item.Title, fg)
 	kind, endpoint, dir := "entry:", d.endpoint, d.workspace
 	if item.Folder != "" {
 		kind, dir = "child:", item.Folder
 		if w != nil {
 			endpoint = w.endpoint
 		}
-	} else {
-		label = row(9, fixed(glyph(toolIcons["apla.plugins"], 16, fg)), grow(label))
 	}
-	content := inset(10, 8, label)
-	if item.Active {
-		content = box(white, 8, content)
-	}
-	if enabled {
+	var content W
+	if !item.Disabled && (w != nil || !d.disconnected) {
 		key := kind + strconv.Quote(item.Plugin) + ":" + strconv.Quote(item.ID) + ":" + folderKey(endpoint, dir)
-		content = d.navButton(key, item.Title, item.Active, content, func() {
+		activate := func() {
 			if w == nil {
 				d.activateSidebar(item)
 			} else {
 				d.activateSessionItem(w, item)
 			}
-		})
+		}
+		if rename := item.menu.rename(); item.chatRecord() && rename != nil {
+			if click, ok := d.button("layout:" + key).Update(g); ok {
+				if click.NumClicks == 2 {
+					d.startItemPrompt(g, w, item, rename)
+				} else {
+					activate()
+				}
+				d.invalidate()
+			}
+		}
+		content = d.listButton(key, title, item.Active, label, activate)
+	} else {
+		disabled := d.color("disabledForeground", d.colors.Muted)
+		content = label(listText{normal: disabled, accent: disabled})
+	}
+	if chat {
+		edge := d.color("button.border", d.colors.Border)
+		bg := d.color("button.secondaryBackground", d.colors.Surface)
+		if item.Active {
+			edge = d.color("focusBorder", d.colors.Accent)
+			bg = d.color("list.activeSelectionBackground", d.colors.Selection)
+		}
+		return widget.Border{Color: edge, Width: 1, CornerRadius: 9}.Layout(g, box(bg, 9, content))
+	} else if item.Active && item.Folder == "" {
+		content = box(d.color("list.activeSelectionBackground", d.colors.Surface), 8, content)
 	}
 	if item.Folder != "" {
-		return layout.Inset{Left: 19}.Layout(g, content)
+		g.Constraints.Min.Y = max(g.Dp(22), g.Sp(19))
+		g.Constraints.Max.Y = g.Constraints.Min.Y
 	}
 	return content(g)
 }
@@ -253,7 +393,8 @@ func (d *Desktop) folderTree(g C) D {
 		}
 	}
 	current := folderKey(d.endpoint, d.workspace)
-	rows := []W{inset(8, 5, d.label("已打开", 12, quiet, true))}
+	section := d.color("sideBarSectionHeader.foreground", d.color("sideBar.foreground", d.colors.Muted))
+	var rows []W
 	for _, w := range opened {
 		endpoint, dir := location(w)
 		key := folderKey(endpoint, dir)
@@ -261,10 +402,13 @@ func (d *Desktop) folderTree(g C) D {
 			tree.expanded[key] = true
 			pos := tree.folders.Position
 			if len(rows) < pos.First || len(rows) >= pos.First+pos.Count {
-				tree.folders.ScrollTo(len(rows) - 1)
+				tree.folders.ScrollTo(max(0, len(rows)-1))
 			}
 		}
 		rows = append(rows, d.folderRow(w, endpoint, dir, names[folderName(endpoint, dir)] > 1))
+		if w != nil && tree.expanded[key] && len(w.folders.entries) != 0 {
+			rows = d.folderEntryRows(rows, w)
+		}
 		if tree.expanded[key] {
 			var items []sidebarItem
 			if w == nil {
@@ -273,7 +417,10 @@ func (d *Desktop) folderTree(g C) D {
 				items = d.sessionItems(w)
 			}
 			for _, item := range items {
-				rows = append(rows, func(g C) D { return d.pluginEntry(g, item, w) })
+				if item.newChatAction() {
+					continue
+				}
+				rows = d.itemRows(rows, w, item, func(g C) D { return d.pluginEntry(g, item, w) })
 			}
 		}
 	}
@@ -289,80 +436,102 @@ func (d *Desktop) folderTree(g C) D {
 	}
 	tree.current = current
 	if len(opened) == 0 {
-		rows = append(rows, inset(8, 6, d.sub("暂无打开的文件夹")))
+		rows = append(rows, inset(8, 6, d.label(d.tr("暂无打开的文件夹", "No folders open"), 13, d.color("sideBar.foreground", d.colors.Muted), false)))
 	}
 	if len(recent) > 0 {
-		rows = append(rows, inset(8, 8, col(5, fixed(rule), fixed(d.label("最近使用", 12, quiet, true)), fixed(d.sub(d.endpoint)))))
+		rows = append(rows, inset(8, 6, col(6, fixed(d.rule), fixed(row(6, fixed(d.treeLabel(d.tr("最近使用", "Recent"), section, true)), grow(d.treeLabel(d.connectionLabel(d.endpoint), section, false)))))))
 		for _, dir := range recent {
 			rows = append(rows, d.recentRow(dir, names[folderName(d.endpoint, dir)] > 1))
 		}
 	}
 	tree.folders.Axis = layout.Vertical
-	return material.List(d.Theme, &tree.folders).Layout(g, len(rows), func(g C, i int) D {
+	tree.menu.index = -1
+	if len(tree.heights) < len(rows) {
+		tree.heights = make([]int, len(rows))
+	}
+	view := d.themedList(&tree.folders)
+	view.Track.MinorPadding, view.Indicator.MinorWidth = 1, 3
+	dims := view.Layout(g, len(rows), func(g C, i int) D {
+		tree.drawing = i
 		g.Constraints.Min.X = g.Constraints.Max.X
-		return rows[i](g)
+		dim := rows[i](g)
+		tree.heights[i] = dim.Size.Y
+		return dim
 	})
+	if at, ok := secondaryPress(g, tree, dims.Size); ok && tree.menu.popup.visible {
+		// A right click is already in viewport coordinates. Do not reconstruct
+		// it from a row measured again after hover, scrolling or font changes.
+		tree.menu.pointerAt = &at
+	}
+	tree.menu.draw(g, d)
+	return dims
 }
 
 func (d *Desktop) folderRow(w *workspaceSession, endpoint, dir string, duplicate bool) W {
 	key := folderKey(endpoint, dir)
-	title := endpoint + " · " + dir
+	title := d.connectionLabel(endpoint) + " · " + dir
 	active := w == d.active
 	arrow, folder := collapseIcon, folderIcon
 	if d.tree.expanded[key] {
 		arrow, folder = downIcon, toolIcons["apla.workspace"]
 	}
-	fold := d.navButton("fold:"+key, "展开或折叠 "+title, d.tree.expanded[key], inset(3, 8, glyph(arrow, 16, quiet)), func() {
+	muted := d.listColors(active, false).muted
+	fold := d.navButton("fold:"+key, d.tr("展开或折叠 ", "Toggle ")+title, d.tree.expanded[key], inset(2, 4, glyph(arrow, 15, muted)), func() {
 		d.tree.expanded[key] = !d.tree.expanded[key]
 	})
-	fg := ink
-	if active {
-		fg = teal
+	running := d.sessionRunning(w)
+	if running {
+		title += d.tr(" · 运行中", " · Running")
 	}
-	labels := []layout.FlexChild{fixed(row(5, fixed(glyph(folder, 16, fg)), grow(d.singleLine(folderName(endpoint, dir), fg))))}
-	if endpoint != "本机" || duplicate {
-		labels = append(labels, fixed(d.sub(endpoint)))
-	}
-	if duplicate {
-		labels = append(labels, fixed(d.singleLine(folderParent(endpoint, dir), quiet)))
-	}
-	if d.sessionRunning(w) {
-		labels = append(labels, fixed(d.label("运行中", 12, teal, true)))
-		title += " · 运行中"
-	}
-	selectDir := d.navButton("folder:"+key, title, active, inset(2, 7, col(2, labels...)), func() {
+	selectDir := d.navControl("folder:"+key, title, active, func(hot bool) W {
+		c := d.listColors(active, hot)
+		name := folderName(endpoint, dir)
+		if endpoint != "本机" {
+			name += " · " + d.connectionLabel(endpoint)
+		}
+		if duplicate {
+			name += " · " + folderParent(endpoint, dir)
+		}
+		folderTint := c.muted
+		if active {
+			folderTint = c.accent
+		}
+		cells := []layout.FlexChild{fixed(glyph(folder, 16, folderTint)), grow(d.treeLabel(name, c.normal, true))}
+		if running {
+			cells = append(cells, fixed(glyph(refreshIcon, 13, c.accent)))
+		}
+		return inset(0, 3, row(4, cells...))
+	}, func() {
 		d.focusSession(w)
 		if active {
+			restore := d.events.active.Plugin != "" || d.picker.client != nil || d.picker.targets != nil || d.prefs.HideCenter
 			d.returnToWorkspace()
-			d.tree.expanded[key] = true
-		} else {
+			d.tree.expanded[key] = restore || !d.tree.expanded[key]
+		} else if d.tool == "apla.workspace" {
 			d.revealWorkspace()
+		} else if e := d.uiEntry(d.tool); e != nil {
+			d.openUI(e)
 		}
 	})
-	closeDir := d.navButton("close:"+key, "关闭工作区 "+title, false, inset(5, 8, glyph(closeIcon, 15, quiet)), func() {
-		d.requestWorkspaceClose(w)
-	})
-	content := row(0, fixed(fold), grow(selectDir), fixed(closeDir))
-	if active {
-		content = box(mint, 8, content)
-	}
-	return inset(0, 1, content)
+	content := row(2, fixed(fold), grow(selectDir))
+	more := d.button("layout:folder-actions:" + key)
+	return d.menuRow(w, more, title, nil, content, func(g C) []contextAction { return d.workspaceActions(g, w, key, dir) })
 }
 
 func (d *Desktop) unboundSessionRow(w *workspaceSession, running bool) W {
 	active := d.active == w
-	title := "插件任务（无目录）"
-	labels := []layout.FlexChild{fixed(d.label(title, 13, ink, true)), fixed(d.sub(w.endpoint))}
-	title += " · " + w.endpoint
+	name := d.tr("插件任务（无目录）", "Plugin tasks (no folder)")
+	title := name + " · " + d.connectionLabel(w.endpoint)
 	if running {
-		labels = append(labels, fixed(d.label("运行中", 12, teal, true)))
-		title += " · 运行中"
+		title += d.tr(" · 运行中", " · Running")
 	}
-	content := inset(8, 7, col(2, labels...))
-	if active {
-		content = box(mint, 8, content)
-	}
-	return d.navButton("unbound:"+w.endpoint, title, active, content, func() {
+	content := d.listButton("unbound:"+w.endpoint, title, active, func(c listText) W {
+		labels := []layout.FlexChild{fixed(d.label(name, 13, c.normal, true)), fixed(d.label(d.connectionLabel(w.endpoint), 13, c.muted, false))}
+		if running {
+			labels = append(labels, fixed(d.label(d.tr("运行中", "Running"), 12, c.accent, true)))
+		}
+		return inset(8, 7, col(2, labels...))
+	}, func() {
 		d.focusSession(w)
 		if d.active != w {
 			return
@@ -376,36 +545,50 @@ func (d *Desktop) unboundSessionRow(w *workspaceSession, running bool) W {
 			d.revealWorkspace()
 		}
 	})
+	if active {
+		content = box(d.color("list.activeSelectionBackground", d.colors.Selection), 8, content)
+	}
+	return content
 }
 
 func (d *Desktop) recentRow(dir string, duplicate bool) W {
 	key := folderKey(d.endpoint, dir)
 	client := d.client
-	name := d.singleLine(folderName(d.endpoint, dir), quiet)
-	if duplicate {
-		name = col(2, fixed(name), fixed(d.singleLine(folderParent(d.endpoint, dir), quiet)))
-	}
-	reopen := d.navButton("recent:"+key, "重新打开 "+dir, false, inset(6, 8, row(6, fixed(glyph(historyIcon, 15, quiet)), grow(name))), func() {
+	open := func() {
 		if client != nil && client == d.client && !d.busy && !d.disconnected {
 			d.clearPicker()
 			d.revealWorkspace()
 			d.manage(link.Request{Op: "workspace.open", Path: dir})
 		}
-	})
-	forget := d.navButton("forget:"+key, "移出最近记录 "+dir, false, inset(5, 8, glyph(removeIcon, 15, quiet)), func() {
-		if client != nil && client == d.client {
-			d.manage(link.Request{Op: "workspace.forget", Path: dir})
+	}
+	reopen := d.listButton("recent:"+key, d.tr("重新打开 ", "Reopen ")+dir, false, func(c listText) W {
+		muted := c.muted
+		name := d.singleLine(folderName(d.endpoint, dir), muted)
+		if duplicate {
+			name = col(2, fixed(name), fixed(d.singleLine(folderParent(d.endpoint, dir), muted)))
+		}
+		return inset(6, 8, row(6, fixed(glyph(historyIcon, 15, muted)), grow(name)))
+	}, open)
+	more := d.button("layout:recent-actions:" + key)
+	return d.menuRow(nil, more, dir, nil, reopen, func(g C) []contextAction {
+		forget := func() { d.manage(link.Request{Op: "workspace.forget", Path: dir}) }
+		if client == nil || client != d.client || d.busy || d.disconnected {
+			open, forget = nil, nil
+		}
+		return []contextAction{
+			{id: "layout:reopen:" + key, title: d.tr("重新打开", "Reopen"), icon: folderIcon, run: open},
+			d.copyWorkspacePath(g, key, dir), {},
+			{id: "layout:forget:" + key, title: d.tr("移出最近记录", "Remove from Recent"), icon: removeIcon, danger: true, run: forget},
 		}
 	})
-	return row(0, grow(reopen), fixed(forget))
 }
 
 // Each button depicts the same window with its corresponding column filled.
-func paneIcon(index int, visible bool) W {
+func (d *Desktop) paneIcon(index int, visible bool) W {
 	return func(g C) D {
-		fg := quiet
+		fg := d.color("titleBar.activeForeground", d.colors.Muted)
 		if visible {
-			fg = teal
+			fg = d.colors.Accent
 		}
 		size := image.Pt(g.Dp(18), g.Dp(14))
 		frame := clip.UniformRRect(image.Rectangle{Max: size}, g.Dp(3))
@@ -417,33 +600,43 @@ func paneIcon(index int, visible bool) W {
 	}
 }
 
-func (d *Desktop) workspaceHeader(g C) D {
-	brand := row(7, fixed(box(teal, 7, inset(6, 3, d.label("A", 14, white, true)))), fixed(d.label("AplaResearch", 14, ink, true)))
-	name := d.workspaceName()
-	if d.endpoint != "本机" && d.endpoint != "" {
-		name += " · " + d.endpoint
+func (d *Desktop) workspaceHeader(g C, tabs W, active *uiEntry) D {
+	fg := d.color("titleBar.activeForeground", d.colors.Muted)
+	parts := []layout.FlexChild{grow(tabs)}
+	if (d.tool == "" || d.tool == "apla.workspace") && d.events.active.Plugin != "" && d.picker.client == nil && d.picker.targets == nil {
+		parts = append(parts, fixed(d.navButton("workspace-back", d.tr("返回工作区", "Back to workspace"), false, inset(4, 5, glyph(expandIcon, 18, fg)), d.returnToWorkspace)))
 	}
-	heading := inset(10, 5, row(7, fixed(glyph(toolIcons["apla.workspace"], 16, quiet)), grow(d.singleLine(name, ink))))
-	if d.events.active.Plugin != "" && d.picker.client == nil && d.picker.targets == nil {
-		heading = d.navButton("workspace-back", "返回工作区", false, inset(6, 6, row(4, fixed(glyph(expandIcon, 18, ink)), grow(d.singleLine("返回工作区", ink)))), d.returnToWorkspace)
+	if tools := d.uiItems(UIToolbar); len(tools) != 0 {
+		strip := d.uiStrip(&d.uiBars.toolbar, tools, "")
+		limit := g.Constraints.Max.X / 2
+		if len(d.tabs) > 1 && !d.prefs.HideCenter {
+			// Reserve room for the label, close button and overflow controls.
+			limit = min(limit, max(0, g.Constraints.Max.X-g.Dp(222)))
+		}
+		parts = append(parts, fixed(func(g C) D { g.Constraints.Max.X = min(g.Constraints.Max.X, limit); return strip(g) }))
 	}
-	parts := []layout.FlexChild{fixed(inset(5, 0, brand)), grow(heading)}
 	if d.prefs.HideLeft {
-		parts = append(parts, fixed(d.navButton("apla.settings", "设置", false, inset(7, 6, glyph(toolIcons["apla.settings"], 18, ink)), func() { d.show("apla.settings") })))
+		parts = append(parts, fixed(d.navButton("apla.settings", d.tr("设置", "Settings"), false, inset(7, 6, glyph(toolIcons["apla.settings"], 18, fg)), func() { d.show("apla.settings") })))
 	}
-	hidden := [3]*bool{&d.prefs.HideLeft, &d.prefs.HideCenter, &d.prefs.HideRight}
-	for i, id := range []string{"left", "center", "right"} {
+	hidden, count := d.paneControls()
+	for _, i := range []int{0, 2, 1} {
+		if hidden[i] == nil {
+			continue
+		}
+		id := [3]string{"left", "center", "right"}[i]
 		visible := !*hidden[i]
-		name := [3]string{"左侧工作区", "中间内容区", "右侧信息栏"}[i]
-		last := visible && *hidden[(i+1)%3] && *hidden[(i+2)%3]
-		title := "展开" + name
-		icon := inset(7, 8, paneIcon(i, visible))
+		name := [3]string{d.tr("左侧工作区", "left pane"), d.tr("中间内容区", "center pane"), d.tr("右侧面板", "right pane")}[i]
+		last := visible && count == 1
+		title := d.tr("展开", "Show ") + name
+		icon := inset(4, 6, d.paneIcon(i, visible))
 		if visible {
-			title = "隐藏" + name
-			icon = box(white, 6, icon)
+			title = d.tr("隐藏", "Hide ") + name
+		}
+		if i == 1 && visible && (active == nil || active.pinnedFiles()) {
+			icon = inset(4, 6, glyph(closeIcon, 17, fg))
 		}
 		if last {
-			title = name + "（至少保留一个区域）"
+			title = name + d.tr("（至少保留一个区域）", " (keep one pane visible)")
 		}
 		button := d.navButton(id, title, visible, icon, func() {
 			if last {
@@ -462,5 +655,5 @@ func (d *Desktop) workspaceHeader(g C) D {
 			return button(g)
 		}))
 	}
-	return row(4, parts...)(g)
+	return row(0, parts...)(g)
 }

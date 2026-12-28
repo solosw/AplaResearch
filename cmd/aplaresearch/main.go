@@ -35,6 +35,8 @@ func run() error {
 		switch e := w.Event().(type) {
 		case app.DestroyEvent:
 			return e.Err
+		case app.ViewEvent:
+			desktop.ViewEvent(w, e)
 		case app.FrameEvent:
 			desktop.Layout(app.NewContext(&ops, e))
 			e.Frame(&ops)

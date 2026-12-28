@@ -2,6 +2,7 @@ package pages
 
 import (
 	"image"
+	"image/color"
 	"math"
 
 	"gioui.org/io/event"
@@ -12,6 +13,21 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/unit"
 )
+
+// Both the workbench and Settings must keep one available pane visible.
+func (d *Desktop) paneControls() ([3]*bool, int) {
+	hidden := [3]*bool{&d.prefs.HideLeft, &d.prefs.HideCenter, nil}
+	if len(d.uiItems(UIRight)) != 0 {
+		hidden[2] = &d.prefs.HideRight
+	}
+	visible := 0
+	for _, hide := range hidden {
+		if hide != nil && !*hide {
+			visible++
+		}
+	}
+	return hidden, visible
+}
 
 // Pane indexes are always left, center, right, even with the center hidden.
 type paneGeometry struct {
@@ -59,10 +75,13 @@ func measurePanes(g C, p preferences, panes [3]W) paneGeometry {
 	}
 	left, right := g.Dp(unit.Dp(p.LeftWidth)), g.Dp(unit.Dp(p.RightWidth))
 	if left == 0 {
-		left = min(g.Dp(288), m.size.X/5)
+		left = min(g.Dp(254), m.size.X*205/1000)
+		if !m.visible[2] {
+			left = min(g.Dp(300), m.size.X/5)
+		}
 	}
 	if right == 0 {
-		right = m.size.X * 33 / 100
+		right = min(g.Dp(362), m.size.X*29/100)
 	}
 	if !m.visible[1] {
 		ratio := p.PairRatio
@@ -188,13 +207,21 @@ func (s *paneSplitter) layout(g C, d *Desktop, panes [3]W) D {
 		area := clip.Rect(image.Rect(x, 0, x+m.gap, m.size.Y)).Push(g.Ops)
 		event.Op(g.Ops, h)
 		pointer.CursorColResize.Add(g.Ops)
+		border := "panel.border"
+		if i == 0 {
+			border = "sideBar.border"
+		}
+		tint, width := d.color(border, color.NRGBA{}), 1
 		if h.hover || s.active == h {
-			color, width := rgb(0xb5bab9), g.Dp(1)
+			tint = d.colors.shade(0xb5bab9, d.colors.Muted)
 			if s.active == h {
-				color, width = teal, g.Dp(2)
+				tint, width = d.colors.Accent, g.Dp(2)
 			}
+			tint = d.color("sash.hoverBorder", tint)
+		}
+		if tint.A != 0 {
 			center := x + (m.gap-width)/2
-			paint.FillShape(g.Ops, color, clip.Rect(image.Rect(center, 0, center+width, m.size.Y)).Op())
+			paint.FillShape(g.Ops, tint, clip.Rect(image.Rect(center, 0, center+width, m.size.Y)).Op())
 		}
 		area.Pop()
 		x += m.gap

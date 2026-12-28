@@ -191,12 +191,13 @@ func TestSettingsTwoWindows(t *testing.T) {
 	a.prefs.Servers[0].Fingerprint = "SHA256:lab"
 	a.prefs.HideRight = true
 	a.prefs.LeftWidth = 259
+	a.prefs.Theme = "night"
 	if !a.savePrefs() {
 		t.Fatal("failed to confirm fingerprint")
 	}
 	b.prefs.Mute = true
 	b.prefs.HideCenter, b.prefs.RightWidth, b.prefs.PairRatio = true, 316, 0.42
-	if !b.savePrefs() || !b.prefs.HideRight || b.prefs.LeftWidth != 259 || !slices.Equal(b.prefs.Servers, a.prefs.Servers) {
+	if !b.savePrefs() || !b.prefs.HideRight || b.prefs.LeftWidth != 259 || b.prefs.Theme != "night" || !slices.Equal(b.prefs.Servers, a.prefs.Servers) {
 		t.Fatalf("notification change lost latest settings: %+v", b.prefs)
 	}
 	a.prefs.StartOnDesktop = true
@@ -217,7 +218,7 @@ func TestSettingsTwoWindows(t *testing.T) {
 	var restored Desktop
 	restored.loadPrefs()
 	if p := restored.prefs; p.HideLeft || p.HideCenter || p.HideRight || p.LeftWidth != 0 || p.RightWidth != 0 || p.PairRatio != 0 ||
-		!p.Mute || !p.StartOnDesktop || !slices.Equal(p.Servers, a.prefs.Servers) || p.Servers[0].Fingerprint != "SHA256:lab" {
+		!p.Mute || !p.StartOnDesktop || p.Theme != "night" || !slices.Equal(p.Servers, a.prefs.Servers) || p.Servers[0].Fingerprint != "SHA256:lab" {
 		t.Fatalf("layout reset replaced another window's settings: %+v", p)
 	}
 	b.ssh = sshState{mode: "verify", index: 0, fingerprint: "SHA256:pending"}
@@ -312,6 +313,13 @@ func TestSettingsSearchLayout(t *testing.T) {
 		router.Frame(&ops)
 	}
 	draw()
+	if d.buttons["layout:settings:pane:right"] != nil {
+		t.Fatal("right toggle shown without any panels")
+	}
+	if err := d.RegisterUI("demo", UIRight, UIItem{ID: "inspector", Title: "Inspector", Text: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	draw()
 	var nav []string
 	controls := make(map[string]image.Point)
 	for _, n := range router.AppendSemantics(nil) {
@@ -323,7 +331,7 @@ func TestSettingsSearchLayout(t *testing.T) {
 			controls[n.Desc.Description] = b.Min.Add(b.Max).Div(2)
 		}
 	}
-	if !slices.Equal(nav, []string{"返回工作台", "偏好设置", "SSH 服务器", "插件管理", "通知中心"}) {
+	if !slices.Equal(nav, []string{"返回工作台", "偏好设置", "外观", "SSH 服务器", "插件管理", "通知中心"}) {
 		t.Fatalf("unexpected navigation: %v", nav)
 	}
 	click := func(name string) {
@@ -365,6 +373,7 @@ func TestSettingsSearchLayout(t *testing.T) {
 		t.Fatalf("preferences did not persist: %+v", restored.prefs)
 	}
 	for _, tc := range []struct{ query, button string }{
+		{"工作台主题", "layout:settings:theme:"}, {"外观", "layout:settings:theme:"},
 		{"通用", "settings:connection"}, {"布局", "settings:reset"}, {"桌面", "layout:settings:start:desktop"},
 		{"左栏", "layout:settings:pane:left"}, {"中栏", "layout:settings:pane:center"}, {"显示右侧面板", "layout:settings:pane:right"},
 		{"通知", "settings:open:apla.notification"}, {"  sSh ", "settings:open:apla.connection"},
@@ -394,7 +403,7 @@ func TestSettingsSearchLayout(t *testing.T) {
 	d.buttons["settings:reset"].Click()
 	draw()
 	restored.loadPrefs()
-	if p := restored.prefs; p.HideRight || !p.Mute || !p.StartOnDesktop || !slices.Equal(p.Servers, servers) || p.Tool != "apla.workspace" || !slices.Equal(p.Tabs, []string{p.Tool}) {
+	if p := restored.prefs; p.HideRight || !p.Mute || !p.StartOnDesktop || !slices.Equal(p.Servers, servers) || p.Tool != "apla.workspace" || len(p.Tabs) != 0 {
 		t.Fatalf("layout reset failed or changed other preferences: %+v", p)
 	}
 	d.buttons["layout:settings:start:workspace"].Click()
@@ -402,6 +411,170 @@ func TestSettingsSearchLayout(t *testing.T) {
 	restored.loadPrefs()
 	if restored.prefs.StartOnDesktop {
 		t.Fatal("last workspace option did not persist")
+	}
+}
+
+func TestTextPreferences(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	d := newDesktop(t.Context(), func() {})
+	t.Cleanup(d.Close)
+	other := newDesktop(t.Context(), func() {})
+	t.Cleanup(other.Close)
+	d.show("apla.settings")
+	var ops op.Ops
+	var router input.Router
+	size := image.Pt(920, 530)
+	draw := func() {
+		ops.Reset()
+		g := C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(size)}
+		d.Layout(g)
+		router.Frame(&ops)
+	}
+	search := func(query string) { d.search.SetText(query); draw(); draw() }
+	bounds := func(name string) image.Rectangle {
+		t.Helper()
+		for _, n := range router.AppendSemantics(nil) {
+			if n.Desc.Class == semantic.Button && n.Desc.Description == name && !n.Desc.Bounds.Empty() && n.Desc.Bounds.In(image.Rectangle{Max: size}) {
+				return n.Desc.Bounds
+			}
+		}
+		t.Fatalf("missing button %q at %v with search %q", name, size, d.search.Text())
+		return image.Rectangle{}
+	}
+	click := func(name string) {
+		t.Helper()
+		b := bounds(name)
+		pos := b.Min.Add(b.Max).Div(2)
+		p := f32.Pt(float32(pos.X), float32(pos.Y))
+		router.Queue(pointer.Event{Kind: pointer.Press, Position: p, Buttons: pointer.ButtonPrimary}, pointer.Event{Kind: pointer.Release, Position: p})
+		draw()
+		draw()
+	}
+	search("语言")
+	bounds("偏好设置")
+	click("English")
+	for _, name := range []string{"Preferences", "Appearance", "SSH servers", "Plugins", "Notifications"} {
+		bounds(name)
+	}
+	search("font family")
+	click("Font family · Default font")
+	click("Go Mono")
+	search("字号")
+	click("Increase font size")
+	search("font style")
+	click("Font style · Regular")
+	click("Bold italic")
+	want := textPreferences{Language: "en", FontFamily: "Go Mono", FontStyle: "bold-italic", FontSize: 15}
+	if d.prefs.textPreferences != want || d.Theme.Face != desktopFonts().typeface("Go Mono") {
+		t.Fatalf("live settings: %+v, %q", d.prefs.textPreferences, d.Theme.Face)
+	}
+	other.prefs.FontSize = maxFontSize
+	if !other.savePrefs() {
+		t.Fatal("could not change size in second window")
+	}
+	want.FontSize = maxFontSize
+	restored := newDesktop(t.Context(), func() {})
+	t.Cleanup(restored.Close)
+	if restored.prefs.textPreferences != want || restored.Theme.Face != d.Theme.Face {
+		t.Fatalf("merged preferences after restart: %+v", restored.prefs.textPreferences)
+	}
+	d.loadPrefs()
+	for _, section := range []string{"apla.appearance", "apla.connection", "apla.plugins", "apla.notification", "apla.workspace", "apla.settings"} {
+		d.show(section)
+		draw()
+		draw()
+		if section == "apla.workspace" {
+			bounds("Settings")
+			bounds("Open folder")
+		} else {
+			bounds("Preferences")
+		}
+	}
+	search("font size")
+	click("Decrease font size")
+	if d.prefs.fontSize() != maxFontSize-1 {
+		t.Fatal("font size did not decrease")
+	}
+	search("preview")
+	click("Reset font")
+	if d.prefs.textPreferences != (textPreferences{Language: "en"}) {
+		t.Fatalf("reset changed language: %+v", d.prefs.textPreferences)
+	}
+	search("language")
+	click("简体中文")
+	search("")
+	click("返回工作台")
+	bounds("设置")
+	restored.loadPrefs()
+	if restored.prefs.textPreferences != (textPreferences{}) {
+		t.Fatalf("reset defaults were not persisted: %+v", restored.prefs.textPreferences)
+	}
+}
+
+func TestTextPreferenceDefaults(t *testing.T) {
+	for _, size := range []int{-1, 0, 11, 14, 23, 1000} {
+		p := textPreferences{Language: "unknown", FontStyle: "unknown", FontSize: size}
+		p.normalizeText()
+		if p != (textPreferences{}) || p.fontSize() != 14 {
+			t.Fatalf("invalid values not normalized: %+v", p)
+		}
+	}
+}
+
+func TestThemeSelector(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	d := newDesktop(t.Context(), func() {})
+	t.Cleanup(d.Close)
+	other := newDesktop(t.Context(), func() {})
+	t.Cleanup(other.Close)
+	light := defaultPalette()
+	dark := palette{
+		Background: rgb(0x15181f), Surface: rgb(0x20252f), Text: rgb(0xf4f6fa), Muted: rgb(0xc3cedb),
+		Accent: rgb(0x82edcc), OnAccent: rgb(0x123329), Selection: rgb(0x2c4351),
+		Border: rgb(0x52627d), Panel: rgb(0x242c39), Danger: rgb(0xff998e),
+	}
+	choices := []themeChoice{{title: "默认", colors: light}, {key: "night", title: "夜色", colors: dark}}
+	var ops op.Ops
+	var router input.Router
+	draw := func(options []themeChoice) string {
+		t.Helper()
+		ops.Reset()
+		g := C{Ops: &ops, Source: router.Source(), Now: time.Now(), Constraints: layout.Exact(image.Pt(600, 100))}
+		d.themeSelector(options)(g)
+		router.Frame(&ops)
+		var selected []string
+		for _, n := range router.AppendSemantics(nil) {
+			if n.Desc.Class == semantic.Button && n.Desc.Selected {
+				selected = append(selected, n.Desc.Description)
+			}
+		}
+		if len(selected) != 1 {
+			t.Fatalf("selected themes = %v", selected)
+		}
+		return selected[0]
+	}
+	if draw(choices) != "默认" {
+		t.Fatal("default theme was not selected")
+	}
+	d.buttons["layout:settings:theme:night"].Click()
+	draw(choices)
+	if draw(choices) != "夜色" || draw(choices[:1]) != "默认" || d.prefs.Theme != "night" {
+		t.Fatal("an unavailable theme must fall back without losing the preference")
+	}
+	d.applyPalette(dark)
+	if d.colors != dark || d.Theme.Bg != dark.Surface || d.Theme.Fg != dark.Text || d.Theme.ContrastBg != dark.Accent || d.Theme.ContrastFg != dark.OnAccent || other.colors != light || other.Theme.Fg != light.Text {
+		t.Fatal("theme was not applied to just the selected window")
+	}
+	other.loadPrefs()
+	if other.prefs.Theme != "night" {
+		t.Fatal("theme choice did not persist")
+	}
+	d.buttons["layout:settings:theme:"].Click()
+	draw(choices[:1])
+	d.applyPalette(light)
+	other.loadPrefs()
+	if draw(choices) != "默认" || other.prefs.Theme != "" || d.Theme.Palette != other.Theme.Palette {
+		t.Fatal("returning to the default theme did not clear the stored choice")
 	}
 }
 
@@ -477,11 +650,18 @@ func TestSettingsManagement(t *testing.T) {
 		d.buttons["plugin.pick:test"].Click()
 		draw()
 		draw()
-		if d.buttons["plugin.back"] == nil || d.buttons["methods"] == nil || d.buttons["call"] == nil {
-			t.Fatal("plugin detail or service console missing")
+		for _, id := range []string{"plugin.back", "plugin.settings", "plugin.usage", "plugin.advanced"} {
+			if d.buttons[id] == nil {
+				t.Fatalf("plugin detail missing %s", id)
+			}
 		}
 		d.buttons["plugin.back"].Click()
 		draw()
+		d.buttons = make(map[string]*widget.Clickable)
+		draw()
+		if d.buttons["plugin.pick:test"] == nil || d.buttons["plugin.back"] != nil {
+			t.Fatal("back did not return to the plugin list")
+		}
 		for _, id := range []string{"apla.connection", "apla.notification", "apla.plugins", "apla.settings"} {
 			d.buttons["layout:settings:entry:"+id].Click()
 			draw()
@@ -512,7 +692,7 @@ func TestSettingsManagement(t *testing.T) {
 		}
 		d.buttons["layout:settings:back"].Click()
 		draw()
-		if d.settings || !slices.Equal(d.tabs, []string{"apla.workspace"}) {
+		if d.settings || len(d.tabs) != 0 {
 			t.Fatal("management page opened as workbench tab")
 		}
 		d.show("apla.settings")

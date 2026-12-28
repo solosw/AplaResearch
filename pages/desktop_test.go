@@ -96,7 +96,7 @@ func TestDesktop(t *testing.T) {
 			if d.settings != (id != "apla.workspace") || d.section != wantSection {
 				t.Fatalf("route %s: settings=%v section=%q", id, d.settings, d.section)
 			}
-			if d.tool != "apla.workspace" || !slices.Equal(d.tabs, []string{d.tool}) {
+			if d.tool != "apla.workspace" || len(d.tabs) != 0 {
 				t.Fatalf("management page entered workbench: %s %v", d.tool, d.tabs)
 			}
 			ops.Reset()
@@ -132,7 +132,7 @@ func TestDesktopInvalidTabs(t *testing.T) {
 	d := newDesktop(t.Context(), func() {})
 	d.show("apla.layout")
 	d.show("missing")
-	if !slices.Equal(d.tabs, []string{"apla.workspace"}) || d.tool != "apla.workspace" {
+	if len(d.tabs) != 0 || d.tool != "apla.workspace" {
 		t.Fatalf("invalid tabs %v, tool %q", d.tabs, d.tool)
 	}
 }

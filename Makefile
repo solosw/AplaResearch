@@ -2,12 +2,12 @@
 unexport GOOS GOARCH
 TARGET := $(if $(GOOS),-goos $(GOOS)) $(if $(GOARCH),-goarch $(GOARCH))
 
-.PHONY: app core example test
-app core:
+.PHONY: app core desktop servers plugins files acp test
+app core desktop:
 	go run ./packaging $@ $(TARGET)
 
-example:
-	go run ./packaging example
+plugins files acp servers:
+	go run ./packaging $@
 
 test:
 	go test ./...

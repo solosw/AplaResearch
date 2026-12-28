@@ -7,8 +7,7 @@ package vault
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 
-// Pin even updates and deletes to the default file-based keychain. Otherwise
-// the system may search additional keychains in the user's search list.
+// Restrict migration to entries in the default file-based keychain.
 static OSStatus sshQuery(_GoString_ account, CFMutableDictionaryRef *out) {
     SecKeychainRef keychain = NULL;
 #pragma clang diagnostic push
@@ -62,43 +61,6 @@ static OSStatus sshGet(_GoString_ account, CFDataRef *data) {
     else if (result) CFRelease(result);
     return status;
 }
-
-static OSStatus sshPut(_GoString_ account, _GoString_ password) {
-    CFMutableDictionaryRef query;
-    OSStatus status = sshQuery(account, &query);
-    if (status != errSecSuccess) return status;
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)_GoStringPtr(password), _GoStringLen(password));
-    if (!data) {
-        CFRelease(query);
-        return errSecAllocate;
-    }
-    const void *keys[] = {kSecValueData};
-    const void *values[] = {data};
-    CFDictionaryRef changes = CFDictionaryCreate(NULL, keys, values, 1,
-        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    status = changes ? SecItemUpdate(query, changes) : errSecAllocate;
-    if (changes) CFRelease(changes);
-    if (status == errSecItemNotFound) {
-        CFArrayRef list = CFDictionaryGetValue(query, kSecMatchSearchList);
-        CFDictionarySetValue(query, kSecUseKeychain, CFArrayGetValueAtIndex(list, 0));
-        CFDictionaryRemoveValue(query, kSecMatchSearchList);
-        CFDictionarySetValue(query, kSecAttrSynchronizable, kCFBooleanFalse);
-        CFDictionarySetValue(query, kSecValueData, data);
-        status = SecItemAdd(query, NULL);
-    }
-    CFRelease(data);
-    CFRelease(query);
-    return status;
-}
-
-static OSStatus sshDelete(_GoString_ account) {
-    CFMutableDictionaryRef query;
-    OSStatus status = sshQuery(account, &query);
-    if (status != errSecSuccess) return status;
-    status = SecItemDelete(query);
-    CFRelease(query);
-    return status;
-}
 */
 import "C"
 
@@ -129,12 +91,4 @@ func get(account string) (string, error) {
 	defer C.CFRelease(C.CFTypeRef(data))
 	bytes := unsafe.Slice((*byte)(unsafe.Pointer(C.CFDataGetBytePtr(data))), C.CFDataGetLength(data))
 	return string(bytes), nil
-}
-
-func put(account, password string) error {
-	return statusError(C.sshPut(account, password))
-}
-
-func remove(account string) error {
-	return statusError(C.sshDelete(account))
 }

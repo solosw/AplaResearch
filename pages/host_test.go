@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
+	"aplaresearch/internal/testplugin"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
@@ -28,27 +29,11 @@ func TestHostPluginCalls(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	const manifest = `{"id":"demo","name":"Demo","version":"1","description":"private description","entry":"run"}`
-	const script = `#!/bin/sh
-set -e
-read -r init
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"methods":["inspect"]}}'
-read -r request
-for method in workspace.current layout.get settings.get plugins.list connection.status notification.show; do
-    params='{}'
-    if [ "$method" = notification.show ]; then params='{"message":"hello"}'; fi
-    printf '{"jsonrpc":"2.0","id":"%s","method":"apla.%s","params":%s}\n' "$method" "$method" "$params"
-    IFS= read -r reply
-    replies="$replies$reply,"
-done
-printf '{"jsonrpc":"2.0","id":2,"result":[%s]}\n' "${replies%,}"
-`
+	const manifest = `{"id":"demo","name":"Demo","version":"1","description":"private description","entry":"inspect.exe"}`
 	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testplugin.Write(t, filepath.Join(dir, "inspect.exe"))
 	if _, err := client.Update(t.Context(), link.Request{Op: "enable", ID: "demo", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +90,14 @@ printf '{"jsonrpc":"2.0","id":2,"result":[%s]}\n' "${replies%,}"
 	var plugins []any
 	for _, p := range d.pages {
 		public := []any{p.ID + "." + methods[p.ID]}
+		switch p.ID {
+		case "apla.workspace":
+			public = append(public, "apla.workspace.registerAction", "apla.workspace.registerItem", "apla.workspace.unregister", "apla.workspace.clear", "apla.workspace.refreshItems")
+		case "apla.layout":
+			public = append(public, "apla.layout.registerSidebarButton", "apla.layout.registerToolbarButton", "apla.layout.registerTab", "apla.layout.registerPage", "apla.layout.updatePage", "apla.layout.registerRightPanel", "apla.layout.registerBottomPanel", "apla.layout.registerStatusItem", "apla.layout.unregister")
+		case "apla.settings":
+			public = append(public, "apla.settings.registerSection", "apla.settings.getValue")
+		}
 		plugins = append(plugins, map[string]any{"id": p.ID, "name": p.Title, "version": "", "enabled": true, "methods": public})
 	}
 	plugins = append(plugins, map[string]any{"id": "apla.storage", "name": "插件存储", "version": "", "enabled": true, "methods": []any{"apla.storage.get", "apla.storage.set", "apla.storage.delete", "apla.storage.keys"}})

@@ -23,6 +23,12 @@ const schema = `CREATE TABLE IF NOT EXISTS host_state (
 CREATE TABLE IF NOT EXISTS plugin_state (
  plugin_id TEXT NOT NULL, workspace TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL,
  PRIMARY KEY (plugin_id, workspace, key)
+);
+CREATE TABLE IF NOT EXISTS ssh_vault (
+ id INTEGER PRIMARY KEY CHECK(id=1), header BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ssh_credentials (
+ account TEXT PRIMARY KEY, ciphertext BLOB NOT NULL
 );`
 
 func checkFile(path string) (os.FileInfo, error) {

@@ -60,22 +60,22 @@ func TestPaneSplitterDrag(t *testing.T) {
 		}
 	}
 	frame()
-	check([3]int{240, 548, 396})
-	send(pointer.Press, 244)
+	check([3]int{246, 590, 348})
+	send(pointer.Press, 250)
 	send(pointer.Move, 304)
-	check([3]int{300, 488, 396})
+	check([3]int{300, 536, 348})
 	frame()
-	check([3]int{300, 488, 396})
+	check([3]int{300, 536, 348})
 	send(pointer.Move, 294)
-	check([3]int{290, 498, 396})
+	check([3]int{290, 546, 348})
 	var restored Desktop
 	restored.loadPrefs()
 	if d.prefs.LeftWidth != 0 || restored.prefs.LeftWidth != 0 {
 		t.Fatal("drag preview persisted before release")
 	}
 	send(pointer.Release, 294)
-	check([3]int{290, 498, 396})
-	send(pointer.Press, 800)
+	check([3]int{290, 546, 348})
+	send(pointer.Press, 848)
 	send(pointer.Move, 1500)
 	check([3]int{290, 634, 260})
 	send(pointer.Move, 760)

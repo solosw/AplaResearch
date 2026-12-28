@@ -1,0 +1,5 @@
+/bin/
+/agents.json
+/agents.lock
+/.chat-*
+/history/

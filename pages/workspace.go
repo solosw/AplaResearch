@@ -58,7 +58,7 @@ func directoryInput(endpoint, text string) string {
 
 func (d *Desktop) workspaceName() string {
 	if d.workspace == "" {
-		return "未打开工作区"
+		return d.tr("未打开工作区", "No workspace open")
 	}
 	return folderName(d.endpoint, d.workspace)
 }
@@ -80,32 +80,33 @@ func (d *Desktop) confirmWorkspaceClose(g C, w *workspaceSession) D {
 	return layout.Center.Layout(g, func(g C) D {
 		g.Constraints.Max.X = min(g.Constraints.Max.X, g.Dp(480))
 		g.Constraints.Min.X = g.Constraints.Max.X
-		cancel := d.action("workspace:cancel-close", "取消", false, true, func() { d.tree.closing = nil })
-		confirm := d.action("workspace:confirm-close:"+folderKey(w.endpoint, w.path), "结束任务并关闭", true, !d.busy, func() {
+		cancel := d.action("workspace:cancel-close", d.tr("取消", "Cancel"), false, true, func() { d.tree.closing = nil })
+		confirm := d.action("workspace:confirm-close:"+folderKey(w.endpoint, w.path), d.tr("结束任务并关闭", "Stop tasks and close"), true, !d.busy, func() {
 			if d.tree.closing == w {
 				d.tree.closing = nil
 				d.closeSession(w)
 			}
 		})
-		location := material.Label(d.Theme, 13, w.endpoint+"\n"+w.path)
-		location.Color, location.MaxLines = quiet, 6
-		return box(white, 12, inset(20, 20, col(14,
-			fixed(d.title("关闭工作区？")), fixed(d.singleLine(folderName(w.endpoint, w.path), ink)), fixed(location.Layout),
-			fixed(d.label("关闭将结束该目录中正在运行的任务。", 14, rust, true)),
+		location := material.Label(d.Theme, 13, d.connectionLabel(w.endpoint)+"\n"+w.path)
+		location.Color, location.MaxLines = d.colors.Muted, 6
+		location.Font = d.textFont(location.Font)
+		return box(d.colors.Surface, 12, inset(20, 20, col(14,
+			fixed(d.title(d.tr("关闭工作区？", "Close workspace?"))), fixed(d.singleLine(folderName(w.endpoint, w.path), d.colors.Text)), fixed(location.Layout),
+			fixed(d.label(d.tr("关闭将结束该目录中正在运行的任务。", "Closing will stop all tasks running in this folder."), 14, d.colors.Danger, true)),
 			fixed(row(8, grow(layout.Spacer{}.Layout), fixed(cancel), fixed(confirm))),
 		)))(g)
 	})
 }
 
 func Workspace() Page {
-	body, details := new(widget.List), new(widget.List)
-	body.Axis, details.Axis = layout.Vertical, layout.Vertical
-	var selection, location widget.Selectable
+	body := new(widget.List)
+	body.Axis = layout.Vertical
+	var selection widget.Selectable
 	var lastTitle, lastText, lastFolder string
 	closeFolder := func(d *Desktop) W {
 		w := d.active
 		available := w != nil && !d.busy && !d.disconnected && d.picker.client == nil && d.picker.targets == nil
-		return d.action("workspace:close:"+folderKey(d.endpoint, d.workspace), "关闭工作区", false, available, func() { d.requestWorkspaceClose(w) })
+		return d.action("workspace:close:"+folderKey(d.endpoint, d.workspace), d.tr("关闭工作区", "Close workspace"), false, available, func() { d.requestWorkspaceClose(w) })
 	}
 	draw := func(g C, d *Desktop) D {
 		if d.picker.targets != nil {
@@ -115,7 +116,7 @@ func Workspace() Page {
 			return d.directoryBrowser(g)
 		}
 		available := !d.disconnected && !d.busy && d.picker.client == nil
-		remote := d.action("workspace:remote", "选择主机", false, !d.busy && d.picker.client == nil, d.chooseWorkspaceTarget)
+		remote := d.action("workspace:remote", d.tr("选择主机", "Choose host"), false, !d.busy && d.picker.client == nil, d.chooseWorkspaceTarget)
 		title, text := d.sidebarResult()
 		if title != lastTitle || text != lastText || lastFolder != d.workspace {
 			lastTitle, lastText, lastFolder = title, text, d.workspace
@@ -123,61 +124,43 @@ func Workspace() Page {
 			body.Position = layout.Position{}
 		}
 		if title == "" && text == "" {
-			hint := "从左侧选择工作区内容，或打开其他文件夹。"
+			hint := d.tr("从左侧选择工作区内容，或打开其他文件夹。", "Select an item on the left or open another folder.")
 			switch {
 			case d.connecting:
-				hint = "正在连接…"
+				hint = d.tr("正在连接…", "Connecting…")
 			case d.disconnected:
-				hint = "连接已断开，请选择本机或 SSH 服务器重新连接。"
+				hint = d.tr("连接已断开，请选择本机或 SSH 服务器重新连接。", "Disconnected. Choose Local or an SSH server to reconnect.")
 			case d.workspace == "":
-				hint = "选择一个文件夹作为工作区。"
+				hint = d.tr("选择一个文件夹作为工作区。", "Open a folder to start a workspace.")
 			case d.prefs.HideLeft:
-				hint = "展开左栏选择工作区内容，或打开其他文件夹。"
+				hint = d.tr("展开左栏选择工作区内容，或打开其他文件夹。", "Show the left pane to select an item or open another folder.")
 			}
 			return layout.Center.Layout(g, func(g C) D {
 				g.Constraints.Min.X = g.Constraints.Max.X
 				center := func(w W) layout.FlexChild { return fixed(func(g C) D { return layout.Center.Layout(g, w) }) }
-				open := d.action("workspace:open", "打开文件夹", true, available, d.pickFolder)
+				open := d.action("workspace:open", d.tr("打开文件夹", "Open folder"), true, available, d.pickFolder)
 				actions := row(8, fixed(open), fixed(remote))
-				if g.Constraints.Max.X < g.Dp(250) {
+				if g.Constraints.Max.X < g.Sp(250) {
 					actions = col(8, center(open), center(remote))
 				}
-				rows := []layout.FlexChild{center(glyph(toolIcons["apla.workspace"], 44, teal)), center(d.sub(hint)), center(actions)}
-				if d.workspace != "" && d.prefs.HideRight {
+				rows := []layout.FlexChild{center(glyph(toolIcons["apla.workspace"], 44, d.colors.Accent)), center(d.sub(hint)), center(actions)}
+				if d.workspace != "" && d.prefs.HideLeft {
 					rows = append(rows, center(closeFolder(d)))
 				}
 				return col(14, rows...)(g)
 			})
 		}
-		return material.List(d.Theme, body).Layout(g, 2, func(g C, i int) D {
+		return d.themedList(body).Layout(g, 2, func(g C, i int) D {
 			g.Constraints.Min.X = g.Constraints.Max.X
 			if i == 0 {
 				return inset(0, 8, row(8, grow(d.title(title)), fixed(remote)))(g)
 			}
 			l := material.Label(d.Theme, 14, text)
-			l.Color = ink
+			l.Color = d.color("editor.foreground", d.colors.Text)
 			l.State = &selection
+			l.Font = d.textFont(l.Font)
 			return inset(0, 8, l.Layout)(g)
 		})
 	}
-	side := func(g C, d *Desktop) D {
-		entries := []W{d.title("文件夹信息"), rule}
-		if d.workspace != "" {
-			l := material.Label(d.Theme, 14, d.workspace)
-			l.Color = ink
-			l.State = &location
-			entries = append(entries, d.sub("内核"), d.label(d.endpoint, 14, ink, false))
-			if d.sessionRunning(d.active) {
-				entries = append(entries, d.label("运行中", 13, teal, true))
-			}
-			entries = append(entries, d.sub("位置"), l.Layout, closeFolder(d))
-		} else {
-			entries = append(entries, d.sub("没有打开的文件夹"))
-		}
-		if d.warning != "" {
-			entries = append(entries, d.label(d.warning, 13, rust, false))
-		}
-		return material.List(d.Theme, details).Layout(g, len(entries), func(g C, i int) D { g.Constraints.Min.X = g.Constraints.Max.X; return inset(0, 7, entries[i])(g) })
-	}
-	return Page{ID: "apla.workspace", Title: "工作区", Description: "打开文件夹，浏览插件在工作区中提供的内容。", Draw: draw, Side: side}
+	return Page{ID: "apla.workspace", Title: "工作区", Description: "打开文件夹，浏览插件在工作区中提供的内容。", Draw: draw}
 }

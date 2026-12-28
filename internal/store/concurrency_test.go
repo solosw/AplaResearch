@@ -40,7 +40,7 @@ func TestStoresMergeEnabled(t *testing.T) {
 		}
 	}
 	next := externalPackage(t, "one", "2")
-	if b.Update("one", next) == nil || b.Uninstall("one") == nil {
+	if b.Install(next) == nil || b.Update("one", next) == nil || b.Uninstall("one") == nil {
 		t.Fatal("changed plugin enabled by other store")
 	}
 	if err := b.SetEnabled("one", false); err != nil {
@@ -75,7 +75,30 @@ func TestStoresMergeEnabled(t *testing.T) {
 	if err := state.Read(config, "enabled", &stored); err != nil || stored["one"] != "invalid" {
 		t.Fatal("replaced corrupt enabled state", stored, err)
 	}
-	expectFile(t, filepath.Join(a.Root, "Plugins/one/bin/tool"), "tool 2")
+	expectTool(t, filepath.Join(a.Root, "Plugins/one/bin/tool.exe"), "2")
+}
+
+func TestInstallRechecksVersionAfterStaging(t *testing.T) {
+	a := openStore(t)
+	b, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Install(externalPackage(t, "one", "1")); err != nil {
+		t.Fatal(err)
+	}
+	// A second core wins while the first is staging its new package.
+	newer := externalPackage(t, "one", "3")
+	err = a.InstallWithLock(externalPackage(t, "one", "2"), func(id string) (func(), error) {
+		if err := b.Update(id, newer); err != nil {
+			t.Fatal(err)
+		}
+		return func() {}, nil
+	})
+	if err == nil {
+		t.Fatal("overwrote a concurrently published newer version")
+	}
+	expectTool(t, filepath.Join(a.Root, "Plugins/one/bin/tool.exe"), "3")
 }
 
 func TestReplaceRollback(t *testing.T) {

@@ -92,7 +92,7 @@ func TestHostCalls(t *testing.T) {
 }
 
 func TestV2Compatibility(t *testing.T) {
-	for field, frame := range map[string]any{"HostCalls": Request{}, "Workspace": Request{}, "Callback": Reply{}} {
+	for field, frame := range map[string]any{"HostCalls": Request{}, "Workspace": Request{}, "Callback": Reply{}, "SettingsPage": Plugin{}, "Usage": Plugin{}} {
 		data, err := json.Marshal(frame)
 		if err != nil || strings.Contains(string(data), field) {
 			t.Fatalf("legacy frame %s: %v", data, err)
@@ -130,9 +130,12 @@ func TestLegacyWorkspaceSnapshot(t *testing.T) {
 	if req.Version != 2 || req.Workspace != nil {
 		t.Fatalf("unexpected list request %+v", req)
 	}
-	send(t, s, json.RawMessage(`{"Snapshot":{"Workspace":"/B"}}`))
+	send(t, s, json.RawMessage(`{"Snapshot":{"Workspace":"/B","Plugins":[{"ID":"demo","Enabled":true}]}}`))
 	if err := <-done; err != nil || snap.Workspace != "/B" || snap.OpenWorkspaces != nil {
 		t.Fatalf("legacy snapshot %+v: %v", snap, err)
+	}
+	if len(snap.Plugins) != 1 || snap.Plugins[0] != (Plugin{ID: "demo", Enabled: true}) {
+		t.Fatalf("legacy plugin: %+v", snap.Plugins)
 	}
 }
 

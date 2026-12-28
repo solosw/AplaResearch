@@ -9,15 +9,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
 	"aplaresearch/internal/link"
-	"gioui.org/font/gofont"
-	"gioui.org/font/opentype"
+	"aplaresearch/internal/releases"
 	"gioui.org/layout"
-	"gioui.org/text"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 )
@@ -28,22 +25,30 @@ type Page struct {
 }
 
 type Desktop struct {
-	Theme       *material.Theme
-	pages       []Page
-	tool        string
-	tabs        []string
-	settings    bool
-	section     string
-	tree        treeState
-	events      sidebarState
-	picker      pickerState
-	intent      workspaceIntent
-	prefs       preferences
-	savedPrefs  preferences
-	pluginModal W
-	notices     notificationState
-	buttons     map[string]*widget.Clickable
-	search      widget.Editor
+	appearance              appearance
+	Theme                   *material.Theme
+	extraFont               string
+	colors                  palette
+	pages                   []Page
+	ui                      []*uiEntry
+	uiBars                  uiBars
+	vue                     vueDisplay
+	rightPanel, bottomPanel string
+	tool                    string
+	tabs                    []string
+	settings                bool
+	section                 string
+	tree                    treeState
+	events                  sidebarState
+	picker                  pickerState
+	intent                  workspaceIntent
+	prefs                   preferences
+	savedPrefs              preferences
+	pluginModal             W
+	pluginSettingsPage      *uiEntry
+	notices                 notificationState
+	buttons                 map[string]*widget.Clickable
+	search                  widget.Editor
 
 	ctx               context.Context
 	invalidate        func()
@@ -86,6 +91,8 @@ type response struct {
 	endpoint         string
 	connecting       bool
 	passwordWarning  string
+	unlocked         *sshVault
+	pluginSync       *sshPluginSync
 	snapshot         *link.Snapshot
 	op               string
 	methods          []string
@@ -109,15 +116,8 @@ func New(ctx context.Context, target string, invalidate func()) *Desktop {
 }
 func newDesktop(ctx context.Context, invalidate func()) *Desktop {
 	th := material.NewTheme()
-	// Load local faces directly on macOS to avoid a separate font cache.
-	if data, err := os.ReadFile("/System/Library/Fonts/STHeiti Light.ttc"); err == nil {
-		if faces, err := opentype.ParseCollection(data); err == nil {
-			fonts := append(slices.Clone(gofont.Collection()), faces...)
-			th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(fonts))
-		}
-	}
-	th.TextSize = 14
-	th.ContrastBg = teal
+	th.Shaper = nil
+	th.TextSize = defaultFontSize
 	ctx, cancel := context.WithCancel(ctx)
 	d := &Desktop{
 		cancel: cancel, consoleState: newConsole(),
@@ -127,11 +127,13 @@ func newDesktop(ctx context.Context, invalidate func()) *Desktop {
 		endpoint:  "本机", disconnected: true, starting: true,
 		pages: []Page{LayoutPlugin(), Settings(), Workspace(), Plugins(), Connection(), Notification()},
 	}
+	d.applyPalette(defaultPalette())
 	d.search.SingleLine = true
 	d.loadPrefs()
-	// Older desktop preferences also listed management panels as workbench tabs.
-	d.tool = "apla.workspace"
-	d.tabs = []string{d.tool}
+	d.syncFont()
+	d.loadThemes()
+	d.syncTheme()
+	d.resetUI()
 	return d
 }
 
@@ -146,7 +148,7 @@ func (d *Desktop) page(id string) Page {
 func (d *Desktop) show(id string) {
 	previous := d.section
 	switch id {
-	case "apla.settings", "apla.plugins", "apla.connection", "apla.notification":
+	case "apla.settings", "apla.appearance", "apla.plugins", "apla.connection", "apla.notification":
 		d.settings = true
 		d.section = id
 		if id == "apla.settings" {
@@ -154,8 +156,22 @@ func (d *Desktop) show(id string) {
 		}
 		d.search.SetText("")
 	case "apla.workspace":
+		d.tool = id
 		d.settings = false
 		d.section = ""
+	default:
+		if e := d.uiEntry(id); e != nil {
+			switch e.region {
+			case UISettings:
+				d.settings, d.section = true, id
+				d.search.SetText("")
+			case UITab:
+				d.settings, d.section, d.tool = false, "", id
+			}
+		}
+	}
+	if previous == "apla.appearance" && d.section != previous {
+		d.appearance.leave()
 	}
 	if previous == "apla.connection" && d.section != previous {
 		d.clearSSHSecrets()
@@ -167,6 +183,7 @@ func (d *Desktop) show(id string) {
 }
 
 func (d *Desktop) Layout(g C) {
+	d.pluginSettingsPage = nil
 	d.pollSSHPasswords()
 	select {
 	case message := <-d.sshProgress:
@@ -183,16 +200,34 @@ func (d *Desktop) Layout(g C) {
 	d.checkConnections()
 	d.processHostCalls()
 	d.processSidebar()
+	d.pollCodePages(g)
 	d.processPicker()
-	fill(g, bg, 0)
+	// The workspace route hosts transient pickers and text results only when
+	// a native Files tab is available. Restore it without changing visibility.
+	if !d.settings && d.tool == "apla.workspace" && d.active != nil && d.picker.client == nil && d.picker.targets == nil && d.events.active.Plugin == "" {
+		if e := d.uiEntry(uiKey(d.active, "files", "files")); e.pinnedFiles() && !e.closed {
+			d.tool = e.key
+		}
+	}
+	d.pollThemeImport()
+	d.syncTheme()
+	g = d.applyTypography(g)
+	fill(g, d.colors.Background, 0)
 	p := d.page("apla.layout")
 	if d.settings {
+		d.tree.menu.dismiss(d)
 		p = d.page("apla.settings")
 	}
+	var toastHeight int
 	layout.Stack{Alignment: layout.S}.Layout(g, layout.Stacked(func(c C) D {
 		c.Constraints = g.Constraints
 		return p.Draw(c, d)
-	}), layout.Stacked(d.toast))
+	}), layout.Stacked(func(c C) D {
+		dim := d.toast(c)
+		toastHeight = dim.Size.Y
+		return dim
+	}))
+	d.finishVue(g, toastHeight)
 }
 
 func (d *Desktop) setClient(client *link.Client) {
@@ -206,11 +241,21 @@ func (d *Desktop) setClient(client *link.Client) {
 }
 
 func (d *Desktop) Close() {
+	d.flushCodePages()
+	d.appearance.leave()
 	d.sshProgress = nil
 	d.clearSSHSecrets()
 	if d.cancel != nil {
 		d.cancel()
 	}
+	// Wait only for the database write, never for the SSH handshake.
+	if pending := d.passwords.saving; pending.Remember {
+		d.passwords.writeMu.Lock()
+		_, _ = d.passwords.backend().removeUnused(pending.passwordAccount())
+		d.passwords.writeMu.Unlock()
+		d.passwords.saving = sshProfile{}
+	}
+	d.passwords.store = nil
 	// A successful handshake may still be waiting for its next frame.
 	for range len(d.done) {
 		if r := <-d.done; r.connecting && r.client != nil {
@@ -247,7 +292,10 @@ func (d *Desktop) complete(r response) {
 	if r.connecting {
 		d.sshProgress = nil
 		d.starting = false
-		// The connection may have closed while the user authorized a keychain write.
+		if r.unlocked != nil {
+			d.passwords.store = r.unlocked
+		}
+		// The connection may have closed while writing a credential.
 		if r.err == nil {
 			select {
 			case <-r.client.Done():
@@ -307,9 +355,11 @@ func (d *Desktop) complete(r response) {
 			d.cancelWorkspaceIntent()
 		}
 		if !first {
-			message := "已连接 " + r.endpoint
-			if strings.HasPrefix(r.endpoint, sshPrefix) && r.snapshot != nil {
-				message += fmt.Sprintf("，已同步 %d 个远端插件的信息。", len(r.snapshot.Plugins))
+			message := d.tr("已连接 ", "Connected to ") + d.connectionLabel(r.endpoint)
+			if r.pluginSync != nil {
+				message += fmt.Sprintf(d.tr("，本次安装或更新了 %d 个插件。", ". Plugins installed or updated: %d."), r.pluginSync.changed)
+			} else if strings.HasPrefix(r.endpoint, sshPrefix) && r.snapshot != nil {
+				message += fmt.Sprintf(d.tr("，已同步 %d 个远端插件的信息。", ". Remote plugins synced: %d."), len(r.snapshot.Plugins))
 			}
 			d.notify(message, false)
 		} else if r.client == d.client && d.endpoint == "本机" && d.prefs.StartOnDesktop {
@@ -328,7 +378,7 @@ func (d *Desktop) complete(r response) {
 	} else if r.snapshot != nil {
 		d.updateSnapshot(d.connectionFor(r.client), r.snapshot, r)
 		if !r.persist {
-			d.notify(operationName(r.op)+"完成", false)
+			d.notify(d.operationStatus(r.op, true), false)
 		}
 	}
 	if r.snapshot != nil && r.snapshot.Warning != "" {
@@ -351,36 +401,42 @@ func (d *Desktop) completeRPC(r response) {
 		w.methodList.Position = layout.Position{}
 		if len(w.methods) > 0 {
 			w.method = w.methods[0]
-			w.output = "已注册  " + strings.Join(w.methods, "  ·  ")
+			w.output = d.tr("已注册  ", "Registered  ") + strings.Join(w.methods, "  ·  ")
 		} else {
-			w.output = "此插件没有注册方法。"
+			w.output = d.tr("此插件没有注册方法。", "This plugin has no registered methods.")
 		}
-		d.notify("已读取插件方法", false)
+		d.notify(d.tr("已读取插件方法", "Plugin methods loaded"), false)
 	} else {
 		w.output = r.output
-		d.notify("已调用 "+r.rpcID+" · "+r.rpcMethod, false)
+		d.notify(d.tr("已调用 ", "Called ")+r.rpcID+" · "+r.rpcMethod, false)
 	}
 	w.outputList.Position = layout.Position{}
 }
 
-func operationName(op string) string {
+func (d *Desktop) operationStatus(op string, done bool) string {
+	status := func(name, active, finished string) string {
+		if done {
+			return d.tr(name+"完成", finished)
+		}
+		return d.tr("正在"+name+"…", active+"…")
+	}
 	switch op {
 	case "workspace.open":
-		return "打开工作区"
+		return status("打开工作区", "Opening workspace", "Workspace opened")
 	case "workspace.close":
-		return "关闭工作区"
+		return status("关闭工作区", "Closing workspace", "Workspace closed")
 	case "workspace.forget":
-		return "移除最近记录"
+		return status("移除最近记录", "Removing recent entry", "Recent entry removed")
 	case "install":
-		return "安装插件"
+		return status("安装插件", "Installing plugin", "Plugin installed")
 	case "update":
-		return "更新插件"
+		return status("更新插件", "Updating plugin", "Plugin updated")
 	case "uninstall":
-		return "卸载插件"
+		return status("卸载插件", "Uninstalling plugin", "Plugin uninstalled")
 	case "enable":
-		return "更改启用状态"
+		return status("更改启用状态", "Changing plugin status", "Plugin status changed")
 	default:
-		return "扫描插件"
+		return status("扫描插件", "Scanning plugins", "Plugins scanned")
 	}
 }
 func (d *Desktop) Refresh() { d.manage(link.Request{Op: "list"}) }
@@ -396,9 +452,17 @@ func (d *Desktop) manage(req link.Request) {
 		d.closeSession(w)
 		return
 	}
+	if req.Op == "uninstall" || req.Op == "enable" && !req.Enabled {
+		for _, w := range d.sessions {
+			if w.client == d.client && w.hasPendingFiles(req.ID) {
+				d.notify(d.tr("请先在工作区完成文件操作并保存修改：", "Finish file operations and save changes in ")+w.path, true)
+				return
+			}
+		}
+	}
 	if req.Op == "workspace.open" && req.Path != d.workspace {
-		if s := d.connectionFor(d.client).snapshot; (s == nil || s.OpenWorkspaces == nil) && !d.beginChange(d.active, false) {
-			d.notify("旧版内核仅支持一个工作区，请先结束任务或升级内核。", true)
+		if s := d.connectionFor(d.client).snapshot; (s == nil || s.OpenWorkspaces == nil) && (d.active.hasPendingFiles("") || !d.beginChange(d.active, false)) {
+			d.notify(d.tr("旧版内核仅支持一个工作区，请先结束任务或升级内核。", "Finish running tasks or upgrade the core to open multiple workspaces."), true)
 			return
 		}
 	}
@@ -406,11 +470,45 @@ func (d *Desktop) manage(req link.Request) {
 }
 
 func (d *Desktop) startManagement(w *workspaceSession, req link.Request, persist bool) {
+	d.runManagement(w, req.Op, persist, func() (*link.Snapshot, error) { return w.client.Update(d.ctx, req) })
+}
+
+func (d *Desktop) manageArchive(req link.Request, source string, official *releases.Plugin) {
+	if d.busy || d.active == nil || d.disconnected {
+		return
+	}
+	w := d.active
+	if official != nil {
+		selected := *official
+		official = &selected
+		if req.ID == "" && req.Op == "install" {
+			req.ID = selected.ID
+		}
+		req.ArchiveVersion = selected.Version
+	}
+	d.runManagement(w, req.Op, false, func() (*link.Snapshot, error) {
+		path := source
+		if official != nil || !filepath.IsAbs(path) {
+			if official != nil && req.ID != official.ID {
+				return nil, errors.New("官方插件和要更新的插件 ID 不符")
+			}
+			var err error
+			path, err = releases.Download(d.ctx, source, official)
+			if err != nil {
+				return nil, err
+			}
+			defer os.Remove(path)
+		}
+		return w.client.UpdateArchive(d.ctx, req, path)
+	})
+}
+
+func (d *Desktop) runManagement(w *workspaceSession, op string, persist bool, run func() (*link.Snapshot, error)) {
 	d.managing, d.busy = w.client, true
-	d.progress = "正在" + operationName(req.Op) + "…"
-	r := response{op: req.Op, client: w.client, owner: w, focusVersion: d.focusVersion, persist: persist}
+	d.progress = d.operationStatus(op, false)
+	r := response{op: op, client: w.client, owner: w, focusVersion: d.focusVersion, persist: persist}
 	go func() {
-		r.snapshot, r.err = w.client.Update(d.ctx, req)
+		r.snapshot, r.err = run()
 		select {
 		case d.done <- r:
 			d.invalidate()
@@ -491,7 +589,7 @@ func (d *Desktop) request(method string) {
 	}
 	params := json.RawMessage(strings.TrimSpace(d.params.Text()))
 	if method != "" && (!json.Valid(params) || (params[0] != '{' && params[0] != '[')) {
-		d.output = "参数必须是 JSON 对象或数组。"
+		d.output = d.tr("参数必须是 JSON 对象或数组。", "Parameters must be a JSON object or array.")
 		d.notify(d.output, true)
 		return
 	}
@@ -500,14 +598,14 @@ func (d *Desktop) request(method string) {
 		return
 	}
 	id := w.selected
-	w.rpcProgress = "正在读取插件方法…"
+	w.rpcProgress = d.tr("正在读取插件方法…", "Loading plugin methods…")
 	if method != "" {
-		w.rpcProgress = "正在调用 " + method + "…"
+		w.rpcProgress = d.tr("正在调用 ", "Calling ") + method + "…"
 	}
 	w.output = w.rpcProgress
+	ctx := w.bind(w.ctx)
 	go func() {
 		r := response{owner: w, client: w.client, rpcID: id, rpcMethod: method}
-		ctx := w.bind(w.ctx)
 		if method == "" {
 			var reg struct{ Methods []string }
 			r.err = w.client.Call(ctx, id, "", nil, &reg)
