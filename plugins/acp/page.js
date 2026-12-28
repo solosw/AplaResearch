@@ -55,231 +55,173 @@ const Icon = {
   template: '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[name]"/></svg>',
 }
 
-// Agent content is always text. Only the parser chooses tags, never a URL,
-// HTML fragment, Vue template or attribute supplied by the agent.
-function mdNode(parent, tag, className) {
-  const node = document.createElement(tag)
-  if (className) node.className = className
-  parent.append(node)
-  return node
+const { h, ref, shallowRef, watch } = Vue
+const { MarkdownIt, hljs } = markdownLib
+const markdown = new MarkdownIt({ html: false, linkify: false, maxNesting: 24 })
+
+// A pipe inside inline code is common in commands and type signatures. GFM
+// expects it escaped. Only repair rows identified by the parser, never fences.
+function answerTokens(lines) {
+  const parse = () => markdown.parse(lines.join('\n'), { tableCellBudget: 1024 })
+  const tokens = parse()
+  let repaired = false
+  for (const token of tokens) {
+    if (token.type !== 'tr_open') continue
+    const i = token.map[0], row = lines[i]
+    if (!row.includes('\x60')) continue
+    lines[i] = row.replace(/(^|[^\\\x60])(\x60+)(?!\x60)(.*?[^\x60])\2(?!\x60)/g,
+      (_, before, ticks, content) => before + ticks + content.replace(/\|/g, (pipe, at) => content[at-1] === '\\' ? pipe : '\\|') + ticks)
+    if (row !== lines[i]) repaired = true
+  }
+  return repaired ? parse() : tokens
 }
 
-// Pair matching runs before rendering, leaving incomplete delimiters visible.
-// The same scanner protects escaped pipes and inline code in table cells.
-function mdInline(parent, text, cells) {
-  const tokens = [], stack = []
-  const markers = /\\[!"#$%&'()*+,./:;<=>?@[\]\\^_\x60{|}~-]|\x60+|\*+|_+|~~|\|/g
-  let match, pos = 0
-  while ((match = markers.exec(text))) {
-    const mark = match[0], at = match.index, after = markers.lastIndex
-    if (mark === '|') {
-      if (cells) { cells.push(text.slice(pos,at).trim()); pos = after }
-      continue
+// Keep only the highlighter's text and token scopes. Neither Markdown nor
+// highlighted code is interpreted as HTML or compiled as a Vue template.
+function highlighted(text, language) {
+  if (text.length > 32768 || !hljs.getLanguage(language)) return text
+  const result = hljs.highlight(text, { language, ignoreIllegals: true })
+  if (result.errorRaised || result.illegal) return text
+  function span(node) {
+    if (typeof node === 'string') return node
+    const kind = node.scope?.split('.')[0]
+    return h('span', { class: kind && 'hljs-' + kind }, node.children.map(span))
+  }
+  return result._emitter.rootNode.children.map(span)
+}
+
+function codeBlock(token, lines, cursor) {
+  const language = token.info.trim().split(/\s+/,1)[0] || 'text'
+  const [start,end] = token.map
+  const close = token.markup && new RegExp('^ {0,3}' + token.markup[0] + '{' + token.markup.length + ',}[ \\t]*$')
+  const open = close && !token.level && (end === start+1 || !close.test(lines[end-1]))
+  // At column zero the next delta can go directly into the code element.
+  // Indented and nested fences need markdown-it to remove container prefixes.
+  if (open && start < lines.length-1 && lines[start].startsWith(token.markup)) cursor.close = close
+  if (close && !open && !token.level && end < lines.length) cursor.closed = end
+  const text = open ? token.content : token.content.replace(/\n$/, '')
+  return h('div', { class: 'md-code' }, [
+    h('div', { class: 'md-bar' }, [h('span', language), h('button', { type: 'button', class: 'md-copy' }, '复制代码')]),
+    h('pre', [h('code', { key: open ? 'stream' : 'code' }, open ? text : highlighted(text,language))]),
+  ])
+}
+
+function mdBlocks(text, previous = {}) {
+  let { offset = 0, keep = 0 } = previous
+  // Definitions can resolve a link anywhere earlier in the message.
+  if (previous.references || text.indexOf(']:',offset) >= 0) { offset = 0; keep = 0; previous = {} }
+  const table = previous.table
+  const tail = (table?.header || '') + text.slice(offset)
+  const raw = tail.split(/\r\n?|\n/), lines = raw.slice(), tokens = answerTokens(lines)
+  const blocks = [], stack = []
+  const cursor = { offset, keep, references: tail.includes(']:') }
+  let children = blocks, line = table ? 2 : 0, at = offset
+  function checkpoint(nextLine) {
+    while (line < nextLine) {
+      at += raw[line++].length
+      at += text.startsWith('\r\n', at) ? 2 : 1
     }
-    if (mark[0] === '\\') {
-      if (!cells) tokens.push({ at, after, literal: mark[1] })
-      continue
-    }
-    if (mark[0] === '\x60') {
-      let end = after
-      while ((end = text.indexOf(mark,end)) >= 0 && text[end+mark.length] === '\x60') {
-        end += mark.length
-        while (text[end] === '\x60') end++
+    cursor.offset = at
+    cursor.keep = keep + blocks.length
+    cursor.table = undefined
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]
+    // Reparse the unfinished block. A partial last line may still belong to
+    // the preceding paragraph, e.g. when it starts with a single '#'.
+    if (t.level === 0 && t.map && t.map[0] < lines.length-1) checkpoint(t.map[0])
+    if (t.hidden) continue
+    if (t.type === 'fence' || t.type === 'code_block') {
+      children.push(codeBlock(t, lines, cursor))
+      if (cursor.closed) { checkpoint(cursor.closed); cursor.closed = 0 }
+    } else if (t.type === 'inline') {
+      const item = tokens[i-2]?.type === 'list_item_open' && tokens[i-1].type === 'paragraph_open' &&
+        t.children[0]?.type === 'text' && t.content.startsWith('[') &&
+        /^\[([ xX])\][ \t]+/.exec(t.children[0].content)
+      if (item) {
+        const li = stack.at(tokens[i-1].hidden ? -1 : -2)
+        li.props.class = 'md-task'
+        children.push(h('input', { type:'checkbox', disabled:true, checked:item[1] !== ' ' }))
+        t.children[0].content = t.children[0].content.slice(item[0].length)
       }
-      if (end >= 0) {
-        markers.lastIndex = end + mark.length
-        if (!cells) tokens.push({ at, after: markers.lastIndex, code: text.slice(after,end) })
+      for (const part of t.children) {
+        if (part.type === 'code_inline') children.push(h('code', part.content))
+        else if (part.type === 'hardbreak' || part.type === 'softbreak') children.push(h('br'))
+        else if (part.type === 'image') children.push(h('span', { class:'md-image' }, part.content))
+        else if (part.nesting) format(part)
+        else children.push(part.content)
       }
-      continue
-    }
-    if (cells || mark.length > 3) continue
-    const prev = text[at-1] || '', next = text[after] || ''
-    if (mark[0] === '_' && /[a-z0-9]/i.test(prev) && /[a-z0-9]/i.test(next)) continue
-    const token = { at, after, mark }
-    if (stack.at(-1)?.mark === mark && /\S/.test(prev)) {
-      stack.pop().open = true
-      token.close = true
-    } else if (stack.length < 16 && /\S/.test(next)) stack.push(token)
-    tokens.push(token)
+    } else if (t.type === 'hr') children.push(h('hr'))
+    else format(t)
   }
-  if (cells) { cells.push(text.slice(pos).trim()); return }
-  for (const t of tokens) {
-    if (t.mark && !t.open && !t.close) continue
-    if (t.at > pos) parent.append(text.slice(pos,t.at))
-    if (t.open) {
-      parent = mdNode(parent,t.mark === '~~' ? 'del' : t.mark.length === 1 ? 'em' : 'strong')
-      if (t.mark.length === 3) parent = mdNode(parent,'em')
-    } else if (t.close) {
-      parent = parent.parentNode
-      if (t.mark.length === 3) parent = parent.parentNode
-    } else if (t.code != null) {
-      mdNode(parent,'code').textContent = /^ .* $/.test(t.code) && t.code.trim() ? t.code.slice(1,-1) : t.code
-    } else parent.append(t.literal)
-    pos = t.after
-  }
-  if (pos < text.length) parent.append(text.slice(pos))
-}
+  return { blocks, cursor, keep }
 
-function mdCells(line) {
-  const cells = []
-  mdInline(null,line.trim(),cells)
-  if (cells[0] === '') cells.shift()
-  if (cells.at(-1) === '') cells.pop()
-  return cells
-}
-
-function mdTable(lines, i) {
-  if (!lines[i].includes('|') || !lines[i+1]?.includes('|') || /[^:|\s-]/.test(lines[i+1])) return
-  const rule = mdCells(lines[i+1])
-  if (!rule.length || rule.length > 64 || !rule.every(s => /^:?-+:?$/.test(s))) return
-  const head = mdCells(lines[i])
-  if (head.length === rule.length) return { head, rule }
-}
-
-const mdFence = /^ {0,3}(\x60{3,}|~{3,})(.*)$/
-const mdHeading = /^ {0,3}(#{1,6})(?:[ \t]+|$)/
-const mdQuote = /^ {0,3}>[ \t]?/
-const mdRule = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/
-const mdItem = /^( *)(?:([-+*])|(\d{1,9})[.)])(?:[ \t]+|$)/
-
-function mdRow(section, cells, rules, tag) {
-  const tr = mdNode(section,'tr')
-  for (let col = 0; col < Math.min(rules.length,cells.length); col++) {
-    const rule = rules[col], cell = mdNode(tr,tag)
-    if (rule.endsWith(':')) cell.style.textAlign = rule.startsWith(':') ? 'center' : 'right'
-    mdInline(cell,cells[col])
-  }
-  return tr
-}
-
-function mdBlocks(parent, source, offset = 0, depth = 0, pendingTable) {
-  if (depth >= 12) { mdNode(parent,'p').textContent = source; return }
-  const tail = source.slice(offset), raw = tail.split('\n')
-  const lines = tail.includes('\r') ? raw.map(line => line.endsWith('\r') ? line.slice(0,-1) : line) : raw
-  let restart = { offset, keep: parent.childElementCount }
-  let i = 0
-  // Keep complete rows and the horizontal scroll position. The last line can
-  // still gain a pipe, even if it currently looks like the next paragraph.
-  function appendRows(body, rules) {
-    while (i < lines.length && lines[i].includes('|') && !mdFence.test(lines[i]) &&
-           !mdHeading.test(lines[i]) && !mdQuote.test(lines[i]) && !mdItem.test(lines[i])) {
-      const partial = mdRow(body,mdCells(lines[i]),rules,'td')
-      if (i === lines.length-1) {
-        restart.table = { body, rules, partial }
-        i++
-        return
-      }
-      offset += raw[i++].length + 1
-      restart = { offset, keep: parent.childElementCount }
-    }
-    if (i === lines.length-1) restart.table = { body, rules }
-  }
-  if (pendingTable) {
-    pendingTable.partial?.remove()
-    appendRows(pendingTable.body,pendingTable.rules)
-  }
-  while (i < lines.length) {
-    const start = i, line = lines[i]
-    if (!line.trim()) { offset += raw[i].length + 1; i++; continue }
-    // A partial final line may still become part of the previous paragraph.
-    if (i < lines.length-1 || i && !lines[i-1].trim()) restart = { offset, keep: parent.childElementCount }
-    const fence = mdFence.exec(line), heading = mdHeading.exec(line), item = mdItem.exec(line)
-    const table = mdTable(lines,i)
-    if (fence) {
-      const panel = mdNode(parent,'div','md-code'), bar = mdNode(panel,'div','md-bar')
-      mdNode(bar,'span').textContent = fence[2].trim().split(/\s+/,1)[0] || 'text'
-      const button = mdNode(bar,'button','md-copy')
-      button.type = 'button'; button.textContent = '复制代码'
-      const code = mdNode(mdNode(panel,'pre'),'code')
-      const close = new RegExp('^ {0,3}'+fence[1][0]+'{'+fence[1].length+',}[ \\t]*$')
-      i++
-      while (i < lines.length && !close.test(lines[i])) i++
-      code.textContent = lines.slice(start+1,i).join('\n')
-      if (i < lines.length) i++
-      else if (start+1 < lines.length) restart.open = { code, close }
-    } else if (heading) {
-      const title = line.slice(heading[0].length).trimEnd().replace(/[ \t]#+$/,'').trimEnd()
-      mdInline(mdNode(parent,'h'+heading[1].length),title)
-      i++
-    } else if (mdRule.test(line)) {
-      mdNode(parent,'hr'); i++
-    } else if (mdQuote.test(line)) {
-      while (i < lines.length && mdQuote.test(lines[i])) i++
-      mdBlocks(mdNode(parent,'blockquote'),lines.slice(start,i).map(s => s.replace(mdQuote,'')).join('\n'),0,depth+1)
-    } else if (item) {
-      const list = mdNode(parent,item[2] ? 'ul' : 'ol'), indent = item[1].length
-      if (item[3]) list.start = Number(item[3])
-      while (i < lines.length) {
-        const marker = mdItem.exec(lines[i])
-        if (!marker || marker[1].length !== indent || !!marker[2] !== !!item[2] || mdRule.test(lines[i])) break
-        const width = marker[0].length, body = [lines[i++].slice(width)]
-        while (i < lines.length) {
-          const next = lines[i], spaces = next.search(/\S/)
-          if (spaces >= 0 && spaces <= indent) break
-          body.push(next.slice(Math.min(width,spaces < 0 ? next.length : spaces))); i++
+  function format(t) {
+    if (t.nesting === 1) {
+      const props = {}
+      let tag = t.tag
+      if (tag === 'a') { tag = 'span'; props.class = 'md-link' }
+      if (tag === 's') tag = 'del'
+      if (tag === 'ol' && t.attrGet('start')) props.start = Number(t.attrGet('start'))
+      if (tag === 'td' || tag === 'th') props.style = { textAlign:t.attrGet('style')?.split(':')[1] }
+      stack.push({ tag, props, parent:children, map:t.map })
+      children = []
+    } else if (t.nesting === -1) {
+      const { tag, props, parent, map } = stack.pop()
+      // Reparse only the header and unfinished row. Keep the completed Vue
+      // rows even if the next chunk turns out to be the end of the table.
+      if (tag === 'table' && !stack.length) {
+        const [start,end] = map
+        const prefix = start === 0 && table ? table.rows : []
+        const rows = prefix.concat(children[1]?.children || [])
+        if (prefix.length) children[1] = h('tbody', rows)
+        const until = Math.min(end,lines.length-1)
+        if (until > start+2 || prefix.length) {
+          checkpoint(until)
+          cursor.table = { header:raw[start]+'\n'+raw[start+1]+'\n', rows:rows.slice(0,rows.length-(end-until)) }
         }
-        mdBlocks(mdNode(list,'li'),body.join('\n'),0,depth+1)
       }
-    } else if (table) {
-      const grid = mdNode(mdNode(parent,'div','md-table'),'table')
-      mdRow(mdNode(grid,'thead'),table.head,table.rule,'th')
-      const body = mdNode(grid,'tbody')
-      offset += raw[i].length + raw[i+1].length + 2
-      i += 2
-      if (i < lines.length) {
-        restart = { offset, keep: parent.childElementCount }
-        appendRows(body,table.rule)
-      }
-      continue
-    } else {
-      i++
-      while (i < lines.length && lines[i].trim() && !mdFence.test(lines[i]) && !mdHeading.test(lines[i]) &&
-             !mdRule.test(lines[i]) && !mdQuote.test(lines[i]) && !mdItem.test(lines[i]) && !mdTable(lines,i)) i++
-      mdInline(mdNode(parent,'p'),lines.slice(start,i).join('\n'))
+      const node = h(tag,props,children)
+      parent.push(tag === 'table' ? h('div',{ class:'md-table' },[node]) : node)
+      children = parent
     }
-    for (let n = start; n < i; n++) offset += raw[n].length + 1
-    if (i < lines.length && (fence || heading || mdRule.test(line))) restart = { offset, keep: parent.childElementCount }
   }
-  return restart
 }
 
 const Answer = {
   props: ['message'],
   emits: ['error'],
-  computed: {
-    text() { return this.message.kind === 'text' ? this.message.text : this.message.detail },
-  },
-  mounted() { this.renderText(this.text) },
-  watch: { text: 'renderText' },
-  methods: {
-    renderText(text, previous) {
-      const root = this.$el
-      const { offset = 0, keep = 0, open, table } = previous && text.startsWith(previous) ? this.cursor : {}
-      if (open && !previous.endsWith('\r')) {
-        const delta = text.slice(previous.length).replace(/\r(?=\n|$)/g,'')
+  setup(props, { emit }) {
+    const root = ref(null), blocks = shallowRef([])
+    let cursor, revision = 0
+    watch(() => props.message.kind === 'text' ? props.message.text : props.message.detail, (text,previous) => {
+      const append = previous && text.startsWith(previous)
+      if (!append) revision++
+      if (append && cursor.close && !previous.endsWith('\r')) {
+        const delta = text.slice(previous.length).replace(/\r\n?/g,'\n').replace(/\0/g,'\ufffd')
         const last = previous.slice(previous.lastIndexOf('\n')+1)
-        if (!(last+delta).split('\n').some(line => open.close.test(line))) {
-          // Coalesce small chunks without repeatedly copying a very large text node.
-          const tail = open.code.lastChild
+        if (!(last+delta).split('\n').some(line => cursor.close.test(line))) {
+          const code = root.value.lastElementChild.querySelector('code'), tail = code.lastChild
           if (tail && tail.length < 8192) tail.appendData(delta)
-          else if (delta) open.code.append(delta)
+          else if (delta) code.append(delta)
           return
         }
       }
-      while (root.childElementCount > keep) root.lastElementChild.remove()
-      this.cursor = mdBlocks(root,text,offset,0,table)
-    },
-    async copyCode(event) {
+      const next = mdBlocks(text, append ? cursor : undefined)
+      cursor = next.cursor
+      blocks.value = blocks.value.slice(0,next.keep).concat(next.blocks)
+    }, { immediate:true })
+    async function copyCode(event) {
       const button = event.target.closest('.md-copy')
       if (!button) return
       try {
         await navigator.clipboard.writeText(button.closest('.md-code').querySelector('code').textContent)
         button.textContent = '已复制'
         setTimeout(() => button.textContent = '复制代码',1600)
-      } catch { this.$emit('error','无法写入剪贴板，请选中文字复制。') }
-    },
+      } catch { emit('error','无法写入剪贴板，请选中文字复制。') }
+    }
+    return () => h('div', { class:'answer', ref:root, onClick:copyCode }, [h(Vue.Fragment, { key:revision }, blocks.value)])
   },
-  template: '<div class="answer" @click="copyCode"></div>',
 }
 
 const Extensions = {

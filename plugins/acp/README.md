@@ -13,7 +13,9 @@
 
 ## 阅读回复
 
-助手回复支持 Markdown 标题、嵌套列表、强调、行内代码、引用、分隔线、表格和代码块。长代码和宽表格可在块内横向滚动。点代码栏右侧的「复制代码」只复制代码正文，复制整条消息会保留 Markdown 原文。回复中的 HTML 不会执行，也不会自动加载远程图片或打开链接。
+助手和子代理回复用 Markdown 排版，支持标题、嵌套列表、只读任务清单、强调、引用、表格和代码块。长代码和宽表格可在块内横向滚动。链接只显示文字，图片只显示说明，回复中的 HTML 不会执行。
+
+代码块标注语言后可自动高亮，支持 Go、Python、JavaScript、TypeScript 等常用语言。Vue 模板按 HTML 高亮。流式输出时先显示代码，围栏闭合后着色。未指定语言、无法识别的语言和超过 32,768 个 UTF-16 代码单元的代码块保留纯文本。点「复制代码」只复制代码正文，复制整条消息会保留 Markdown 原文。
 
 ## 会话选项与扩展
 
@@ -96,6 +98,8 @@
 **仅对可信 Agent 和工作区开启。** 主会话和本轮已登记的活动子代理请求工具授权时，插件自动选择唯一的 `allow_once`，包含删除和危险命令，不检查命令内容。Agent 主动请求切换模式、可识别的交互问题、只有永久许可或选项含糊的请求仍需手动处理。关闭此开关不会改变 Agent 自身的执行策略。插件提供的文件和终端接口仍受上述范围限制。
 
 ## 开发与验证
+
+Vue 的 `Answer` 组件使用 `markdown-it` 解析回复，按 `highlight.js` 的语法树生成 Vue 节点。离线依赖已嵌入插件，正常构建和运行无需 Node.js。更新依赖或高亮语言时，在 `plugins/acp/markdown/` 下执行 `npm ci --ignore-scripts` 和 `node build.mjs`，连同锁文件、`markdown.min.js` 和 `../assets/markdown-licenses.txt` 一起更新。
 
 侧栏保留一个 `chat` 按钮。点击时插件通过 `apla.layout.registerPage` 注册 `chat-right`。位置菜单调用 `chat.open`，传入 `{"region":"tab"}`、`{"region":"right"}` 或 `{"region":"bottom"}`。新页面预留独立的 32 位小写十六进制会话 ID，页面 ID 为 `chat-<id>`，窗口标识为 `acp-workbench-chat-<id>`，分别为 37 和 51 字节。`chat.state` 查询页面对应的工作区记录和位置。第一次发送时用 `draft` 绑定预留 ID，之后传 `thread` 和 `revision`。不指定位置和 ID 的 `chat.open` 表示新窗口。
 

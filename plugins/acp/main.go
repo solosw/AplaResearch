@@ -21,6 +21,9 @@ import (
 	"aplaresearch/internal/vuepage"
 )
 
+//go:embed markdown/markdown.min.js
+var markdownJS string
+
 //go:embed page.js
 var pageJS string
 
@@ -43,7 +46,7 @@ var methods = []string{"chat.info", "chat.save", "chat.history", "chat.read", "c
 
 func source(id, region string) string {
 	css, _ := json.Marshal(style + "\n" + attachmentCSS)
-	return fmt.Sprintf("const windowID = %q, region = %q, css = %s\n", id, region, css) + attachmentJS + "\n" + pageJS
+	return fmt.Sprintf("const windowID = %q, region = %q, css = %s\n", id, region, css) + markdownJS + "\n" + attachmentJS + "\n" + pageJS
 }
 
 func settingsPage(language string) map[string]any {

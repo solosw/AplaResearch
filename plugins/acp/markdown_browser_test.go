@@ -72,14 +72,63 @@ const run = async () => {
   host.messages.at(-1).text = ''; await tick()
   for (const char of sample) await push(char)
   check(answer.querySelector('pre')?.textContent==='a' && answer.querySelector('strong')?.textContent==='结束','CRLF fence or replacement')
-  const expected = document.createElement('div'); expected.className = 'answer'; mdBlocks(expected,sample)
-  check(answer.isEqualNode(expected),'stream and history differ')
+  const compareHistory = () => {
+    const expected = document.createElement('div')
+    Vue.render(Vue.h(Answer,{message:{kind:'text',text:host.messages.at(-1).text}}),expected)
+    check(answer.isEqualNode(expected.firstElementChild),'stream and history differ: '+answer.innerHTML.slice(0,210)+' / '+expected.firstElementChild.innerHTML.slice(0,210))
+    Vue.render(null,expected)
+  }
+  compareHistory()
   host.messages.at(-1).text = 'x | y\n--- | ---\n1 | 2\n'; await tick()
   const row = answer.querySelector('tbody tr')
   for (let i=0;i<60;i++) { await push(String(i)); await push(' | abc'); await push('d\n') }
   await push('### 结束')
   check(row===answer.querySelector('tbody tr') && answer.querySelectorAll('tbody tr').length===61 &&
         answer.querySelector('tbody tr:last-child td:last-child').textContent==='abcd' && answer.querySelector('h3'),'incremental table')
+  compareHistory()
+  const change = async text => { host.messages.at(-1).text = text; await tick() }
+  await change('标题\n===\n\n- [x] **完成**\n- [ ] 未完成\n\n[文档][docs] ![预览](https://example.invalid/x) &amp; ***强调***\n\n')
+  await push('[docs]: https://example.invalid/docs')
+  check(answer.querySelector('h1')?.textContent==='标题' && answer.querySelector('em strong'),'setext or emphasis')
+  check(answer.querySelector('input:checked:disabled') && answer.querySelector('input:not(:checked):disabled') && answer.querySelector('.md-task strong')?.textContent==='完成','task list')
+  check(answer.querySelector('.md-link')?.textContent==='文档' && answer.querySelector('.md-image')?.textContent==='预览' && !answer.querySelector('a,img,[src],[href]') && answer.textContent.includes(' & '),'passive links and entities')
+  compareHistory()
+  const script = 'const name = "<img onerror=alert(1)>";\nconsole.log(name, 23)'
+  await change('~~~js\n')
+  for (const chunk of [script.slice(0,14),script.slice(14),'\n~~']) await push(chunk)
+  const pane = answer.querySelector('pre')
+  check(!pane.querySelector('span') && pane.textContent===script+'\n~~','open code content')
+  await push('~')
+  const keyword = pane.querySelector('.hljs-keyword')
+  check(keyword?.textContent==='const' && pane.querySelector('.hljs-number')?.textContent==='23' && !pane.querySelector('img') && pane.textContent===script,'highlighted code')
+  check(getComputedStyle(keyword).color!==getComputedStyle(pane.querySelector('code')).color,'keyword color')
+  answer.querySelector('.md-copy').click(); await tick()
+  check(copied===script,'copy highlighted code')
+  await change('> ~~~python\n> def greet():\n>     return 1\n> ~~~\n\n    indent <b>\n\n~~~unknown\nfoo\n~~~')
+  check(answer.querySelector('blockquote .hljs-keyword')?.textContent==='def' && answer.querySelectorAll('pre')[1]?.textContent==='indent <b>' && !answer.querySelector('b') && !answer.querySelector(':scope > div.md-code:last-child pre span'),'nested or unknown code '+answer.innerHTML.slice(-600))
+  await change('~~~vue\n<template><div>{{ user }}</div></template>\n~~~')
+  check(answer.querySelector('.hljs-name')?.textContent==='template' && !answer.querySelector('template'),'Vue SFC highlighting')
+  await change('')
+  const mixed = '标题\n===\n\n1. 嵌套\n   - 列表\n\nA|B\n---|---\n'+q+'a||b'+q+'|2\n3|4\n\n~~~go\nvar n = 1\n~~~\n\n下一段\n\nX|Y\n---|---\n1|2\n\n结束'
+  for (const char of mixed) await push(char)
+  compareHistory()
+  check(answer.querySelector('td code')?.textContent==='a||b' && answer.querySelectorAll('table').length===2,'consecutive pipes or tables')
+  await change('~~~go\n')
+  for (let i=0;i<512;i++) await push('x'.repeat(511)+'\n')
+  check(answer.querySelector('pre code').childNodes.length<=33,'large stream DOM growth')
+  await push('~~~')
+  check(answer.querySelector('pre').textContent.length===262143 && !answer.querySelector('pre span'),'large code fallback')
+  compareHistory()
+  await push('\n')
+  const parse = markdown.parse
+  let maxInput = 0
+  markdown.parse = function(source,env) { maxInput = Math.max(maxInput,source.length); return parse.call(this,source,env) }
+  await push('尾段')
+  await push('\n\n表头 | 结果\n--- | ---\n')
+  for (let i=0;i<80;i++) await push(i+' | 正常\n')
+  markdown.parse = parse
+  check(maxInput<100,'reparsed completed code or table rows')
+  compareHistory()
   check(el('#error').hidden && host.draft==='未发送','Vue state')
 }
 setTimeout(()=>run().then(()=>apla.call('test.done',{ok:true})).catch(e=>apla.call('test.done',{error:String(e)})))

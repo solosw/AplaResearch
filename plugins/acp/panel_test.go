@@ -48,6 +48,9 @@ func TestPanelRegistration(t *testing.T) {
 		if len(lines) != 2 || json.Unmarshal([]byte(lines[0]), &req) != nil || req.Method != "apla.layout.registerPage" || !strings.Contains(lines[1], `"result"`) {
 			t.Fatal("registration failed", region)
 		}
+		if len(lines[0]) >= 1<<20 {
+			t.Fatalf("page registration exceeds RPC limit: %d bytes", len(lines[0]))
+		}
 		page := req.Params
 		window := "acp-workbench-" + page.ID
 		if len(page.ID) > 64 || len(window) < 16 || len(window) > 64 || !page.Open || page.Region != region || page.Source != source(window, region) {

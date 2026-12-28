@@ -88,7 +88,11 @@ pre { white-space: pre; overflow-x: auto; padding: 10px 12px; border-radius: 9px
 .answer p { white-space: pre-wrap }
 .answer :is(ul, ol) { padding-inline-start: 1.65em }
 .answer li + li { margin-top: .28em }
-.answer li > * { margin-block: .32em }
+.answer li > :is(p, ul, ol, blockquote) { margin-block: .32em }
+.answer li.md-task { list-style: none }
+.answer .md-task input { width: 1em; height: 1em; margin: 0 .52em 0 -1.52em; vertical-align: -.1em; accent-color: var(--focus) }
+.answer .md-link { color: var(--vscode-textLink-foreground, var(--focus)) }
+.answer .md-image { font-style: italic; color: var(--dim) }
 .answer li::marker { color: var(--dim); font-weight: 550 }
 .answer blockquote { border-left: 3px solid var(--vscode-textBlockQuote-border, var(--focus)); padding: .4em .85em; background: var(--vscode-textBlockQuote-background, var(--fill)); border-radius: 0 6px 6px 0 }
 .answer hr { border: 0; border-top: 1px solid var(--thin); margin-block: 1.15em }
@@ -101,8 +105,27 @@ pre { white-space: pre; overflow-x: auto; padding: 10px 12px; border-radius: 9px
 .md-table :is(th, td) { min-width: 5.5em; padding: .4em .7em; vertical-align: top }
 .md-table th { font-weight: 600; background: var(--fill) }
 .md-table td { border-top: 1px solid var(--thin) }
+.md-table tbody tr:nth-child(even) { background: color-mix(in srgb, currentColor 3%, transparent) }
 .md-table :is(th, td) + :is(th, td) { border-left: 1px solid var(--thin) }
-.md-code { background: var(--vscode-textCodeBlock-background, var(--fill)) }
+.md-code {
+  background: var(--vscode-textCodeBlock-background, var(--fill));
+  --syntax-keyword: #a62657; --syntax-name: #6941a5; --syntax-type: #006b66;
+  --syntax-string: #155a97; --syntax-number: #9a4700; --syntax-comment: #62717e;
+}
+.vscode-dark .md-code {
+  --syntax-keyword: #e6a2ed; --syntax-name: #dcdcaa; --syntax-type: #69d6c4;
+  --syntax-string: #e7af93; --syntax-number: #b5cea8; --syntax-comment: #90aa89;
+}
+.vscode-high-contrast .md-code, .vscode-high-contrast-light .md-code {
+  --syntax-keyword: var(--focus); --syntax-name: var(--vscode-textLink-foreground);
+  --syntax-type: var(--ink); --syntax-string: var(--ink); --syntax-number: var(--ink); --syntax-comment: var(--dim);
+}
+.md-code :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-doctag) { color: var(--syntax-keyword) }
+.md-code :is(.hljs-title, .hljs-name, .hljs-section, .hljs-selector-class) { color: var(--syntax-name) }
+.md-code :is(.hljs-type, .hljs-built_in, .hljs-attr, .hljs-attribute, .hljs-symbol) { color: var(--syntax-type) }
+.md-code :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: var(--syntax-string) }
+.md-code :is(.hljs-number, .hljs-literal, .hljs-deletion) { color: var(--syntax-number) }
+.md-code :is(.hljs-comment, .hljs-quote) { color: var(--syntax-comment); font-style: italic }
 .md-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 5px 3px 11px; color: var(--dim); font-size: .85em; border-bottom: 1px solid var(--thin); background: color-mix(in srgb, currentColor 5%, transparent) }
 .md-bar span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-family: var(--vscode-editor-font-family, monospace) }
 .md-copy { padding: 1px 6px; border-radius: 5px; flex: none }

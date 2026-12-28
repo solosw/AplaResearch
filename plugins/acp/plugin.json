@@ -1,7 +1,7 @@
 {
   "id": "acp",
   "name": "AI 对话",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "icon": "icon.png",
   "persistent": true,
   "description": "在工作区新建、查看和继续 ACP 对话，支持多面板和独立窗口。",
