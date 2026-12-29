@@ -1,4 +1,10 @@
 * { box-sizing: border-box }
+:root[data-default-palette] {
+  --vscode-chat-requestBackground: #eeece9;
+  --vscode-chat-requestBorder: #d8d5cf;
+  --vscode-chat-sendBackground: #e9b86d;
+  --vscode-chat-sendForeground: #30271c;
+}
 :root {
   --ink: var(--vscode-editor-foreground);
   --dim: var(--vscode-descriptionForeground);

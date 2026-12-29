@@ -134,7 +134,7 @@ func TestLegacyWorkspaceSnapshot(t *testing.T) {
 	if err := <-done; err != nil || snap.Workspace != "/B" || snap.OpenWorkspaces != nil {
 		t.Fatalf("legacy snapshot %+v: %v", snap, err)
 	}
-	if len(snap.Plugins) != 1 || snap.Plugins[0] != (Plugin{ID: "demo", Enabled: true}) {
+	if len(snap.Plugins) != 1 || !snap.Plugins[0].Equal(Plugin{ID: "demo", Enabled: true}) {
 		t.Fatalf("legacy plugin: %+v", snap.Plugins)
 	}
 }

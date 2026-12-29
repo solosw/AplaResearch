@@ -209,6 +209,21 @@ func TestSidebarLegacyChange(t *testing.T) {
 }
 
 // Exercise the same RPC requests as an external plugin without starting a desktop.
+func TestSidebarPresentation(t *testing.T) {
+	const actions = `[{"id":"review","title":"核对","confirm":"确定？","confirmEn":"Sure?"}]`
+	for _, data := range []sidebarListItem{
+		{TitleEn: "bad\nlabel"}, {UpdatedAt: -1}, {Icon: "bad icon"}, {Menu: "custom"},
+		{Placement: "unknown"}, {Placement: "workspaceMenu", Actions: json.RawMessage(actions)},
+		{DoubleClick: "review"}, {DoubleClick: "missing", Actions: json.RawMessage(actions)},
+	} {
+		data.ID, data.Title = "test", "Test"
+		item, err := data.item("demo", "/project")
+		if err == nil || item.Title != data.Title || item.menu != nil || item.doubleClick != nil || item.workspaceMenu {
+			t.Fatalf("invalid presentation exposed actions: %+v", item)
+		}
+	}
+}
+
 func TestSidebarEvents(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	client, session := sidebarClient(t)
@@ -272,11 +287,11 @@ func TestSidebarEvents(t *testing.T) {
 		Sidebars: []link.Sidebar{
 			{Plugin: "off", Buttons: []link.SidebarButton{{ID: "off", Title: "隐藏"}}, Folders: true},
 			{Plugin: "broken", Folders: true},
-			{Plugin: "sessions", Buttons: []link.SidebarButton{{ID: "new", Title: "新建"}}, Folders: true},
+			{Plugin: "sessions", Buttons: []link.SidebarButton{{ID: "new", Title: "新建", TitleEn: "Create", Icon: "add"}}, Folders: true},
 		},
 	}
 	d.syncSidebar(snap)
-	if buttons := d.sidebarButtons(); len(buttons) != 1 || buttons[0].Plugin != "sessions" || queries.Load() != 0 {
+	if buttons := d.sidebarButtons(); len(buttons) != 1 || buttons[0].Plugin != "sessions" || buttons[0].TitleEn != "Create" || buttons[0].Icon != "add" || queries.Load() != 0 {
 		t.Fatalf("unexpected buttons or eager loading: %+v", buttons)
 	}
 	const folder = "/b/project"

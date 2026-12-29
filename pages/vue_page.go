@@ -8,38 +8,45 @@ import (
 	"io"
 	"net/url"
 	"os/exec"
+	"path"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 
-	"aplaresearch/internal/vuepage"
 	"gioui.org/app"
 	"gioui.org/io/input"
 	"gioui.org/io/semantic"
 	"gioui.org/layout"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
-// Entry identifies a single module in the plugin package. Only the service
-// reads files, so a remote core and a local core use exactly the same protocol.
+// A page supplies its own source or names a packaged HTML entry. Only the
+// bound core reads package files, including in an SSH workspace.
 type pageRegistration struct {
-	Region  UIRegion `json:"region,omitempty"`
-	Kind    string   `json:"kind,omitempty"`
-	ID      string   `json:"id"`
-	Title   string   `json:"title"`
-	Entry   string   `json:"entry"`
-	Source  string   `json:"source"`
-	Methods []string `json:"methods"`
-	Open    bool     `json:"open"`
+	Background bool            `json:"background,omitempty"`
+	SSHMethod  string          `json:"sshMethod,omitempty"`
+	Region     UIRegion        `json:"region,omitempty"`
+	Kind       string          `json:"kind,omitempty"`
+	ID         string          `json:"id"`
+	Title      string          `json:"title"`
+	TitleEn    string          `json:"titleEn,omitempty"`
+	Entry      string          `json:"entry"`
+	Source     string          `json:"source"`
+	Methods    []string        `json:"methods"`
+	Open       bool            `json:"open"`
+	Data       json.RawMessage `json:"data,omitempty"`
 }
 
 type pluginPage struct {
-	view           vueView
+	view           *vueView
 	drawn, visible bool
 	editor         *codePage
-	shell          *shellActivity
+	badge          *tabBadge
 	registration   *pageRegistration
+	inbox          chan json.RawMessage
+	cancelMount    context.CancelFunc
 	session        *workspaceSession
 	owner          string
 	server         *vuepage.Page
@@ -50,14 +57,22 @@ type pluginPage struct {
 
 func (p *pluginPage) matches(next *pageRegistration) bool {
 	old := p.registration
-	return next != nil && old.Kind == next.Kind && old.Source == next.Source && old.Entry == next.Entry && slices.Equal(old.Methods, next.Methods)
+	return next != nil && old.Kind == next.Kind && old.Source == next.Source && old.Entry == next.Entry &&
+		old.Background == next.Background && old.SSHMethod == next.SSHMethod && slices.Equal(old.Methods, next.Methods)
 }
 
 func (p *pluginPage) close() {
 	if p == nil {
 		return
 	}
-	p.view.close()
+	if p.cancelMount != nil {
+		p.cancelMount()
+		p.cancelMount = nil
+	}
+	if p.view != nil {
+		p.view.close()
+		p.view = nil
+	}
 	p.drawn, p.visible, p.closing = false, false, false
 	if p.server != nil {
 		p.server.Close()
@@ -119,10 +134,16 @@ func (p *pluginPage) bindServer(w *workspaceSession, resume bool) {
 func (p *pluginPage) start(d *Desktop) {
 	// Never resolve the owner or workspace from the browser's request body.
 	w, owner := p.session, p.owner
-	var shell *shellActivity
-	if owner == "terminal" && p.registration.Region == UITab {
-		shell = new(shellActivity)
-		p.shell = shell
+	// A retained page can bind to a new workspace after SSH reconnect.
+	// Each peer also observes the workspace that authorized it.
+	mount, cancelMount := context.WithCancel(d.ctx)
+	p.cancelMount = cancelMount
+	sshMethod := p.registration.SSHMethod
+	inbox := p.inbox
+	var badge *tabBadge
+	if p.registration.Region == UITab && w.groups[owner] != nil {
+		badge = new(tabBadge)
+		p.badge = badge
 	}
 	var version string
 	if sources := w.uiSources.Load(); sources != nil && (*sources)[owner] != nil {
@@ -131,7 +152,7 @@ func (p *pluginPage) start(d *Desktop) {
 	binding := new(atomic.Pointer[pageBinding])
 	p.binding = binding
 	stale := errors.New(d.tr("页面所属的工作区或插件已失效", "Workspace or plugin no longer available"))
-	p.server, p.err = vuepage.Open(p.registration.Source, p.registration.Methods, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	call := func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 		b := binding.Load()
 		if b == nil {
 			return nil, stale
@@ -157,16 +178,70 @@ func (p *pluginPage) start(d *Desktop) {
 		if client != w.client || sessionFromContext(ctx) != w || !w.currentUISource(b.bound, owner) || ctx.Err() != nil {
 			return nil, stale
 		}
+		if method == owner+".badge" && badge != nil {
+			if err := badge.update(params); err != nil {
+				return nil, err
+			}
+			d.invalidate()
+			return json.RawMessage("true"), nil
+		}
+		if method == owner+".take" && inbox != nil {
+			select {
+			case data := <-inbox:
+				return data, nil
+			default:
+				return json.RawMessage("null"), nil
+			}
+		}
+		if sshMethod != "" && method == sshMethod {
+			grant := &sshGrant{page: p, binding: b, mount: mount, method: method}
+			var err error
+			ctx, err = d.authorizeSSH(ctx, w, grant, params)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if method == "workspace.openDocument" {
+			return openDocument(ctx, w, owner, params)
+		}
 		var result json.RawMessage
 		err := client.CallVersion(ctx, owner, version, method, params, &result)
 		if binding.Load() != b {
 			return nil, stale
 		}
-		if shell != nil && err == nil && shell.record(method, params, result) {
-			d.invalidate()
-		}
 		return result, err
-	})
+	}
+	reg := p.registration
+	if reg.Kind == "html" {
+		var load func(context.Context, string) ([]byte, error)
+		if reg.Source == "" {
+			entry := reg.Entry
+			load = func(ctx context.Context, name string) ([]byte, error) {
+				b := binding.Load()
+				if b == nil {
+					return nil, stale
+				}
+				w := sessionFromContext(b.bound)
+				client, ctx, release := d.pageCall(ctx, w)
+				defer release()
+				if client != w.client || ctx.Err() != nil || !w.currentUISource(b.bound, owner) {
+					return nil, stale
+				}
+				file := entry
+				if name != "" {
+					file = path.Dir(entry) + "/" + name
+				}
+				data, err := client.PageAsset(ctx, owner, version, file)
+				if binding.Load() != b || ctx.Err() != nil || !w.currentUISource(b.bound, owner) {
+					return nil, stale
+				}
+				return data, err
+			}
+		}
+		p.server, p.err = vuepage.OpenHTML(reg.Source, reg.Methods, call, load)
+	} else {
+		p.server, p.err = vuepage.Open(reg.Source, reg.Methods, call)
+	}
 	if p.server != nil {
 		p.server.SetDragRegion(dragRegion(p.registration.Region))
 		bound := w.bind(w.ctx)
@@ -187,7 +262,7 @@ func (p *pluginPage) draw(g C, d *Desktop, e *uiEntry) D {
 		if p.editor == nil {
 			p.editor = newCodePage(d, p, e.key)
 		}
-		if e.pinnedFiles() {
+		if e.pinnedEditor() {
 			e.OnDrag = p.editor.onDrag
 		}
 		return p.editor.draw(g)
@@ -208,6 +283,9 @@ func (p *pluginPage) draw(g C, d *Desktop, e *uiEntry) D {
 func (p *pluginPage) drawVue(g C, d *Desktop, e *uiEntry) D {
 	if p.err != nil {
 		return col(10, fixed(d.sub(d.tr("页面启动失败，", "Page failed to start. ")+p.err.Error())), fixed(d.action("vue-retry:"+e.key, d.tr("重试", "Retry"), false, true, p.close)))(g)
+	}
+	if p.view == nil {
+		p.view = new(vueView)
 	}
 	p.drawn = true
 	semantic.LabelOp(vueLabel + string(e.region)).Add(g.Ops)
@@ -288,7 +366,7 @@ func (d *Desktop) ViewEvent(host *app.Window, event app.ViewEvent) {
 	// Hidden workspace views still belong to this native window.
 	for _, w := range d.allSessions() {
 		for _, e := range w.ui {
-			if e.page != nil {
+			if e.page != nil && e.page.view != nil {
 				e.page.view.event(host, event)
 			}
 		}
@@ -340,7 +418,7 @@ func (d *Desktop) finishVue(g C, toastHeight int) {
 	var bounds map[UIRegion]image.Rectangle
 	for _, e := range d.active.ui {
 		p := e.page
-		if p == nil {
+		if p == nil || p.view == nil {
 			continue
 		}
 		drawn := p.drawn
@@ -348,7 +426,8 @@ func (d *Desktop) finishVue(g C, toastHeight int) {
 		if !p.view.available() {
 			continue
 		}
-		if !drawn || p.server == nil || !d.pageVisible(e) || (e.shellTab() && d.active.terminal.menu.visible) {
+		group := d.groupFor(e)
+		if !drawn || p.server == nil || !d.pageVisible(e) || (group != nil && group.menu.visible) {
 			if p.visible {
 				p.view.show("", image.Rectangle{})
 				p.visible = false

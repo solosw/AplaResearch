@@ -4,16 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"aplaresearch/internal/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
 )
 
 type profile struct {
@@ -31,6 +31,7 @@ type params struct {
 	Skills                                           []string
 	References                                       []string
 	Images                                           []imageAttachment
+	imagesChecked                                    bool
 	NativePrompt                                     bool `json:"-"`
 	After                                            int
 	Thread                                           string
@@ -42,17 +43,41 @@ type params struct {
 
 const configFile = "agents.json"
 
+var defaultAgent = profile{"OpenCode", "opencode", []string{"acp"}}
+
+func (p profile) matches(other profile) bool {
+	return p.Name == other.Name && p.Command == other.Command && slices.Equal(p.Args, other.Args)
+}
+
+func (p profile) executable() (string, error) {
+	if p.matches(defaultAgent) {
+		return openCodePath()
+	}
+	return agentPath(p.Command)
+}
+
 func profiles() ([]profile, error) {
 	data, err := os.ReadFile(configFile)
 	if os.IsNotExist(err) {
-		return []profile{{"Claude Code", "claude-agent-acp", []string{}}, {"Codex", "codex-acp", []string{}}, {"Gemini CLI", "gemini", []string{"--acp"}}, {"OpenCode", "opencode", []string{"acp"}}}, nil
+		return []profile{defaultAgent}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	var list []profile
 	if json.Unmarshal(data, &list) != nil || len(list) == 0 {
-		return nil, errors.New("Agent 配置文件无效")
+		return nil, errors.New("Agent 配置文件无效。请备份并修复插件数据目录中的 agents.json，或移走该文件后重新打开设置以恢复预设。")
+	}
+	// Older versions saved all four presets when adding a custom agent.
+	// Only drop unedited presets from that exact layout.
+	if len(list) >= 4 && list[0].Name == "Claude Code" && list[1].Name == "Codex" && list[2].Name == "Gemini CLI" && list[3].Name == "OpenCode" {
+		updated := []profile{list[3]}
+		for i, preset := range []profile{{"Claude Code", "claude-agent-acp", nil}, {"Codex", "codex-acp", nil}, {"Gemini CLI", "gemini", []string{"--acp"}}} {
+			if !list[i].matches(preset) {
+				updated = append(updated, list[i])
+			}
+		}
+		return append(updated, list[4:]...), nil
 	}
 	return list, nil
 }
@@ -120,34 +145,55 @@ func writePrivate(name string, data []byte) error {
 	return os.Rename(f.Name(), name)
 }
 
-func command(ctx context.Context, workspace string, p profile) (*exec.Cmd, error) {
-	path := p.Command
-	if !filepath.IsAbs(path) {
-		if path == "" || strings.ContainsAny(path, "/\\:") {
-			return nil, errors.New("无效的 Agent 命令")
+// Resolve only against the same absolute directories used to launch Agents.
+// A settings check must never run the program or consult the ambient PATH.
+func agentPath(program string) (string, error) {
+	paths := []string{program}
+	if !filepath.IsAbs(program) {
+		if program == "" || program == "." || program == ".." || strings.ContainsAny(program, "/\\:") {
+			return "", errors.New("请在 Agent 设置中填写启动程序的绝对路径或命令名，参数另填。")
+		}
+		if runtime.GOOS == "windows" && filepath.Ext(program) == "" {
+			program += ".exe"
 		}
 		env := agentEnv("")
-		dirs := filepath.SplitList(strings.TrimPrefix(env[len(env)-1], "PATH="))
-		if runtime.GOOS == "windows" && filepath.Ext(path) == "" {
-			path += ".exe"
-		}
-		for _, dir := range dirs {
-			if !filepath.IsAbs(dir) {
-				continue
+		paths = nil
+		for _, dir := range filepath.SplitList(strings.TrimPrefix(env[len(env)-1], "PATH=")) {
+			if filepath.IsAbs(dir) {
+				paths = append(paths, filepath.Join(dir, program))
 			}
-			if candidate, err := exec.LookPath(filepath.Join(dir, path)); err == nil {
-				path = candidate
-				break
-			}
-		}
-		if !filepath.IsAbs(path) {
-			return nil, fmt.Errorf("找不到 %s，请在 Agent 设置中填写已安装的 ACP 程序绝对路径。", p.Command)
 		}
 	}
-	cmd := exec.CommandContext(ctx, path, p.Args...)
-	cmd.Dir = workspace
-	cmd.Env = agentEnv(filepath.Dir(path))
-	return cmd, nil
+	unusable := false
+	for _, path := range paths {
+		resolved, err := exec.LookPath(path)
+		if err == nil {
+			if info, err := os.Stat(resolved); err == nil && info.Mode().IsRegular() {
+				return resolved, nil
+			}
+			unusable = true
+		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, exec.ErrNotFound) {
+			unusable = true
+		}
+	}
+	if unusable {
+		return "", errors.New("启动程序不可执行。请在当前内核主机检查文件类型和执行权限，或在 Agent 设置中更换程序。")
+	}
+	return "", errors.New("未找到启动程序。请在当前内核主机安装 Agent，或在 Agent 设置中填写可执行文件的绝对路径。")
+}
+
+func configuredAgent(name string) (profile, string, error) {
+	list, err := profiles()
+	if err != nil {
+		return profile{}, "", err
+	}
+	for _, a := range list {
+		if name != "" && a.Name == name {
+			path, err := a.executable()
+			return a, path, err
+		}
+	}
+	return profile{}, "", errors.New("未找到 Agent 配置。请在 Agent 设置中新建配置，或选择已保存的 Agent。")
 }
 
 // One chat owns one active session. The cursor acknowledges events only after
@@ -223,7 +269,7 @@ func (s *session) compact() {
 			continue
 		}
 		switch e.Kind {
-		case "text", "thought", "tool", "plan", "subagent":
+		case "text", "thought", "tool", "plan", "subagent", "media":
 			if !omitted {
 				kept = append(kept, event{Kind: "notice", Text: "后台输出过多，部分实时内容已省略。回复结束后可从历史记录查看已保存的消息。"})
 				omitted = true
@@ -290,6 +336,7 @@ func (s *session) add(e event) {
 		s.bytes += eventSize(*last)
 		return
 	}
+	e.image = nil
 	s.events = append(s.events, e)
 	s.bytes += eventSize(e)
 	close(s.changed)
@@ -317,19 +364,9 @@ func (c *chat) start(p params, connect bool) (any, error) {
 	var ctx context.Context
 	var cfg extensionConfig
 	if s == nil {
-		list, err := profiles()
+		chosen, path, err := configuredAgent(p.Agent.Name)
 		if err != nil {
 			return nil, err
-		}
-		var chosen profile
-		for _, a := range list {
-			if a.Name == p.Agent.Name {
-				chosen = a
-				break
-			}
-		}
-		if chosen.Name == "" {
-			return nil, errors.New("请选择已保存的 Agent")
 		}
 		cfg, err = loadExtensions(c.workspace, chosen.Name)
 		if err != nil {
@@ -337,11 +374,9 @@ func (c *chat) start(p params, connect bool) (any, error) {
 		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(context.Background())
-		cmd, err = command(ctx, c.workspace, chosen)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
+		cmd = exec.CommandContext(ctx, path, chosen.Args...)
+		cmd.Dir = c.workspace
+		cmd.Env = agentEnv(filepath.Dir(path))
 		s = &session{profile: chosen, actions: make(chan agentAction, 16), cancel: cancel, exited: make(chan struct{}), changed: make(chan struct{})}
 	} else {
 		if s.busy {
@@ -370,6 +405,7 @@ func (c *chat) start(p params, connect bool) (any, error) {
 			return nil, err
 		}
 		resume = prior
+		p.imagesChecked = true // beginTurn verified the exact payload stored in history.
 		s.thread, s.revision, s.log = log.id, log.revision, log
 		s.sent = true
 		log.usage, s.pendingUsage = s.pendingUsage, contextUsage{}
@@ -395,7 +431,7 @@ func (c *chat) start(p params, connect bool) (any, error) {
 	}
 	select {
 	case s.actions <- agentAction{Kind: "prompt", Text: p.Text, Prompt: &p}:
-		return map[string]any{"thread": s.thread, "revision": s.revision, "after": p.After, "title": s.log.title}, nil
+		return map[string]any{"thread": s.thread, "revision": s.revision, "after": p.After, "title": s.log.title, "images": s.log.images}, nil
 	default:
 		s.add(event{Kind: "error", Text: "请求繁忙，请稍后重试"})
 		return nil, errors.New("请求繁忙，请稍后重试")
@@ -473,7 +509,7 @@ func (c *chat) run(ctx context.Context, s *session, cmd *exec.Cmd, resume *agent
 		resume.OnProcess = c.worker.SetChild
 		resume.OnExit = c.worker.ChildDone
 	}
-	err := runAgent(ctx, cmd, s.actions, func(e event) {
+	emit := func(e event) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		s.add(e)
@@ -499,7 +535,18 @@ func (c *chat) run(ctx context.Context, s *session, cmd *exec.Cmd, resume *agent
 				}
 			})
 		}
-	}, resume)
+	}
+	var err error
+	if s.profile.matches(defaultAgent) {
+		err = ensureOpenCode(ctx, func(text string) { emit(event{Kind: "install", Text: text}) })
+		if err == nil {
+			emit(event{Kind: "install", Text: "正在连接 OpenCode…"})
+			cmd.Env = append(cmd.Env, "OPENCODE_DISABLE_AUTOUPDATE=1")
+		}
+	}
+	if err == nil {
+		err = runAgent(ctx, cmd, s.actions, emit, resume)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s.log != nil || err != nil && ctx.Err() == nil {
@@ -579,19 +626,27 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 			}
 		}
 		list, err := profiles()
-		// Presets may precede an installed agent. Resolve without starting a
-		// process and keep the settings list in its original order.
+		if err != nil {
+			return nil, err
+		}
+		// Keep machine-specific diagnostics out of agents.json.
+		type checkedProfile struct {
+			profile
+			Problem string `json:"problem,omitempty"`
+			Managed bool   `json:"managed,omitempty"`
+		}
+		agents := make([]checkedProfile, len(list))
 		var preferred string
-		for _, a := range list {
-			cmd, lookupErr := command(ctx, c.workspace, a)
-			if lookupErr == nil {
-				if _, lookupErr = exec.LookPath(cmd.Path); lookupErr == nil {
-					preferred = a.Name
-					break
-				}
+		for i, a := range list {
+			agents[i].profile = a
+			agents[i].Managed = a.matches(defaultAgent)
+			if _, err := a.executable(); err != nil {
+				agents[i].Problem = err.Error()
+			} else if preferred == "" {
+				preferred = a.Name
 			}
 		}
-		return map[string]any{"agents": list, "preferred": preferred, "workspace": c.workspace, "native": nativeWindow}, err
+		return map[string]any{"agents": agents, "preferred": preferred, "workspace": c.workspace, "native": nativeWindow}, nil
 	case "chat.connect":
 		return c.start(p, true)
 	case "chat.configure":
@@ -606,6 +661,8 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 		return listChats(c.workspace, p.Offset, 21, p.Archived)
 	case "chat.read":
 		return readChat(c.workspace, p.Thread, p.Before)
+	case "chat.media":
+		return readMedia(c.workspace, p.Thread, p.ID)
 	case "chat.ping":
 		c.mu.Lock()
 		defer c.mu.Unlock()

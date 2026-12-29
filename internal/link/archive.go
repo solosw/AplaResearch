@@ -20,10 +20,10 @@ const (
 )
 
 func (req Request) ValidateArchive() error {
-	if req.Method == "sync" && (req.ID == "" || req.ArchiveVersion == "") {
-		return errors.New("同步必须指定插件 ID 和版本")
+	if (req.Method == "sync" || req.Method == "dependency") && (req.ID == "" || req.ArchiveVersion == "") {
+		return errors.New("同步及安装依赖必须指定插件 ID 和版本")
 	}
-	if req.Op != ArchiveOp || req.Path != "" || (req.Method != "install" && req.Method != "update" && req.Method != "sync") {
+	if req.Op != ArchiveOp || req.Path != "" || (req.Method != "install" && req.Method != "update" && req.Method != "sync" && req.Method != "dependency") {
 		return errors.New("无效的 ZIP 安装或更新请求")
 	}
 	if req.ID == "" && (req.Method == "update" || req.ArchiveVersion != "") {

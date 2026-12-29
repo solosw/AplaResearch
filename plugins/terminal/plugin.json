@@ -1,7 +1,10 @@
 {
   "id": "terminal",
   "name": "终端",
-  "version": "1.3.0",
+  "nameEn": "Terminal",
+  "descriptionEn": "Open multiple independent shells in the center tabs of local and SSH workspaces.",
+  "version": "1.4.1",
+  "groupMethod": "terminal.open",
   "icon": "icon.png",
   "persistent": true,
   "description": "在工作区中间的「终端」页打开多个独立 Shell，支持本地和 SSH 工作区。",

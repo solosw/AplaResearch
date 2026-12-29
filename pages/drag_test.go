@@ -2,6 +2,7 @@ package pages
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"image"
 	"net/http"
@@ -46,6 +47,112 @@ func TestNativeDragCallbackReturnsBeforeWakeup(t *testing.T) {
 	}
 	if q := d.drag.queue; len(q) != 3 || q[0].phase != "enter" || q[1].phase != "over" || q[2].phase != "drop" {
 		t.Fatal(q)
+	}
+}
+
+func TestDropProvider(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	d := newDesktop(t.Context(), func() {})
+	defer d.Close()
+	snap := &link.Snapshot{Workspace: t.TempDir(), Plugins: []link.Plugin{
+		{ID: "reader", Name: "Reader", Version: "1", Editor: true, Enabled: true, Protocol: "jsonrpc"},
+		{ID: "other", Name: "Other", Version: "1", Editor: true, Protocol: "jsonrpc"},
+		{ID: "view", Enabled: true, Protocol: "jsonrpc"},
+	}}
+	client, server := sidebarClient(t)
+	d.attach("本机", client, snap)
+	w := d.active
+	target := dragTarget{workspace: w, entry: &uiEntry{}}
+	check := func(pt dragPoint, want string) {
+		t.Helper()
+		provider, problem := d.dropProvider(target, pt)
+		if want == "" {
+			if provider != nil || problem == "" {
+				t.Fatalf("unexpected provider %v: %q", provider, problem)
+			}
+		} else if provider == nil || provider.ID != want || problem != "" {
+			t.Fatalf("want %s, got %v: %q", want, provider, problem)
+		}
+	}
+	native := dragPoint{source: "system"}
+	check(native, "reader")
+	snap.Plugins[1].Enabled = true
+	d.syncSessionUI(w, snap, false)
+	check(native, "")
+	entry := findUI(w.ui, uiKey(w, "reader", "reader"))
+	if entry == nil || entry.page == nil {
+		t.Fatal("missing registered editor")
+	}
+	d.openUI(entry)
+	entry.page.editor = newCodePage(d, entry.page, entry.key)
+	source := dragPoint{source: "workspace", origin: entry.page}
+	check(source, "reader")
+	target.entry = entry
+	check(native, "reader")
+	target.workspace = &workspaceSession{path: w.path}
+	check(source, "")
+	target.workspace = w
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	respond := func(method, data string) {
+		t.Helper()
+		stream, err := server.AcceptStreamWithContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		var req link.Request
+		if err := link.Read(stream, &req); err != nil || req.ID != "reader" || req.Method != method || req.PluginVersion != "1" || req.Workspace == nil || *req.Workspace != w.path {
+			t.Fatalf("unexpected editor call: %+v %v", req, err)
+		}
+		if method == "reader.identify" && string(req.Params) != `{"paths":["a"]}` {
+			t.Fatalf("unexpected paths: %s", req.Params)
+		}
+		if err := link.Write(stream, link.Reply{Result: json.RawMessage(data)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := entry.page.editor
+	p.tree.refresh(p)
+	respond("reader.list", `{"entries":[{"name":"a"}]}`)
+	select {
+	case done := <-p.completed:
+		done()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if len(p.tree.root.children) != 1 || p.tree.root.children[0].Name != "a" {
+		t.Fatal("provider list did not reach the editor")
+	}
+	var received DragEvent
+	entry.OnDrag = func(e DragEvent) bool { received = e; return true }
+	native.paths = []string{filepath.Join(t.TempDir(), "outside")}
+	d.identifyDrop(target, DragEvent{Source: "system"}, native)
+	if received.Phase != "cancel" || d.drag.pending != nil {
+		t.Fatal("path outside workspace reached provider")
+	}
+	received = DragEvent{}
+	native.paths = []string{filepath.Join(w.path, "a")}
+	d.identifyDrop(target, DragEvent{Source: "system"}, native)
+	respond("reader.identify", `{"items":[{"name":"a","path":"a","kind":"file"}]}`)
+	bound := w.bind(t.Context())
+	snap.Plugins[0].Version = "2"
+	d.syncSessionUI(w, snap, false)
+	select {
+	case done := <-d.drag.pending:
+		done()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if received.Phase != "cancel" || len(received.Items) != 0 {
+		t.Fatalf("stale drop delivered: %+v", received)
+	}
+	if w.currentUISource(bound, "reader") {
+		t.Fatal("old editor installation still authorized")
+	}
+	check(source, "")
+	if validateDrop([]string{"a"}, []DragItem{{Path: "b", Name: "b", Kind: "file"}}) == nil {
+		t.Fatal("provider changed the dropped path")
 	}
 }
 
@@ -192,7 +299,7 @@ func dragFileRow(t *testing.T, d *Desktop, router *input.Router, draw func(), aw
 		t.Fatalf("missing hover: %+v dragging=%v", received, d.drag.dragging)
 	}
 	send(pointer.Release, 140, 140, 0)
-	await("files.identify", func() bool { return d.drag.pending == nil })
+	await("identify dragged item", func() bool { return d.drag.pending == nil })
 	if received.Phase != "drop" || received.Source != "workspace" || len(received.Items) != 1 || received.Items[0].Path != name || received.Items[0].Kind != "file" || received.Items[0].Size == 0 {
 		t.Fatal(received)
 	}

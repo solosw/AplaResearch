@@ -4,10 +4,11 @@ import (
 	"errors"
 	"image"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 
-	"aplaresearch/internal/vuepage"
+	"aplaresearch/internal/link"
 	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -15,6 +16,7 @@ import (
 	"gioui.org/io/semantic"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 // DragEvent is delivered only to the view under the pointer. X and Y are
@@ -58,6 +60,7 @@ type dragPoint struct {
 	phase, source string
 	pos           image.Point
 	paths         []string
+	origin        *pluginPage
 }
 
 type dragTarget struct {
@@ -86,7 +89,7 @@ func (d *Desktop) queueNativeDrag(phase string, x, y int, paths []string) {
 	s := &d.drag
 	s.mu.Lock()
 	wake := len(s.queue) == 0
-	p := dragPoint{phase, "system", image.Pt(x, y), paths}
+	p := dragPoint{phase: phase, source: "system", pos: image.Pt(x, y), paths: paths}
 	if n := len(s.queue); n > 0 && phase == "over" && s.queue[n-1].phase == "over" {
 		s.queue[n-1] = p
 	} else {
@@ -101,7 +104,7 @@ func (d *Desktop) queueNativeDrag(phase string, x, y int, paths []string) {
 }
 
 func (d *Desktop) fileDragSource(g C, tag event.Tag, size image.Point, p *codePage, rel string) {
-	if p.page == nil || p.page.owner != "files" || !treePath(rel) {
+	if p.page == nil || p.page.session != d.active || !treePath(rel) {
 		return
 	}
 	defer clip.Rect{Max: size}.Push(g.Ops).Pop()
@@ -150,14 +153,14 @@ func (d *Desktop) filePointer(g C, points []dragPoint) []dragPoint {
 				g.Execute(pointer.GrabCmd{Tag: s, ID: s.id})
 				s.dragging = true
 			}
-			points = append(points, dragPoint{"over", "workspace", pt, nil})
+			points = append(points, dragPoint{phase: "over", source: "workspace", pos: pt})
 		case pointer.Release, pointer.Cancel:
 			if s.dragging {
 				phase := "drop"
 				if e.Kind == pointer.Cancel {
 					phase = "cancel"
 				}
-				points = append(points, dragPoint{phase, "workspace", pt, []string{s.path}})
+				points = append(points, dragPoint{phase: phase, source: "workspace", pos: pt, paths: []string{s.path}, origin: s.source.page})
 			}
 			s.source, s.dragging = nil, false
 		}
@@ -306,7 +309,7 @@ func (d *Desktop) finishDrag(g C, toast int) {
 				continue
 			}
 			s.target, s.accepted = dragTarget{}, false
-			d.identifyDrop(t, e, pt.paths)
+			d.identifyDrop(t, e, pt)
 		}
 	}
 	if s.accepted && s.target.server == nil {
@@ -315,13 +318,55 @@ func (d *Desktop) finishDrag(g C, toast int) {
 	}
 }
 
+// A workspace drag belongs to the originating editor. For native drops prefer
+// the receiving editor; never pick an arbitrary provider from the map.
+func (d *Desktop) dropProvider(t dragTarget, pt dragPoint) (*link.Plugin, string) {
+	w := t.workspace
+	missing := d.tr("请打开工作区并启用编辑器提供者", "Open a workspace and enable an editor provider")
+	if w == nil || w != d.active || w.path == "" || w.client == nil || w.uiSources.Load() == nil {
+		return nil, missing
+	}
+	sources := *w.uiSources.Load()
+	var page *pluginPage
+	if pt.source == "workspace" {
+		current := d.uiEntry(d.tool)
+		if pt.origin == nil || current == nil || current.page != pt.origin {
+			return nil, missing
+		}
+		page = pt.origin
+	} else if t.entry.page != nil && t.entry.page.editor != nil {
+		page = t.entry.page
+	}
+	if page != nil {
+		p := sources[page.owner]
+		if page.session != w || page.closing || p == nil || !p.Editor {
+			return nil, missing
+		}
+		return p, ""
+	}
+	var provider *link.Plugin
+	for _, p := range sources {
+		if p.Editor {
+			if provider != nil {
+				return nil, d.tr("已启用多个编辑器，请从目标编辑器的文件树拖入", "Multiple editors enabled. Drag from the desired editor's file tree.")
+			}
+			provider = p
+		}
+	}
+	if provider == nil {
+		return nil, missing
+	}
+	return provider, ""
+}
+
 // Recognition runs on the originating core. A late result cannot follow a
 // tab switch, a new installation or a different workspace with the same path.
-func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, paths []string) {
+func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, pt dragPoint) {
 	w := t.workspace
 	fail := func(message string) { e.Phase = "cancel"; t.send(e); d.notify(message, true) }
-	if w == nil || w.path == "" || w.client == nil || w.uiSources.Load() == nil || (*w.uiSources.Load())["files"] == nil {
-		fail(d.tr("请打开工作区并启用文件插件", "Open a workspace and enable Files"))
+	provider, problem := d.dropProvider(t, pt)
+	if problem != "" {
+		fail(problem)
 		return
 	}
 	if e.Source == "system" && strings.HasPrefix(w.endpoint, sshPrefix) {
@@ -332,20 +377,36 @@ func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, paths []string) {
 		fail(d.tr("正在识别上一批文件", "Still identifying the previous drop"))
 		return
 	}
+	paths := pt.paths
+	if len(paths) == 0 || len(paths) > 64 {
+		fail(d.tr("请拖入 1 至 64 个文件或目录", "Drop 1 to 64 files or folders"))
+		return
+	}
+	if e.Source == "system" {
+		// Never disclose unrelated absolute paths to an editor provider.
+		paths = make([]string, len(pt.paths))
+		for i, name := range pt.paths {
+			rel, err := filepath.Rel(w.path, name)
+			if err != nil || filepath.Clean(name) != filepath.FromSlash(name) || !filepath.IsLocal(rel) || !treePath(filepath.ToSlash(rel)) {
+				fail(d.tr("只能识别当前工作区内的文件或目录", "Only files or folders inside this workspace are allowed"))
+				return
+			}
+			paths[i] = filepath.ToSlash(rel)
+		}
+	}
 	ctx := w.bind(w.ctx)
-	version := (*w.uiSources.Load())["files"].Version
 	pending := make(chan func(), 1)
 	d.drag.pending = pending
 	w.calls.Add(1)
 	go func() {
 		defer w.calls.Add(-1)
 		var result struct{ Items []DragItem }
-		err := w.client.CallVersion(ctx, "files", version, "files.identify", map[string]any{"paths": paths}, &result)
+		err := w.client.CallVersion(ctx, provider.ID, provider.Version, provider.ID+".identify", map[string]any{"paths": paths}, &result)
 		if err == nil {
-			err = validateDrop(paths, result.Items, e.Source)
+			err = validateDrop(paths, result.Items)
 		}
 		pending <- func() {
-			if ctx.Err() != nil || d.dragTarget(t.entry.region) != t || !w.currentUISource(ctx, "files") {
+			if ctx.Err() != nil || d.dragTarget(t.entry.region) != t || !w.currentUISource(ctx, provider.ID) {
 				e.Phase = "cancel"
 				t.send(e)
 				return
@@ -362,13 +423,13 @@ func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, paths []string) {
 	}()
 }
 
-func validateDrop(paths []string, items []DragItem, source string) error {
+func validateDrop(paths []string, items []DragItem) error {
 	invalid := errors.New("无效的文件识别结果")
 	if len(items) == 0 || len(items) != len(paths) || len(items) > 64 {
 		return invalid
 	}
 	for i, item := range items {
-		if !treePath(item.Path) || path.Base(item.Path) != item.Name || (item.Kind != "file" && item.Kind != "directory") || item.Size < 0 || (source == "workspace" && item.Path != paths[i]) {
+		if !treePath(item.Path) || path.Base(item.Path) != item.Name || (item.Kind != "file" && item.Kind != "directory") || item.Size < 0 || item.Path != paths[i] {
 			return invalid
 		}
 	}

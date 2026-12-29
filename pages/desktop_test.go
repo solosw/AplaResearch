@@ -364,74 +364,35 @@ func TestDesktopSwitchCore(t *testing.T) {
 }
 
 func TestDesktopDisconnectedCandidate(t *testing.T) {
-	for _, tc := range []struct {
-		name, warning string
-		remembered    bool
-	}{
-		{name: "new password"},
-		{name: "write failed", warning: "password not saved"},
-		{name: "existing account", remembered: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := sshProfile{Target: "alice@lab", Auth: "password", Fingerprint: "saved", Remember: tc.remembered}
-			d, passwords, _ := passwordDesktop(t, p)
-			old, candidate := desktopCore(t), desktopCore(t)
-			d.setClient(old)
-			d.apply(&link.Snapshot{Root: "old root", Workspace: "old", OpenWorkspaces: []string{"old"}, Plugins: []link.Plugin{{ID: "demo"}}})
-			d.openSSH(0)
-			d.intent = workspaceIntent{endpoint: sshPrefix + p.address()}
-			d.ssh.mode, d.ssh.remember.Value = "dial", true
-			d.busy, d.connecting, d.progress = true, true, "正在连接…"
-			snap, err := candidate.Update(t.Context(), link.Request{Op: "list"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Model a disconnect after the initial list but before the keychain prompt returns.
-			d.passwords.saving = p
-			d.passwords.saving.Remember = true
-			candidate.Close()
-			if tc.warning == "" {
-				passwords.items[p.passwordAccount()] = fixturePassword
-			}
-			d.complete(response{connecting: true, endpoint: d.intent.endpoint, client: candidate, snapshot: snap, passwordWarning: tc.warning})
-			if d.client != old || d.disconnected || d.endpoint != "本机" || d.workspace != "old" || d.root != "old root" || d.selected != "demo" {
-				t.Fatal("closed candidate replaced the active core or its workspace")
-			}
-			if _, err := old.Update(t.Context(), link.Request{Op: "list"}); err != nil {
-				t.Fatalf("old core no longer usable: %v", err)
-			}
-			if d.busy || d.connecting || d.progress != "" || d.warning != "" || d.intent.endpoint != "" || d.connectionError != errCandidateDisconnected.Error() {
-				t.Fatal("candidate loss did not follow the connection failure route")
-			}
-			if n := d.notices.history; len(n) != 1 || !n[0].failed || n[0].message != d.connectionError {
-				t.Fatal("expected one connection error instead of a successful switch")
-			}
-			if d.passwords.saving != (sshProfile{}) || d.prefs.Servers[0].Remember != tc.remembered {
-				t.Fatal("failed switch retained a pending password or changed the saved preference")
-			}
-			if !tc.remembered && tc.warning == "" {
-				finishPasswordDeletion(t, d, p)
-			} else if len(d.passwords.deleting) != 0 {
-				t.Fatal("scheduled deletion of a referenced or unwritten password")
-			}
-			if _, saved := passwords.items[p.passwordAccount()]; saved != tc.remembered {
-				t.Fatal("unexpected password retention after disconnect")
-			}
-		})
+	p := sshProfile{Target: "alice@lab", Auth: "password", Fingerprint: "saved"}
+	d, _ := passwordDesktop(t, p)
+	old, candidate := desktopCore(t), desktopCore(t)
+	d.setClient(old)
+	d.apply(&link.Snapshot{Root: "old root", Workspace: "old", OpenWorkspaces: []string{"old"}, Plugins: []link.Plugin{{ID: "demo"}}})
+	d.openSSH(0)
+	d.intent = workspaceIntent{endpoint: sshPrefix + p.address()}
+	d.ssh.mode, d.ssh.pending.secret = "dial", []byte(fixturePassword)
+	d.busy, d.connecting, d.progress = true, true, "正在连接…"
+	snap, err := candidate.Update(t.Context(), link.Request{Op: "list"})
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestDesktopPasswordWarning(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	d := newDesktop(t.Context(), func() {})
-	defer d.Close()
-	const warning = "无法保存密码"
-	d.complete(response{connecting: true, client: desktopCore(t), endpoint: sshPrefix + "test", snapshot: &link.Snapshot{Workspace: "project"}, passwordWarning: warning})
-	if d.connectionError != "" || d.disconnected || d.workspace != "project" {
-		t.Fatal("password storage warning prevented a successful connection")
+	candidate.Close()
+	d.complete(response{connecting: true, endpoint: d.intent.endpoint, client: candidate, snapshot: snap})
+	if d.client != old || d.disconnected || d.endpoint != "本机" || d.workspace != "old" || d.root != "old root" || d.selected != "demo" {
+		t.Fatal("closed candidate replaced the active core or its workspace")
 	}
-	if n := d.notices.history; len(n) != 1 || n[0].message != warning || !n[0].failed {
-		t.Fatal("missing password storage warning")
+	if _, err := old.Update(t.Context(), link.Request{Op: "list"}); err != nil {
+		t.Fatalf("old core no longer usable: %v", err)
+	}
+	if d.busy || d.connecting || d.progress != "" || d.warning != "" || d.intent.endpoint != "" || d.connectionError != errCandidateDisconnected.Error() {
+		t.Fatal("candidate loss did not follow the connection failure route")
+	}
+	if n := d.notices.history; len(n) != 1 || !n[0].failed || n[0].message != d.connectionError {
+		t.Fatal("expected one connection error instead of a successful switch")
+	}
+	if d.ssh.pending.secret != nil || len(d.sshLogins) != 0 {
+		t.Fatal("failed switch retained a password")
 	}
 }
 

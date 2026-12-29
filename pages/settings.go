@@ -102,6 +102,11 @@ func readPrefs(dir *os.Root) (preferences, error) {
 }
 
 func (d *Desktop) setPrefs(p preferences) {
+	for id := range d.sshLogins {
+		if !slices.ContainsFunc(p.Servers, func(s sshProfile) bool { return s.identity() == id }) {
+			d.forgetLogin(id)
+		}
+	}
 	d.savedPrefs = p
 	d.prefs = p
 	// Editing and deleting a server can mutate the original slice in place.
@@ -140,6 +145,7 @@ func (d *Desktop) persistPrefs(resetLayout bool) bool {
 	// A pending SSH form refers to an index in the old list. Never reuse it
 	// after adopting another window's profiles, even on a preference-only save.
 	if err == errServersChanged || err == nil && d.ssh.mode != "" && !slices.Equal(saved.Servers, local.Servers) {
+		clear(d.ssh.pending.secret)
 		d.clearSSHSecrets()
 		d.cancelWorkspaceIntent()
 		d.ssh = sshState{}

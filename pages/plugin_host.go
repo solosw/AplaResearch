@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
-	"aplaresearch/internal/vuepage"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
+	"github.com/solosw/AplaResearch/sdk/webasset"
 )
 
 const registerPage = "apla.layout.registerPage"
@@ -56,7 +58,7 @@ func decodeUIRequest(method string, params json.RawMessage) (*uiRequest, error) 
 	}
 	if method == registerPage {
 		var page pageRegistration
-		if dec.Decode(&page) != nil || !validUIID(page.ID) || !validUITitle(page.Title) {
+		if dec.Decode(&page) != nil || !validUIID(page.ID) || !validUITitle(page.Title) || page.TitleEn != "" && !validUITitle(page.TitleEn) {
 			return nil, invalid
 		}
 		switch page.Region {
@@ -66,17 +68,50 @@ func decodeUIRequest(method string, params json.RawMessage) (*uiRequest, error) 
 		default:
 			return nil, errors.New("页面位置必须为 left、tab、right、bottom 或 settings")
 		}
+		if page.Background && (page.Kind == "editor" || page.Region == UISettings || page.Region == UILeft) {
+			return nil, invalid
+		}
+		if page.SSHMethod != "" && (page.Region != UITab || !slices.Contains(page.Methods, page.SSHMethod)) {
+			return nil, invalid
+		}
+		if page.Data != nil && (page.Region != UITab || page.Kind == "editor" || len(page.Data) > 16<<10 || page.Data[0] != '{') {
+			return nil, invalid
+		}
 		if page.Kind == "editor" {
 			if page.Region != UITab || page.Entry != "" || page.Source != "" || page.Methods != nil {
 				return nil, errors.New("原生编辑器只支持中间标签页，由插件二进制提供文件操作")
 			}
 			return &uiRequest{UIItem: UIItem{ID: page.ID, Title: page.Title}, page: &page}, nil
 		}
-		if page.Kind != "" && page.Kind != "vue" || !validUIID(page.Entry) || !strings.HasSuffix(page.Entry, ".js") {
-			return nil, errors.New("页面需要 id、title 和 .js 入口文件名")
+		if page.Kind == "" && strings.HasSuffix(page.Entry, ".html") {
+			page.Kind = "html"
 		}
-		if err := vuepage.Validate(page.Source, page.Methods); err != nil {
-			return nil, err
+		switch page.Kind {
+		case "html":
+			if page.Source == "" {
+				if !webasset.Valid(page.Entry) || !strings.HasSuffix(page.Entry, ".html") {
+					return nil, errors.New("HTML 入口必须是插件 dist/ 或 static/ 下的 .html 文件")
+				}
+				if err := vuepage.ValidateMethods(page.Methods); err != nil {
+					return nil, err
+				}
+			} else {
+				if page.Entry != "" && (!validUIID(page.Entry) || !strings.HasSuffix(page.Entry, ".html")) {
+					return nil, errors.New("内联 HTML 不能同时指定插件包路径")
+				}
+				if err := vuepage.Validate(page.Source, page.Methods); err != nil {
+					return nil, err
+				}
+			}
+		case "", "vue":
+			if !validUIID(page.Entry) || !strings.HasSuffix(page.Entry, ".js") {
+				return nil, errors.New("Vue 页面需要 .js 入口文件名")
+			}
+			if err := vuepage.Validate(page.Source, page.Methods); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("页面类型必须为 vue、html 或 editor")
 		}
 		return &uiRequest{UIItem: UIItem{ID: page.ID, Title: page.Title}, page: &page}, nil
 	}
@@ -103,6 +138,7 @@ func (d *Desktop) handleUI(w *workspaceSession, owner, method string, req *uiReq
 		if e != nil && e.page != nil {
 			e.Title = req.Title
 			e.page.registration.Title = req.Title
+			e.page.registration.TitleEn = ""
 			d.invalidate()
 		}
 		return json.RawMessage(`{"ok":true}`), nil
@@ -124,9 +160,33 @@ func (d *Desktop) handleUI(w *workspaceSession, owner, method string, req *uiReq
 		region := uiRegistrations[method]
 		if req.page != nil {
 			region = req.page.Region
+			if method := req.page.SSHMethod; method != "" && (!strings.HasPrefix(method, owner+".") || method == owner+".badge" || method == owner+".take") {
+				return nil, errors.New("SSH 授权方法必须属于当前插件")
+			}
+		}
+		if req.page != nil && req.page.Data != nil && !slices.Contains(req.page.Methods, owner+".take") {
+			return nil, errors.New("页面未声明接收数据的方法")
 		}
 		if err := d.registerUI(w, owner, region, req.UIItem, req.page); err != nil {
 			return nil, err
+		}
+		if req.page != nil {
+			current := findUI(w.ui, uiKey(w, owner, req.ID)).page.registration
+			current.Title, current.TitleEn = req.page.Title, req.page.TitleEn
+		}
+		if req.page != nil && region == UITab && slices.Contains(req.page.Methods, owner+".take") {
+			p := findUI(w.ui, uiKey(w, owner, req.ID)).page
+			if p.inbox == nil {
+				p.inbox = make(chan json.RawMessage, 16)
+			}
+			if data := req.page.Data; data != nil {
+				req.page.Data = nil
+				select {
+				case p.inbox <- slices.Clone(data):
+				default:
+					return nil, errors.New("待处理的标签请求已满")
+				}
+			}
 		}
 		if req.page != nil && req.page.Open && w == d.active {
 			d.openUI(findUI(w.ui, uiKey(w, owner, req.ID)))

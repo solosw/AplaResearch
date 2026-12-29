@@ -1,0 +1,9 @@
+{
+  "strip": true,
+  "windowsGUI": true,
+  "assetsSHA256": {
+    "xterm.js": "9d11a36164e0703dfdf0ba7ff516ea509b40ec2fc6fef983fccb803f92c2fb7f",
+    "addon-fit.js": "5440840793d8757ecd669f619ad2feb31873022085b60cccf23a10b7244faec0",
+    "xterm.css": "ba8e6985669488981ccf40c0cefe3aba80722cb6c92de7ad628b0bd717faf2b6"
+  }
+}

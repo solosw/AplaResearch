@@ -5,9 +5,9 @@ import (
 	"strconv"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/theme"
 	"aplaresearch/internal/vstheme"
 	"gioui.org/widget/material"
+	"github.com/solosw/AplaResearch/sdk/theme"
 )
 
 type palette theme.Palette

@@ -50,17 +50,6 @@ func readDroppedZIP(path string) ([]byte, error) {
 	return data, nil
 }
 
-func (p archivePreview) upload(req link.Request) (*link.Snapshot, error) {
-	data, err := readDroppedZIP(p.path)
-	if err != nil {
-		return nil, err
-	}
-	if sha256.Sum256(data) != p.digest {
-		return nil, errors.New("ZIP 文件已更改，请重新拖入并确认")
-	}
-	return p.owner.client.UpdateArchiveData(p.owner.ctx, req, data)
-}
-
 func (m *pluginManager) dropHint(d *Desktop) W {
 	if m.hoverZIP {
 		return box(d.colors.Selection, 6, inset(8, 4, d.singleLine(d.tr("松开以检查插件 ZIP", "Release to inspect the plugin ZIP"), d.colors.Text)))
@@ -69,7 +58,7 @@ func (m *pluginManager) dropHint(d *Desktop) W {
 }
 
 func (m *pluginManager) handleDrop(d *Desktop, pt dragPoint) {
-	if d.busy || d.rpcBusy() || d.disconnected || d.active == nil || m.form.Op == "uninstall" {
+	if d.busy || d.rpcBusy() || d.disconnected || d.active == nil || m.form.Op == "uninstall" || m.form.Op == "enable" {
 		return
 	}
 	hover := pt.phase == "enter" || pt.phase == "over"

@@ -17,9 +17,9 @@ var folderActionsIcon = navIcon(icons.NavigationMoreHoriz)
 // Click targets belong to one list response or registration. A queued click
 // cannot follow the same ID into a refreshed list or a different workspace.
 type itemMenu struct {
-	actions   []itemAction
-	more, pin widget.Clickable
-	prompt    *itemPrompt
+	actions      []itemAction
+	more, inline widget.Clickable
+	prompt       *itemPrompt
 }
 
 type itemPrompt struct {
@@ -118,24 +118,8 @@ func (entry *folderEntry) sidebarItem(w *workspaceSession) sidebarItem {
 	return sidebarItem{Plugin: entry.owner, ID: entry.id, Title: entry.title, Folder: w.path, registered: entry, menu: entry.menu}
 }
 
-func (d *Desktop) itemActionTitle(item sidebarItem, a *itemAction) string {
-	if item.Plugin == "acp" && item.registered == nil {
-		switch {
-		case a.id == "pin" && a.title == "置顶":
-			return d.tr("置顶", "Pin")
-		case a.id == "unpin" && a.title == "取消置顶":
-			return d.tr("取消置顶", "Unpin")
-		case a.id == "rename" && a.title == "重命名":
-			return d.tr("重命名", "Rename")
-		case a.id == "archive" && a.title == "归档":
-			return d.tr("归档", "Archive")
-		case a.id == "fork" && a.title == "创建分支":
-			return d.tr("创建分支", "Fork Conversation")
-		case a.id == "delete" && a.title == "删除":
-			return d.tr("删除", "Delete")
-		}
-	}
-	return a.title
+func (d *Desktop) itemActionTitle(a *itemAction) string {
+	return d.sidebarText(a.title, a.titleEn)
 }
 
 func (d *Desktop) itemControl(b *widget.Clickable, title string, click func()) W {
@@ -161,7 +145,7 @@ func (d *Desktop) itemForm(w *workspaceSession, item sidebarItem, p *itemPrompt)
 			}
 			d.invalidate()
 		}
-		title := d.itemActionTitle(item, a)
+		title := d.itemActionTitle(a)
 		fields := []layout.FlexChild{fixed(d.singleLine(title+" · "+d.sidebarItemTitle(item), d.colors.Text))}
 		var focus any = &p.cancel
 		if a.input != nil {
@@ -177,7 +161,7 @@ func (d *Desktop) itemForm(w *workspaceSession, item sidebarItem, p *itemPrompt)
 			fields = append(fields, fixed(func(c C) D {
 				c.Constraints.Max.Y = min(c.Constraints.Max.Y, g.Constraints.Max.Y/3)
 				p.confirmation.Axis = layout.Vertical
-				return p.confirmation.Layout(c, 1, func(c C, _ int) D { return d.label(a.confirm, 13, d.colors.Text, false)(c) })
+				return p.confirmation.Layout(c, 1, func(c C, _ int) D { return d.label(d.sidebarText(a.confirm, a.confirmEn), 13, d.colors.Text, false)(c) })
 			}))
 		}
 		if ev, ok := g.Event(key.Filter{Focus: &p.editor, Name: key.NameEscape}, key.Filter{Focus: &p.cancel, Name: key.NameEscape}, key.Filter{Focus: &p.submit, Name: key.NameEscape}); ok && ev.(key.Event).State == key.Press {

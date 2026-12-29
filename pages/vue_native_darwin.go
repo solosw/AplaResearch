@@ -4,7 +4,7 @@ package pages
 
 /*
 #cgo CFLAGS: -fblocks
-#cgo LDFLAGS: -framework AppKit -framework WebKit
+#cgo LDFLAGS: -framework AppKit
 #include <stdint.h>
 #include <stdlib.h>
 uintptr_t aplaVueNew(const char *url);

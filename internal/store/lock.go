@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"aplaresearch/internal/workerlock"
+	"github.com/solosw/AplaResearch/sdk/workerlock"
 )
 
 // Keep lock files in Config so all cores serialize read-modify-write operations
@@ -75,10 +75,25 @@ func (s *Store) Acquire(id string) (Plugin, func(), error) {
 	if p.ID == "" {
 		return Plugin{}, nil, fmt.Errorf("未找到插件 %s", id)
 	}
-	pin, err := s.lock(".run-"+id, false, true)
+	order, err := resolveDependencies(filepath.Join(s.Root, "Plugins"), p, launchPlugin, enabled)
 	if err != nil {
 		return Plugin{}, nil, err
 	}
+	// Keep every installation used by the process pinned across cores.
+	var pins []*os.File
+	release := func() {
+		for _, pin := range pins {
+			pin.Close()
+		}
+	}
+	for _, dep := range order {
+		pin, err := s.lock(".run-"+dep, false, true)
+		if err != nil {
+			release()
+			return Plugin{}, nil, err
+		}
+		pins = append(pins, pin)
+	}
 	p.Enabled = true
-	return p, func() { pin.Close() }, nil
+	return p, release, nil
 }

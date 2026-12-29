@@ -14,7 +14,6 @@ import (
 
 	"aplaresearch/internal/link"
 	"aplaresearch/internal/testplugin"
-	"aplaresearch/internal/vuepage"
 	"gioui.org/f32"
 	"gioui.org/io/input"
 	"gioui.org/io/pointer"
@@ -22,6 +21,7 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 func TestPluginUILayout(t *testing.T) {
@@ -431,7 +431,7 @@ func TestPluginUIBackground(t *testing.T) {
 	open := func(owner string, region UIRegion) (*uiEntry, json.RawMessage) {
 		t.Helper()
 		w := d.active
-		reg := &pageRegistration{ID: "same", Title: "Example", Region: region, Source: "export default {}", Entry: "page.js", Methods: []string{"ping", "stop"}, Open: true}
+		reg := &pageRegistration{ID: "same", Title: "Example", Region: region, Source: "export default {}", Entry: "page.js", Methods: []string{"ping", "stop"}, Open: true, Background: true}
 		if _, err := d.handleUI(w, owner, registerPage, &uiRequest{UIItem: UIItem{ID: reg.ID, Title: reg.Title}, page: reg}); err != nil {
 			t.Fatal(err)
 		}
@@ -447,6 +447,11 @@ func TestPluginUIBackground(t *testing.T) {
 		}
 		e.page.server = server
 		id := lease(server, `{"method":"ping","params":{},"close":"stop"}`)
+		reg.Background = false
+		if e.canBackground() {
+			t.Fatal("a lease alone enabled background tasks")
+		}
+		reg.Background = true
 		d.closeUI(e)
 		if !e.background || !e.closed || d.pageVisible(e) || len(d.uiItems(region)) != 0 || len(d.openTabs()) != 0 || e.page.server != server || !server.KeepingAlive() {
 			t.Fatal("live page was not hidden intact", region)
@@ -503,19 +508,22 @@ func TestPluginUIBackground(t *testing.T) {
 	}
 }
 
-func TestCenterToolAndShellTabs(t *testing.T) {
+func TestGroupedTabs(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	d := newDesktop(t.Context(), func() {})
 	defer d.Close()
 	client := desktopCore(t)
 	snap := link.Snapshot{Workspace: "/test", Root: "/core", OpenWorkspaces: []string{"/test"}, Plugins: []link.Plugin{
-		{ID: "files", Enabled: true, Protocol: "jsonrpc"}, {ID: "terminal", Enabled: true, Protocol: "jsonrpc"},
+		{ID: "docs", Name: "文档", Editor: true, Enabled: true, Protocol: "jsonrpc"},
+		{ID: "first", Name: "预览", NameEn: "Preview", GroupMethod: "first.open", Enabled: true, Protocol: "jsonrpc"},
+		{ID: "second", Name: "任务", GroupMethod: "second.add", Enabled: true, Protocol: "jsonrpc"},
 	}}
 	d.attach("本机", client, &snap)
 	w := d.active
-	tools, shells := d.centerTabs(d.openTabs())
-	if len(tools) != 2 || !tools[0].pinnedFiles() || tools[1] != w.terminal.tab || len(shells) != 0 || len(d.sidebarButtons()) != 0 {
-		t.Fatalf("unexpected center tools: %v, shells %v", tools, shells)
+	group := w.groups["first"]
+	tools, children := d.centerTabs(d.openTabs())
+	if len(tools) != 3 || !tools[0].pinnedEditor() || group == nil || tools[1] != group.tab || tools[2] != w.groups["second"].tab || len(children) != 0 || len(d.sidebarButtons()) != 0 {
+		t.Fatalf("unexpected center tools: %v, children %v", tools, children)
 	}
 	files := tools[0]
 	p := newCodePage(d, files.page, files.key)
@@ -547,66 +555,82 @@ func TestCenterToolAndShellTabs(t *testing.T) {
 		return nodes
 	}
 	nodes := frame("")
-	if nodes[files.label()].Empty() || nodes["终端"].Empty() || nodes[files.label()].Max.X > nodes["终端"].Min.X || d.tool != files.key {
+	if nodes[files.label()].Empty() || nodes["预览"].Empty() || nodes[files.label()].Max.X > nodes["预览"].Min.X || d.tool != files.key {
 		t.Fatal("missing pinned tabs", nodes)
 	}
-	add := func(id, title string) *uiEntry {
-		reg := &pageRegistration{ID: "shell-" + id, Title: title, Open: true, Region: UITab, Source: "export default {}", Entry: "page.js", Methods: []string{"terminal.poll"}}
-		if _, err := d.handleUI(w, "terminal", registerPage, &uiRequest{UIItem: UIItem{ID: reg.ID, Title: reg.Title}, page: reg}); err != nil {
+	add := func(owner, id, title string) *uiEntry {
+		reg := &pageRegistration{ID: id, Title: title, Open: true, Region: UITab, Source: "export default {}", Entry: "page.js", Methods: []string{owner + ".badge"}}
+		if _, err := d.handleUI(w, owner, registerPage, &uiRequest{UIItem: UIItem{ID: reg.ID, Title: reg.Title}, page: reg}); err != nil {
 			t.Fatal(err)
 		}
 		frame("")
 		return d.uiEntry(d.tool)
 	}
-	a, b := add("a", "zsh"), add("b", "bash")
+	a, b := add("first", "a", "A"), add("first", "b", "B")
 	nodes = frame("")
-	if nodes["终端"].Empty() || nodes[a.label()].Empty() || nodes[b.label()].Empty() || nodes["新建终端"].Empty() || nodes["终端"].Max.Y > nodes[a.label()].Min.Y || nodes["新建终端"].Min.X < width-70 || !nodes["关闭 "+a.label()].Empty() || nodes["关闭 "+b.label()].Empty() {
-		t.Fatal("wrong shell strip", nodes)
+	if nodes["预览"].Empty() || nodes[a.label()].Empty() || nodes[b.label()].Empty() || nodes["新建预览"].Empty() || nodes["预览"].Max.Y > nodes[a.label()].Min.Y || nodes["新建预览"].Min.X < width-70 || !nodes["关闭 "+a.label()].Empty() || nodes["关闭 "+b.label()].Empty() {
+		t.Fatal("wrong child strip", nodes)
 	}
 	bridge := b.page.server
 	frame("ui:" + files.key)
 	if d.tool != files.key || files.page.editor != p || d.pageVisible(b) {
 		t.Fatal("files not restored")
 	}
-	frame("ui:" + terminalTabKey)
-	if d.tool != b.key || b.page.server != bridge || w.terminal.opening != nil {
-		t.Fatal("switch started a new terminal")
+	other := add("second", "a", "other")
+	if _, children := d.centerTabs(d.openTabs()); len(children) != 1 || children[0] != other {
+		t.Fatal("mixed different owners' child pages")
 	}
-	s := a.page.shell
-	params := json.RawMessage(`{"session":"a"}`)
-	s.record("terminal.start", nil, params)
-	data, _ := json.Marshal(map[string][]byte{"data": []byte(strings.Repeat("text\r\n", 101))})
-	if !s.record("terminal.poll", params, data) || s.unread != 100 {
+	d.prefs.Language = "en"
+	if nodes := frame(""); nodes["Preview"].Empty() {
+		t.Fatal("missing localized group title", nodes)
+	}
+	d.prefs.Language = "zh-CN"
+	frame("ui:" + group.tab.key)
+	if _, children := d.centerTabs(d.openTabs()); len(children) != 2 || children[0] != a || children[1] != b {
+		t.Fatal("failed to switch child strip")
+	}
+	if d.tool != b.key || b.page.server != bridge || group.opening != nil {
+		t.Fatal("switch started a new page")
+	}
+	s := a.page.badge
+	if s.update(json.RawMessage(`{"increment":99}`)) != nil || s.update(json.RawMessage(`{"increment":8}`)) != nil || s.unread != 100 {
 		t.Fatal("missing capped unread count")
 	}
-	frame("terminal:list")
-	if !w.terminal.menu.visible {
-		t.Fatal("terminal list did not open")
+	frame(group.tab.key + ":list")
+	if !group.menu.visible {
+		t.Fatal("group list did not open")
 	}
-	frame("terminal:pick:" + a.key)
-	if d.tool != a.key || w.terminal.menu.visible || s.unread != 0 {
+	frame("group:pick:" + a.key)
+	if d.tool != a.key || group.menu.visible || s.unread != 0 {
 		t.Fatal("list did not restore session or reset count")
 	}
-	if !s.record("terminal.poll", params, json.RawMessage(`{"done":true}`)) || !s.done || s.failed {
+	if s.update(json.RawMessage(`{"state":"done"}`)) != nil || s.state != "done" {
 		t.Fatal("missing normal exit state")
 	}
-	s.record("terminal.start", nil, json.RawMessage(`{"session":"new"}`))
-	if s.record("terminal.poll", params, data) || s.unread != 0 || s.done {
-		t.Fatal("stale shell updated a new session")
+	if s.update(json.RawMessage(`{"increment":-1,"state":"failed"}`)) == nil || s.state != "done" {
+		t.Fatal("invalid badge accepted")
+	}
+	if s.update(json.RawMessage(`{"reset":true,"state":"running"}`)) != nil || s.unread != 0 || s.state != "running" {
+		t.Fatal("badge not reset")
 	}
 	frame("ui-close:" + a.key)
 	if d.tool != b.key || b.page.server != bridge {
-		t.Fatal("closing shell lost sibling")
+		t.Fatal("closing child lost sibling")
 	}
+	frame("ui:" + w.groups["second"].tab.key)
+	if d.tool != other.key {
+		t.Fatal("second group lost selection")
+	}
+	frame("ui-close:" + other.key)
 	width = 510
 	frame("")
 	frame("ui-close:" + b.key)
 	if d.tool != files.key || files.page.editor != p || len(d.openTabs()) != 1 {
-		t.Fatal("closing last shell lost editor")
+		t.Fatal("closing last child lost editor")
 	}
 	snap.Plugins = snap.Plugins[:1]
 	d.apply(&snap)
-	if w.terminal.tab != nil {
+	if len(w.groups) != 0 {
 		t.Fatal("selector survived plugin disable")
 	}
 }

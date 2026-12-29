@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"slices"
 	"strings"
 
 	"aplaresearch/internal/link"
@@ -194,6 +195,11 @@ func (m *pluginManager) openForm(d *Desktop, op, id string) {
 			source = "official"
 		}
 	}
+	if op == "enable" {
+		source = ""
+		m.releaseList.Axis = layout.Vertical
+		m.releaseList.Position = layout.Position{}
+	}
 	m.selectSource(d, source)
 }
 
@@ -202,17 +208,36 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 	ready := !d.busy && !d.rpcBusy() && !d.disconnected
 	accept := ready
 	title, caption := d.tr("安装插件", "Install plugin"), d.tr("安装", "Install")
-	if op == "uninstall" {
+	if op == "enable" {
+		title, caption = d.tr("启用插件 · ", "Enable · ")+id, d.tr("启用", "Enable")
+		if plan := m.form.Activation; len(plan) != 0 && plan[len(plan)-1].Version != "" {
+			title += " · " + plan[len(plan)-1].Version
+		}
+	} else if op == "uninstall" {
 		title, caption = d.tr("卸载插件 · ", "Uninstall · ")+id, d.tr("卸载", "Uninstall")
 	} else if op == "update" {
 		title, caption = d.tr("更新插件 · ", "Update · ")+id, d.tr("更新", "Update")
 	}
 	if id != "" {
 		p := installedPlugin(d.plugins, id)
-		accept = ready && p.ID != "" && (op == "update" || !p.Enabled)
+		accept = ready && p.ID != "" && (op == "update" || !p.Enabled && !p.DependencyBlocked)
 	}
 	children := []layout.FlexChild{fixed(d.title(title)), fixed(d.singleLine(d.pluginTarget(), d.colors.Muted))}
-	if op == "uninstall" {
+	if op == "enable" {
+		// Keep the displayed versions and the submitted request tied to the same click.
+		var pending []link.ActivationItem
+		for _, item := range m.form.Activation {
+			if item.ID != id && !item.Enabled {
+				pending = append(pending, item)
+			}
+		}
+		children = append(children, fixed(d.sub(d.tr("将同时启用以下依赖，请确认来源可信。", "These dependencies will also be enabled. Verify that you trust them."))), grow(func(g C) D {
+			return d.themedList(&m.releaseList).Layout(g, len(pending), func(g C, i int) D {
+				p := pending[i]
+				return inset(0, 4, d.sub(p.ID+" · "+p.Version))(g)
+			})
+		}))
+	} else if op == "uninstall" {
 		children = append(children, fixed(d.label(d.tr("将从当前内核所在的主机移除插件包，保留数据和日志。", "This removes the plugin from the current core host. Data and logs are kept."), 13, d.colors.Danger, false)))
 	} else {
 		children = append(children, fixed(m.sourceTabs(d, ready)), fixed(m.dropHint(d)))
@@ -241,6 +266,16 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 			accept = accept && strings.TrimSpace(m.path.Text()) != ""
 			children = append(children, fixed(m.sourceInput(d)))
 		}
+		deps := m.preview.plugin.Dependencies
+		if m.selectedRelease != nil {
+			deps = m.selectedRelease.Dependencies
+		}
+		if len(deps) > 0 {
+			children = append(children, fixed(d.singleLine(d.tr("依赖 · ", "Requires · ")+strings.Join(deps, ", "), d.colors.Text)))
+		}
+		if len(deps) > 0 || m.source == "remote" {
+			children = append(children, fixed(d.sub(d.tr("缺少的依赖将从官方列表下载，安装后默认停用。", "Missing dependencies are downloaded from the official catalog and installed disabled."))))
+		}
 	}
 	if m.problem != "" {
 		children = append(children, fixed(func(g C) D {
@@ -256,7 +291,15 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 	}
 	children = append(children, fixed(row(8, grow(selection),
 		fixed(d.action("plugin.cancel", d.tr("取消", "Cancel"), false, !d.busy, func() { m.closeForm(d) })),
-		fixed(d.packageButton("plugin.confirm:"+op+":"+id, caption, accept, func() { m.submit(d) })),
+		fixed(d.packageButton("plugin.confirm:"+op+":"+id, caption, accept, func() {
+			if op == "enable" {
+				plan := m.form.Activation
+				m.closeForm(d)
+				d.manage(link.Request{Op: "enable.confirmed", ID: id, Enabled: true, Activation: plan})
+				return
+			}
+			m.submit(d)
+		})),
 	)))
 	dims := box(d.colors.Surface, 16, inset(22, 18, col(10, children...)))(g)
 	if m.focusPath {
@@ -269,12 +312,11 @@ func (m *pluginManager) confirmation(g C, d *Desktop) D {
 func (m *pluginManager) packageActions(d *Desktop, p link.Plugin, ready bool) W {
 	return row(6,
 		fixed(d.action("plugin.update:"+p.ID, d.tr("更新", "Update"), false, ready, func() { m.openForm(d, "update", p.ID) })),
-		fixed(d.action("plugin.remove:"+p.ID, d.tr("卸载", "Uninstall"), false, ready && !p.Enabled, func() { m.openForm(d, "uninstall", p.ID) })),
+		fixed(d.action("plugin.remove:"+p.ID, d.tr("卸载", "Uninstall"), false, ready && !p.Enabled && !p.DependencyBlocked, func() { m.openForm(d, "uninstall", p.ID) })),
 	)
 }
 
 var (
-	pluginChatIcon   = navIcon(icons.CommunicationChatBubbleOutline)
 	pluginThemeIcon  = navIcon(icons.ImagePalette)
 	pluginStreamIcon = navIcon(icons.ActionSwapHoriz)
 	pluginBackIcon   = navIcon(icons.NavigationArrowBack)
@@ -287,9 +329,7 @@ func (d *Desktop) pluginBadge(p link.Plugin) W {
 		icon, tint, bg = pluginThemeIcon, 0xbc6722, 0xffedd9
 	case p.Protocol == "stream":
 		icon, tint, bg = pluginStreamIcon, 0x087c72, 0xd9f4ee
-	case p.ID == "acp":
-		icon, tint, bg = pluginChatIcon, 0x6850c2, 0xede8ff
-	case p.ID == "files":
+	case p.Editor:
 		icon, tint, bg = folderIcon, 0x276ac0, 0xe0eeff
 	}
 	fallback := box(d.colors.shade(bg, d.colors.Selection), 11, inset(10, 10, glyph(icon, 22, d.colors.shade(tint, d.colors.Text))))
@@ -299,13 +339,11 @@ func (d *Desktop) pluginBadge(p link.Plugin) W {
 
 func (d *Desktop) pluginCopy(p link.Plugin) (string, string) {
 	name, desc := p.Name, p.Description
-	if p.ID == "acp" && name == "AI 对话" {
-		name = d.tr(name, "AI chat")
-		desc = d.tr(desc, "Start and resume ACP chats across multiple panels and windows.")
+	if p.NameEn != "" {
+		name = d.tr(name, p.NameEn)
 	}
-	if p.ID == "files" && name == "文件" {
-		name = d.tr(name, "Files")
-		desc = d.tr(desc, "Browse, search and edit UTF-8 files in the workspace.")
+	if p.DescriptionEn != "" {
+		desc = d.tr(desc, p.DescriptionEn)
 	}
 	if desc == "" {
 		desc = p.ID
@@ -320,7 +358,8 @@ func (m *pluginManager) list(d *Desktop, ready bool) W {
 	}
 	var matches []link.Plugin
 	for _, p := range d.plugins {
-		if m.filter == 1 && !p.Enabled || m.filter == 2 && p.Enabled {
+		on := p.Enabled || p.DependencyBlocked
+		if m.filter == 1 && !on || m.filter == 2 && on {
 			continue
 		}
 		name, desc := d.pluginCopy(p)
@@ -351,6 +390,11 @@ func (m *pluginManager) list(d *Desktop, ready bool) W {
 
 func (m *pluginManager) toggle(d *Desktop, p link.Plugin, ready bool) W {
 	name, _ := d.pluginCopy(p)
+	if p.DependencyBlocked {
+		return d.action("plugin.enable:"+p.ID, d.tr("依赖异常 · 停用", "Broken dependency · Disable"), false, ready, func() {
+			d.manage(link.Request{Op: "enable", ID: p.ID})
+		})
+	}
 	label := d.tr("启用 ", "Enable ") + name
 	if p.Enabled {
 		label = d.tr("停用 ", "Disable ") + name
@@ -367,7 +411,23 @@ func (m *pluginManager) toggle(d *Desktop, p link.Plugin, ready bool) W {
 		fill(g, tint, 10)
 		return align.Layout(g, inset(2, 2, box(d.colors.Surface, 8, layout.Spacer{Width: 16, Height: 16}.Layout)))
 	}
-	return d.pluginButton("plugin.enable:"+p.ID, label, ready, inset(10, 10, track), func() { d.manage(link.Request{Op: "enable", ID: p.ID, Enabled: !p.Enabled}) })
+	return d.pluginButton("plugin.enable:"+p.ID, label, ready, inset(10, 10, track), func() {
+		if p.Enabled {
+			d.manage(link.Request{Op: "enable", ID: p.ID})
+			return
+		}
+		plan, err := link.ActivationPlan(d.plugins, p.ID)
+		if err != nil {
+			d.notify(err.Error(), true)
+			return
+		}
+		if slices.ContainsFunc(plan, func(item link.ActivationItem) bool { return item.ID != p.ID && !item.Enabled }) {
+			m.openForm(d, "enable", p.ID)
+			m.form.Activation = plan
+			return
+		}
+		d.manage(link.Request{Op: "enable.confirmed", ID: p.ID, Enabled: true, Activation: plan})
+	})
 }
 
 func (d *Desktop) pluginHeading(name string) W {

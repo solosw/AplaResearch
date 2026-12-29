@@ -21,11 +21,16 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Test packager and native plugins
-        run: go test ./packaging ./plugins/... ./internal/releases
-      - name: Build Linux server and Windows desktop
         run: |
-          go build ./cmd/apla-core
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./cmd/aplaresearch
+          go test ./packaging ./internal/releases
+          make test-plugins
+      - name: Build Linux server and Windows app without plugin sources
+        run: |
+          stage=$(mktemp -d)
+          cp -R go.mod go.sum Makefile cmd internal packaging pages sdk "$stage/"
+          cd "$stage"
+          make core GOOS=linux GOARCH=amd64
+          make app GOOS=windows GOARCH=amd64
 
   package:
     needs: verify

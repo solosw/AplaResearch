@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,7 +80,20 @@ func (m *pluginManager) detailPage(g C, d *Desktop, p link.Plugin, ready bool) D
 	if g.Constraints.Max.X < g.Sp(440) || showProcesses && g.Constraints.Max.X < g.Sp(550) {
 		bar = col(4, fixed(nav), fixed(actions))
 	}
-	children := []layout.FlexChild{fixed(header), fixed(bar), fixed(d.rule)}
+	children := []layout.FlexChild{fixed(header)}
+	if len(p.Dependencies) > 0 {
+		children = append(children, fixed(d.singleLine(d.tr("依赖 · ", "Requires · ")+strings.Join(p.Dependencies, ", "), d.colors.Muted)))
+	}
+	var dependents []string
+	for _, other := range d.plugins {
+		if slices.Contains(other.Dependencies, p.ID) {
+			dependents = append(dependents, other.ID)
+		}
+	}
+	if len(dependents) > 0 {
+		children = append(children, fixed(d.singleLine(d.tr("被依赖 · ", "Required by · ")+strings.Join(dependents, ", "), d.colors.Muted)))
+	}
+	children = append(children, fixed(bar), fixed(d.rule))
 	if d.warning != "" && d.warning != m.problem {
 		children = append(children, fixed(d.label(d.warning, 13, d.colors.Danger, false)))
 	}
@@ -132,6 +146,9 @@ func (m *pluginManager) guide(d *Desktop, p link.Plugin, ready bool) []W {
 		n := box(d.colors.Selection, 8, inset(9, 4, d.label(fmt.Sprint(len(rows)+1), 13, d.colors.Text, true)))
 		rows = append(rows, inset(4, 5, row(12, fixed(n), grow(d.label(line, 14, d.colors.Text, false)))))
 	}
+	if p.DependencyBlocked {
+		return append(rows, d.sub(d.tr("依赖异常，插件未运行。请修复依赖或先停用再卸载。", "A dependency is unavailable. Repair it or disable this plugin before uninstalling.")))
+	}
 	if !p.Enabled {
 		return append(rows, d.sub(d.tr("打开右上角的开关即可启用插件。", "Use the switch at the top right to enable this plugin.")))
 	}
@@ -139,16 +156,20 @@ func (m *pluginManager) guide(d *Desktop, p link.Plugin, ready bool) []W {
 		return rows
 	}
 	if d.active == nil || d.active.path == "" {
-		if p.SettingsPage || p.ID == "files" || p.ID == "terminal" || d.events.sources[p.ID] != nil {
+		if p.SettingsPage || p.Editor || p.GroupMethod != "" || d.events.sources[p.ID] != nil {
 			rows = append(rows, d.action("plugin.folder", d.tr("打开文件夹", "Open folder"), true, ready, d.pickFolder))
 		}
 		return rows
 	}
-	if e := d.uiEntry(uiKey(d.active, p.ID, "files")); e.pinnedFiles() {
-		rows = append(rows, d.action("plugin.open:files", d.tr("打开文件", "Open Files"), true, ready, func() { d.openUI(e) }))
+	var tab *uiEntry
+	if e := d.uiEntry(uiKey(d.active, p.ID, p.ID)); e.pinnedEditor() {
+		tab = e
+	} else if group := d.active.groups[p.ID]; group != nil {
+		tab = group.tab
 	}
-	if p.ID == "terminal" && d.active.terminal.tab != nil {
-		rows = append(rows, d.action("plugin.open:terminal", d.tr("打开终端", "Open Terminal"), true, ready, d.selectTerminal))
+	if tab != nil {
+		name, _ := d.pluginCopy(p)
+		rows = append(rows, d.action("plugin.open:"+p.ID, d.tr("打开", "Open ")+name, true, ready, func() { d.activateUI(tab) }))
 	}
 	for _, item := range d.sidebarButtons() {
 		if item.Plugin == p.ID {
@@ -163,6 +184,9 @@ func (m *pluginManager) settings(g C, d *Desktop, p link.Plugin, ready bool) D {
 	lang := d.tr("zh-CN", "en")
 	if r := m.loading; r != nil && (sessionFromContext(r.bound) != w || w == nil || !w.currentUISource(r.bound, p.ID) || r.language != lang || !p.Enabled || d.disconnected) {
 		m.selectSection(m.section)
+	}
+	if p.DependencyBlocked {
+		return m.rows(g, d, []W{d.sub(d.tr("依赖异常，插件未运行。请修复依赖或先停用再卸载。", "A dependency is unavailable. Repair it or disable this plugin before uninstalling."))})
 	}
 	if p.Protocol == "theme" {
 		return d.themeDetail(g, p)
@@ -207,8 +231,8 @@ func (m *pluginManager) settings(g C, d *Desktop, p link.Plugin, ready bool) D {
 		entries = nil
 	}
 	var rows []W
-	if w != nil && p.ID == "files" {
-		for _, field := range d.filePreferences(d.uiEntry(uiKey(w, p.ID, "files"))) {
+	if w != nil && p.Editor {
+		for _, field := range d.filePreferences(d.uiEntry(uiKey(w, p.ID, p.ID))) {
 			rows = append(rows, box(d.colors.Panel, 10, inset(16, 11, field)))
 		}
 	}

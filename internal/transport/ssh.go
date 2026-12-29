@@ -21,7 +21,6 @@ import (
 // Config describes one SSH connection. Port zero selects 22.
 type Config struct {
 	Host, User, Password, KeyPath, Passphrase, Fingerprint string
-	PrivateKey                                             []byte // Caller-owned PEM. When non-nil it takes precedence over KeyPath.
 	Port                                                   int
 	CoreDir                                                string       // Optional directory containing the bundled Linux cores.
 	Progress                                               func(string) // Called synchronously during connection setup.
@@ -59,7 +58,7 @@ func ValidateTarget(target string) error {
 
 const maxPrivateKeySize = 1 << 20
 
-// ReadPrivateKey reads a private key for import. The caller must clear the
+// ReadPrivateKey reads a private key for authentication. The caller must clear the
 // returned bytes after use. SSH parses the key only after verifying the host.
 func ReadPrivateKey(path string) ([]byte, error) {
 	if strings.HasPrefix(path, "~/") {
@@ -96,15 +95,11 @@ func ReadPrivateKey(path string) ([]byte, error) {
 }
 
 func (cfg Config) privateKey() ([]ssh.Signer, error) {
-	data := cfg.PrivateKey
-	var err error
-	if data == nil {
-		data, err = ReadPrivateKey(cfg.KeyPath)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(data)
+	data, err := ReadPrivateKey(cfg.KeyPath)
+	if err != nil {
+		return nil, err
 	}
+	defer clear(data)
 	var signer ssh.Signer
 	if cfg.Passphrase == "" {
 		signer, err = ssh.ParsePrivateKey(data)
@@ -147,8 +142,13 @@ func StartSSH(ctx context.Context, cfg Config) (io.ReadWriteCloser, error) {
 			return nil
 		},
 	}
-	if cfg.PrivateKey != nil || cfg.KeyPath != "" {
-		clientConfig.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(cfg.privateKey)}
+	var keyFailed bool
+	if cfg.KeyPath != "" {
+		clientConfig.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+			keys, err := cfg.privateKey()
+			keyFailed = err != nil
+			return keys, err
+		})}
 	} else if cfg.Password != "" {
 		clientConfig.Auth = []ssh.AuthMethod{ssh.Password(cfg.Password)}
 	}
@@ -178,6 +178,10 @@ func StartSSH(ctx context.Context, cfg Config) (io.ReadWriteCloser, error) {
 		var key *HostKeyError
 		if errors.As(err, &key) {
 			return nil, fmt.Errorf("SSH 主机指纹验证失败，%w", key)
+		}
+		// x/crypto/ssh has no exported error type for exhausted client authentication.
+		if keyFailed || strings.HasPrefix(err.Error(), "ssh: handshake failed: ssh: unable to authenticate,") {
+			err = &authFailure{err}
 		}
 		return nil, sshStageError(ctx, "SSH 握手或认证", "请检查 SSH 服务、用户名和认证方式", err)
 	}
@@ -228,6 +232,16 @@ func StartSSH(ctx context.Context, cfg Config) (io.ReadWriteCloser, error) {
 		return nil, sshStageError(ctx, "远端 apla-core 启动", "无法清除连接期限", err)
 	}
 	return s, nil
+}
+
+type authFailure struct{ error }
+
+func (e *authFailure) Unwrap() error { return e.error }
+
+// IsSSHAuthError distinguishes rejected credentials from connection and deployment errors.
+func IsSSHAuthError(err error) bool {
+	var rejected *authFailure
+	return errors.As(err, &rejected)
 }
 
 // SSH peers can supply arbitrary disconnect text, signal messages and paths.

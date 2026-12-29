@@ -1,7 +1,9 @@
 package pages
 
 import (
+	"bytes"
 	"image"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,9 @@ import (
 	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget/material"
+	gtfont "github.com/go-text/typesetting/font"
+	ot "github.com/go-text/typesetting/font/opentype"
+	"golang.org/x/image/font/gofont/goregular"
 )
 
 func TestTypographyFamilies(t *testing.T) {
@@ -101,6 +106,55 @@ func TestTypographyOptionalFamily(t *testing.T) {
 	d.syncFont()
 	if d.Theme.Shaper == selected || glyph() != original || d.extraFont != "" {
 		t.Fatal("reset did not drop the optional family")
+	}
+}
+
+func TestTypographyDetachHints(t *testing.T) {
+	loader, err := ot.NewLoader(bytes.NewReader(goregular.TTF))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ft, err := gtfont.NewFont(loader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !detachFontHints(ft) {
+		t.Fatal("check go-text glyf layout after dependency update")
+	}
+	glyphs := reflect.ValueOf(ft).Elem().FieldByName("glyf")
+	for i := 0; i < glyphs.Len(); i++ {
+		data := glyphs.Index(i).FieldByName("Data")
+		if !data.IsNil() && !data.Elem().FieldByName("Instructions").IsNil() {
+			t.Fatalf("glyph %d still retains its source table", i)
+		}
+	}
+}
+
+func TestTypographyHeitiWindows(t *testing.T) {
+	paths := desktopFonts().optional["Heiti SC"]
+	if len(paths) == 0 {
+		t.Skip("system Heiti unavailable")
+	}
+	var a, b desktopFontSet
+	for _, path := range paths {
+		a.readFile(path, "Heiti SC")
+		b.readFile(path, "Heiti SC")
+	}
+	if len(a.faces) != 2 || len(b.faces) != 2 || a.faces[0].Font.Weight == a.faces[1].Font.Weight {
+		t.Fatal("expected regular and bold Heiti")
+	}
+	for i := range a.faces {
+		first, second := a.faces[i].Face.Face(), b.faces[i].Face.Face()
+		if first == second || first.Font != second.Font {
+			t.Fatal("windows should share only immutable font data")
+		}
+		for _, ch := range "Aé中體龘" {
+			id, found := first.NominalGlyph(ch)
+			outline, ok := first.GlyphDataOutline(id)
+			if !found || !ok || len(outline.Segments) == 0 || first.HorizontalAdvance(id) <= 0 {
+				t.Fatalf("missing glyph %q in %v", ch, a.faces[i].Font)
+			}
+		}
 	}
 }
 

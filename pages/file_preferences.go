@@ -17,7 +17,7 @@ const (
 )
 
 func (d *Desktop) filePreferences(e *uiEntry) []W {
-	if e == nil || e.page == nil || e.page.registration == nil || !e.pinnedFiles() {
+	if e == nil || e.page == nil || e.page.registration == nil || !e.pinnedEditor() {
 		return nil
 	}
 	if e.form == nil {

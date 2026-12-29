@@ -54,7 +54,7 @@ func TestTerminalAcrossSSH(t *testing.T) {
 		channels <- ch
 		_ = core.Serve(ch, remote)
 	})
-	d, _, click := passwordDesktop(t, profile)
+	d, click := passwordDesktop(t, profile)
 	install()
 	local := desktopCore(t)
 	snap, err := local.Update(t.Context(), link.Request{Op: "list"})
@@ -93,24 +93,25 @@ func TestTerminalAcrossSSH(t *testing.T) {
 	start := func() terminal {
 		t.Helper()
 		tools, shells := d.centerTabs(d.openTabs())
-		if len(d.sidebarButtons()) != 0 || len(tools) != 1 || tools[0].key != terminalTabKey {
+		group := d.active.groups["terminal"]
+		if group == nil || len(d.sidebarButtons()) != 0 || len(tools) != 1 || tools[0] != group.tab {
 			t.Fatal("expected a single center selector and no sidebar button", tools)
 		}
 		before := len(shells)
 		if before == 0 {
 			d.activateUI(tools[0])
 		} else {
-			d.newShell()
+			d.newGroupPage(group)
 		}
 		deadline := time.Now().Add(10 * time.Second)
-		for d.active.terminal.opening != nil && time.Now().Before(deadline) {
+		for group.opening != nil && time.Now().Before(deadline) {
 			d.ProcessHostCalls()
 			d.processSidebar()
 			time.Sleep(time.Millisecond)
 		}
 		e := d.uiEntry(d.tool)
 		tools, shells = d.centerTabs(d.openTabs())
-		if d.active.terminal.opening != nil || len(tools) != 1 || len(shells) != before+1 || !e.shellTab() || !d.pageVisible(e) || d.bottomPanel != "" {
+		if group.opening != nil || len(tools) != 1 || len(shells) != before+1 || d.groupFor(e) != group || !d.pageVisible(e) || d.bottomPanel != "" {
 			t.Fatalf("expected a new center tab: %v %s %s", d.tabs, d.tool, d.events.text)
 		}
 		p := e.page
@@ -127,6 +128,15 @@ func TestTerminalAcrossSSH(t *testing.T) {
 	}
 	a := start()
 	sibling := start()
+	if string(post(a.page, "call", "badge", map[string]int{"increment": 3})) != "true" {
+		t.Fatal("page did not accept a badge")
+	}
+	a.page.badge.Lock()
+	unread := a.page.badge.unread
+	a.page.badge.Unlock()
+	if unread != 3 || a.page.badge == sibling.page.badge {
+		t.Fatal("badges must be scoped to individual pages")
+	}
 	selected := d.tool
 	if a.page == sibling.page || a.session == sibling.session || len(d.openTabs()) != 2 {
 		t.Fatal("terminal clicks shared a page or shell")
@@ -157,7 +167,7 @@ func TestTerminalAcrossSSH(t *testing.T) {
 		t.Helper()
 		d.show("apla.connection")
 		click("0.connect")
-		if !d.prefs.Servers[0].Remember {
+		if d.ssh.mode == "auth" {
 			d.ssh.secret.Insert(fixturePassword)
 			click("confirm")
 		}
@@ -285,7 +295,7 @@ func TestSSHPageRecovery(t *testing.T) {
 				}
 			}
 			connect()
-			reg := &pageRegistration{ID: "chat", Title: "Chat", Region: UITab, Source: "export default {}", Entry: "page.js", Methods: []string{"chat.ping", "chat.reset", "chat.send"}, Open: true}
+			reg := &pageRegistration{ID: "chat", Title: "Chat", Region: UITab, Background: true, Source: "export default {}", Entry: "page.js", Methods: []string{"chat.ping", "chat.reset", "chat.send"}, Open: true}
 			if _, err := d.handleUI(d.active, "acp", registerPage, &uiRequest{UIItem: UIItem{ID: reg.ID, Title: reg.Title}, page: reg}); err != nil {
 				t.Fatal(err)
 			}
@@ -366,11 +376,18 @@ func TestSSHPluginSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	install := func(s *store.Store, id, version string, enabled bool) {
+	install := func(s *store.Store, id, version string, enabled bool, deps ...string) {
 		t.Helper()
 		dir := t.TempDir()
-		manifest := fmt.Sprintf(`{"id":%q,"name":"Demo","version":%q,"protocol":"theme","colors":{"accent":"#17599c"}}`, id, version)
-		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0600); err != nil {
+		manifest := map[string]any{"id": id, "name": "Demo", "version": version, "protocol": "theme", "colors": map[string]string{"accent": "#17599c"}}
+		if len(deps) != 0 {
+			manifest["dependencies"] = deps
+		}
+		data, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Install(dir); err != nil {
@@ -395,6 +412,7 @@ func TestSSHPluginSync(t *testing.T) {
 		}
 	})
 	var uploads atomic.Int32
+	var supportsDependencies atomic.Bool
 	p := connectionServerWithCore(t, func(int) string { return "" }, func(ch ssh.Channel, _ string) {
 		defer ch.Close()
 		session, err := yamux.Server(ch, nil)
@@ -437,9 +455,9 @@ func TestSSHPluginSync(t *testing.T) {
 			if err != nil {
 				return
 			}
-			snap := &link.Snapshot{Platform: "linux-amd64", Root: remote.Root, OpenWorkspaces: []string{}}
+			snap := &link.Snapshot{Platform: "linux-amd64", Root: remote.Root, OpenWorkspaces: []string{}, PluginDependencies: supportsDependencies.Load()}
 			for _, p := range ps {
-				snap.Plugins = append(snap.Plugins, link.Plugin{ID: p.ID, Name: p.Name, Version: p.Version, Protocol: p.Protocol, Enabled: p.Enabled})
+				snap.Plugins = append(snap.Plugins, link.Plugin{ID: p.ID, Name: p.Name, Version: p.Version, Protocol: p.Protocol, Enabled: p.Enabled, Dependencies: p.Dependencies})
 			}
 			if link.Write(rpc, link.Reply{Snapshot: snap}) != nil {
 				return
@@ -447,7 +465,7 @@ func TestSSHPluginSync(t *testing.T) {
 			rpc.Close()
 		}
 	})
-	d, _, click := passwordDesktop(t, p)
+	d, click := passwordDesktop(t, p)
 	local, err := store.Open()
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +479,7 @@ func TestSSHPluginSync(t *testing.T) {
 	connect := func() {
 		t.Helper()
 		click("0.connect")
-		if !d.prefs.Servers[0].Remember {
+		if d.ssh.mode == "auth" {
 			d.ssh.secret.Insert(fixturePassword)
 			click("confirm")
 		}
@@ -502,5 +520,43 @@ func TestSSHPluginSync(t *testing.T) {
 	connect()
 	if uploads.Load() != 5 || len(d.plugins) != 7 || d.warning != "" {
 		t.Fatal("unchanged packages uploaded again")
+	}
+
+	// An older core may accept every ZIP while ignoring dependency metadata.
+	install(local, "z.base", "1", true)
+	install(local, "middle", "1", true, "z.base")
+	install(local, "a.root", "1", true, "middle")
+	install(local, "b.shared", "1", true, "z.base")
+	connect()
+	if uploads.Load() != 6 || !remote.Enabled("z.base") || !strings.Contains(d.warning, "升级远端内核") {
+		t.Fatalf("legacy core: %d %s", uploads.Load(), d.warning)
+	}
+
+	// A failed upgrade must block all dependents even when an older copy exists.
+	supportsDependencies.Store(true)
+	_, unlock, err := remote.Acquire("z.base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = unlock
+	install(local, "z.base", "2", true)
+	install(local, "solo", "1", true)
+	connect()
+	if uploads.Load() != 8 || !remote.Enabled("solo") || !strings.Contains(d.warning, "a.root") || !strings.Contains(d.warning, "b.shared") {
+		t.Fatalf("failed dependency: %d %s", uploads.Load(), d.warning)
+	}
+	release()
+	release = nil
+	connect()
+	if uploads.Load() != 12 || !remote.Enabled("a.root") || !remote.Enabled("b.shared") || d.warning != "" {
+		t.Fatalf("dependency retry: %d %s", uploads.Load(), d.warning)
+	}
+
+	// Keep the remote preference. Only a disabled dependent can use this package.
+	install(local, "needs.same", "1", true, "same")
+	install(local, "off.same", "1", false, "same")
+	connect()
+	if uploads.Load() != 13 || remote.Enabled("same") || !strings.Contains(d.warning, "needs.same") || strings.Contains(d.warning, "off.same") {
+		t.Fatalf("disabled dependency: %d %s", uploads.Load(), d.warning)
 	}
 }

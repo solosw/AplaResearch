@@ -17,21 +17,22 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/rpc"
 	"aplaresearch/internal/store"
 	"github.com/hashicorp/yamux"
+	"github.com/solosw/AplaResearch/sdk/rpc"
+	"github.com/solosw/AplaResearch/sdk/workdocument"
 )
 
 type workspaceTask struct {
+	peerID uint32
 	path   string
-	pinID  string
+	plugin string
 	cancel context.CancelFunc
 }
 
 type server struct {
 	store    *store.Store
 	mu       sync.Mutex
-	running  map[string]int
 	tasks    map[*workspaceTask]struct{}
 	owner    string
 	pool     map[*resident]struct{}
@@ -48,7 +49,7 @@ func Serve(conn io.ReadWriteCloser, s *store.Store) error {
 	srv := &server{
 		store: s.ForConnection(),
 		owner: rand.Text(), pool: make(map[*resident]struct{}),
-		running: make(map[string]int), tasks: make(map[*workspaceTask]struct{}),
+		tasks: make(map[*workspaceTask]struct{}),
 	}
 	var workers sync.WaitGroup
 	workers.Go(func() { srv.reap(ctx) })
@@ -69,7 +70,7 @@ func snapshot(s *store.Store) *link.Snapshot {
 	ps, pluginErr := s.Plugins()
 	current, recent, opened, workspaceErr := s.WorkspaceSnapshot()
 	out := &link.Snapshot{
-		Platform: store.Platform, Root: s.Root, Workspace: current, Recent: recent, OpenWorkspaces: opened, PageLeases: true,
+		Platform: store.Platform, Root: s.Root, Workspace: current, Recent: recent, OpenWorkspaces: opened, PageLeases: true, PluginDependencies: true,
 	}
 	if err := errors.Join(pluginErr, workspaceErr); err != nil {
 		out.Warning = err.Error()
@@ -78,8 +79,9 @@ func snapshot(s *store.Store) *link.Snapshot {
 		enabled := p.Enabled
 		out.Plugins = append(out.Plugins, link.Plugin{
 			ID: p.ID, Name: p.Name, Description: p.Description, Protocol: p.Protocol, Icon: p.Icon,
-			Executable: p.Executable, Version: p.Version, Enabled: enabled,
+			Executable: p.Executable, Version: p.Version, Enabled: enabled, DependencyBlocked: p.DependencyBlocked, Dependencies: p.Dependencies,
 			SettingsPage: p.SettingsPage, Usage: p.Usage, UsageEn: p.UsageEn, Persistent: p.Persistent,
+			Editor: p.Editor, GroupMethod: p.GroupMethod, NameEn: p.NameEn, DescriptionEn: p.DescriptionEn,
 		})
 		if enabled && p.Protocol == "theme" {
 			if out.Themes == nil {
@@ -144,11 +146,16 @@ func (srv *server) dispatch(ctx context.Context, stream net.Conn, req link.Reque
 		}
 		err = s.Uninstall(req.ID)
 		unlock()
-	case "enable":
-		err = srv.toggle(ctx, req.ID, req.Enabled)
+	case "enable", "enable.confirmed":
+		if req.Op == "enable.confirmed" && (!req.Enabled || len(req.Activation) == 0) {
+			return errors.New("缺少插件启用确认信息")
+		}
+		err = srv.toggle(ctx, req)
 	case "processes", "process.stop":
 		return srv.processRequest(ctx, stream, req)
-	case "call", "stream", "pin":
+	case "peer.cancel":
+		return srv.cancelPeer(stream, req)
+	case "call", "stream", "pin", "workspace.document", "peer.open", "peer.attach", link.PageAssetOp:
 		return srv.execute(ctx, stream, req)
 	default:
 		return fmt.Errorf("不支持的操作 %q", req.Op)
@@ -230,9 +237,11 @@ func (srv *server) packageLock(ctx context.Context, id string) (func(), error) {
 		srv.mu.Unlock()
 		return nil, err
 	}
-	if srv.running[id] != 0 {
-		srv.mu.Unlock()
-		return nil, errRunning
+	for task := range srv.tasks {
+		if task.plugin == id {
+			srv.mu.Unlock()
+			return nil, errRunning
+		}
 	}
 	return srv.mu.Unlock, nil
 }
@@ -256,49 +265,55 @@ func (srv *server) execute(ctx context.Context, stream net.Conn, req link.Reques
 	srv.mu.Lock()
 	var workspace string
 	var err error
-	if req.Workspace == nil {
+	if req.Workspace == nil && req.Op != "peer.open" && req.Op != "peer.attach" {
 		workspace, _, err = srv.store.Workspaces()
-	} else {
+	} else if req.Workspace != nil {
 		workspace, err = srv.store.ResolveWorkspace(*req.Workspace)
 	}
 	if err != nil {
 		srv.mu.Unlock()
 		return err
 	}
-	var task *workspaceTask
-	if req.Op == "pin" || workspace != "" && (req.Workspace != nil || req.Op == "call") {
-		task = &workspaceTask{path: workspace}
-		ctx, task.cancel = context.WithCancel(ctx)
-		defer task.cancel()
-		srv.tasks[task] = struct{}{}
-	}
-	// Pin the installation before checking authorization, until its process exits.
-	srv.running[req.ID]++
-	srv.mu.Unlock()
-	defer func() {
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		delete(srv.tasks, task)
-		srv.running[req.ID]--
-		if srv.running[req.ID] == 0 {
-			delete(srv.running, req.ID)
+	var peerRequest string
+	var peerID uint32
+	if req.Op == "peer.open" || req.Op == "peer.attach" {
+		peerRequest, err = validatePeer(req, workspace)
+		if err != nil {
+			srv.mu.Unlock()
+			return err
 		}
-	}()
+		ch, ok := stream.(*yamux.Stream)
+		if !ok {
+			srv.mu.Unlock()
+			return errors.New("对等插件通道需要独立的流标识")
+		}
+		peerID = ch.StreamID()
+	}
 	p, release, err := srv.store.Acquire(req.ID)
 	if err != nil {
+		srv.mu.Unlock()
 		return err
 	}
-	// The first persistent call hands its pin to the process monitor.
+	// Every authorized operation can be revoked, including a stream without
+	// an explicit workspace. A persistent call may hand its pin to a monitor.
+	ctx, cancelTask := context.WithCancel(ctx)
+	task := &workspaceTask{path: workspace, plugin: p.ID, cancel: cancelTask, peerID: peerID}
+	srv.tasks[task] = struct{}{}
+	srv.mu.Unlock()
 	defer func() {
+		cancelTask()
+		srv.mu.Lock()
+		delete(srv.tasks, task)
 		if release != nil {
 			release()
 		}
+		srv.mu.Unlock()
 	}()
 	if req.Op == "stream" {
 		if p.Protocol != "stream" {
 			return errors.New("该插件没有声明原始流接口")
 		}
-		return runStream(ctx, p, workspace, stream)
+		return runStream(ctx, p, workspace, stream, "")
 	}
 	if p.Protocol != "jsonrpc" {
 		return errors.New("该插件没有声明 JSON-RPC 接口")
@@ -306,16 +321,59 @@ func (srv *server) execute(ctx context.Context, stream net.Conn, req link.Reques
 	if (req.Op == "pin" && p.Version != req.Path) || (req.PluginVersion != "" && p.Version != req.PluginVersion) {
 		return errors.New("插件版本已变更，请重新打开页面")
 	}
-	if req.Op == "pin" {
-		if p.Persistent {
-			srv.mu.Lock()
-			if !srv.store.Enabled(p.ID) {
-				srv.mu.Unlock()
-				return errors.New("插件已停用")
-			}
-			task.pinID = p.ID
-			srv.mu.Unlock()
+	if (req.Op == "peer.open" || req.Op == "peer.attach") && !p.Peer {
+		return errors.New("该插件未声明对等通道")
+	}
+	if req.Op == "peer.open" {
+		return runStream(ctx, p, "", stream, peerRequest)
+	}
+	if req.Op == "peer.attach" {
+		return attachPeer(ctx, stream)
+	}
+	if req.Op == link.PageAssetOp {
+		if req.Workspace == nil || workspace == "" || *req.Workspace != workspace || req.PluginVersion == "" || req.HostCalls || req.Method != "" || req.Enabled || len(req.Activation) != 0 || string(req.Params) != "null" {
+			return errors.New("无效的页面资源请求")
 		}
+		ctx, stop := watchStream(ctx, stream, nil)
+		defer stop()
+		f, size, err := srv.store.OpenPageAsset(p.ID, req.Path)
+		if err != nil {
+			return errors.New("页面资源不可用")
+		}
+		defer f.Close()
+		if ctx.Err() != nil || !srv.store.Enabled(p.ID) {
+			return errors.New("页面资源请求已失效")
+		}
+		interrupt := context.AfterFunc(ctx, func() { stream.SetWriteDeadline(time.Now()) })
+		defer interrupt()
+		// Once the byte count is sent, signal an interrupted transfer by EOF.
+		// An additional error frame would be interpreted as file content.
+		result, _ := json.Marshal(size)
+		if link.Write(stream, link.Reply{Result: result}) == nil {
+			io.CopyN(stream, f, size)
+		}
+		return nil
+	}
+	if req.Op == "workspace.document" {
+		// Only the desktop requests a copy, after a native permission prompt.
+		// Never route this operation through a plugin RPC or a callback.
+		if req.Workspace == nil || workspace == "" || *req.Workspace != workspace || req.PluginVersion == "" || req.HostCalls || req.Method != "" || (len(req.Params) != 0 && string(req.Params) != "null") {
+			return errors.New("无效的工作区文档请求")
+		}
+		data, err := workdocument.Copy(workspace, req.Path)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil || !srv.store.Enabled(p.ID) {
+			return errors.New("文档请求已失效")
+		}
+		result, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		return link.Write(stream, link.Reply{Result: result})
+	}
+	if req.Op == "pin" {
 		if err := link.Write(stream, link.Reply{}); err != nil {
 			return err
 		}
@@ -380,7 +438,7 @@ func (srv *server) execute(ctx context.Context, stream net.Conn, req link.Reques
 }
 
 // After the acknowledgement both directions contain opaque bytes only.
-func runStream(parent context.Context, p store.Plugin, workspace string, stream net.Conn) error {
+func runStream(parent context.Context, p store.Plugin, workspace string, stream net.Conn, peerRequest string) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	log, err := os.OpenFile(p.LogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -391,7 +449,10 @@ func runStream(parent context.Context, p store.Plugin, workspace string, stream 
 	cmd := exec.CommandContext(ctx, p.Executable)
 	cmd.Dir = p.DataPath
 	cmd.Env = []string{}
-	if workspace != "" {
+	if peerRequest != "" {
+		cmd.Args = append(cmd.Args, "--apla-peer")
+		cmd.Env = []string{"APLA_PEER_REQUEST=" + peerRequest}
+	} else if workspace != "" {
 		cmd.Env = append(cmd.Env, "APLA_WORKSPACE="+workspace)
 	}
 	cmd.Stderr = log

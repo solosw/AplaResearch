@@ -22,10 +22,11 @@ type updateFields struct {
 // ACP permits the same tool call ID in different sessions. Only a declaration
 // on a known parent can make an independent session part of this conversation.
 type updateRouter struct {
-	root     string
-	children map[string]*childSession
-	tools    map[string]toolRoute
-	peers    map[string]*childSession
+	mediaCount, imageCount int
+	root                   string
+	children               map[string]*childSession
+	tools                  map[string]toolRoute
+	peers                  map[string]*childSession
 }
 
 type childSession struct {
@@ -104,6 +105,10 @@ func (r *updateRouter) route(msg acpMessage, session string, active bool, emit f
 				parent = peer.id
 			}
 		}
+		if u.SessionUpdate == "agent_message_chunk" {
+			r.routeContent(u.Content, parent, true, emit)
+			return
+		}
 		text := contentText(u.Content)
 		if text == "" {
 			return
@@ -119,9 +124,6 @@ func (r *updateRouter) route(msg acpMessage, session string, active bool, emit f
 			}
 			emit(event{Kind: "subagent", ID: parent, Detail: updateText(text, 12<<10)})
 			return
-		}
-		if u.SessionUpdate == "agent_message_chunk" {
-			emit(event{Kind: "text", Text: text})
 		}
 		if u.SessionUpdate == "agent_thought_chunk" {
 			emit(event{Kind: "thought", Text: text})
@@ -266,6 +268,10 @@ func (r *updateRouter) tool(sid, parent, metaName string, u sessionUpdate, emit 
 			t.plan(u, input, emit)
 		}
 	}
+	if t.agent {
+		parent = key
+	}
+	r.routeContent(u.Content, parent, false, emit)
 	if known || len(r.tools) < 4096 {
 		r.tools[key] = t
 	}

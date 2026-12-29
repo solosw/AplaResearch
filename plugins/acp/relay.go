@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"aplaresearch/internal/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
 )
 
 // The RPC process can be recycled. Only the document worker owns ACP pipes.
@@ -83,6 +83,11 @@ func relay(workspace, method string, p params) (any, error) {
 		}
 		if method != "chat.connect" && method != "chat.send" || p.After != 0 && !validThread(p.Thread) {
 			return nil, errors.New("会话已断开，请新建对话")
+		}
+		// Reject missing programs before spawning a session worker. The worker
+		// rechecks the saved profile at launch in case another window changed it.
+		if _, _, err := configuredAgent(p.Agent.Name); err != nil {
+			return nil, err
 		}
 		p.After = 0
 		if err = startChild(nil, "--session", p.Window); err != nil {

@@ -11,11 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"aplaresearch/internal/link"
+	"aplaresearch/internal/releases"
 	"aplaresearch/internal/store"
 	"aplaresearch/internal/testplugin"
 )
@@ -101,6 +103,7 @@ func TestArchiveLifecycle(t *testing.T) {
 		}
 	}
 	check(install, v1, "1")
+	reject(link.Request{Op: "dependency", ID: "demo", ArchiveVersion: "2"}, v2, "已安装")
 	marker := filepath.Join(other.Root, "Data", "demo", "user-file")
 	if err := os.WriteFile(marker, []byte("saved"), 0600); err != nil {
 		t.Fatal(err)
@@ -120,7 +123,10 @@ func TestArchiveLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	reject(update, v2, "运行")
-	enable(false)
+	// This synthetic pin is held by the test, not by a task a core can cancel.
+	if err := other.SetEnabled("demo", false); err != nil {
+		t.Fatal(err)
+	}
 	reject(update, v2, "运行")
 	reject(link.Request{Op: "install"}, v2, "运行")
 	release()
@@ -190,7 +196,7 @@ func TestArchiveDistribution(t *testing.T) {
 			t.Fatal(err)
 		}
 		var catalog struct {
-			Plugins []struct{ ID, Version, Asset, SHA256 string }
+			Plugins []releases.Plugin
 		}
 		if err := json.Unmarshal(data, &catalog); err != nil {
 			t.Fatal(err)
@@ -198,10 +204,23 @@ func TestArchiveDistribution(t *testing.T) {
 		if len(catalog.Plugins) == 0 {
 			t.Fatal("empty plugin catalog")
 		}
+		graph := map[string][]string{}
+		items := map[string]releases.Plugin{}
+		var roots []string
 		for _, item := range catalog.Plugins {
+			graph[item.ID] = item.Dependencies
+			items[item.ID] = item
+			roots = append(roots, item.ID)
+		}
+		order, err := link.DependencyOrder(roots, graph)
+		if err != nil || len(order) != len(roots) {
+			t.Fatalf("bad distribution: %v, %v", order, err)
+		}
+		storageHome(t)
+		client, _ := startStorageCore(t)
+		for i, id := range order {
+			item := items[id]
 			t.Run(item.ID, func(t *testing.T) {
-				storageHome(t)
-				client, _ := startStorageCore(t)
 				if item.Asset != item.ID+".zip" || filepath.Base(item.Asset) != item.Asset {
 					t.Fatalf("invalid release asset %q", item.Asset)
 				}
@@ -217,7 +236,9 @@ func TestArchiveDistribution(t *testing.T) {
 					t.Fatalf("catalog SHA-256 %q does not match ZIP %q", item.SHA256, got)
 				}
 				snap, err := client.UpdateArchive(t.Context(), link.Request{Op: "install", ID: item.ID, ArchiveVersion: item.Version}, filename)
-				if err != nil || snap.Warning != "" || len(snap.Plugins) != 1 || snap.Plugins[0].ID != item.ID || snap.Plugins[0].Version != item.Version || snap.Plugins[0].Enabled {
+				if err != nil || snap.Warning != "" || len(snap.Plugins) != i+1 || !slices.ContainsFunc(snap.Plugins, func(p link.Plugin) bool {
+					return p.ID == item.ID && p.Version == item.Version && !p.Enabled && slices.Equal(p.Dependencies, item.Dependencies)
+				}) {
 					t.Fatalf("release: %+v %v", snap, err)
 				}
 			})
@@ -238,6 +259,7 @@ func TestArchiveRejectedBeforeUpload(t *testing.T) {
 		{Version: link.Version, Op: link.ArchiveOp, Method: "update", ArchiveSize: 1},
 		{Version: link.Version, Op: link.ArchiveOp, Method: "sync", ID: "demo", ArchiveSize: 1},
 		{Version: link.Version, Op: link.ArchiveOp, Method: "sync", ArchiveVersion: "1", ArchiveSize: 1},
+		{Version: link.Version, Op: link.ArchiveOp, Method: "dependency", ID: "demo", ArchiveSize: 1},
 		{Version: link.Version - 1, Op: link.ArchiveOp, Method: "install", ArchiveSize: 1},
 	} {
 		if err := srv.dispatch(t.Context(), nil, req); err == nil {

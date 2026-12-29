@@ -20,15 +20,12 @@ import (
 const schema = `CREATE TABLE IF NOT EXISTS host_state (
  key TEXT PRIMARY KEY, value BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ssh_passwords (
+ account TEXT PRIMARY KEY, password TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS plugin_state (
  plugin_id TEXT NOT NULL, workspace TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL,
  PRIMARY KEY (plugin_id, workspace, key)
-);
-CREATE TABLE IF NOT EXISTS ssh_vault (
- id INTEGER PRIMARY KEY CHECK(id=1), header BLOB NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ssh_credentials (
- account TEXT PRIMARY KEY, ciphertext BLOB NOT NULL
 );`
 
 func checkFile(path string) (os.FileInfo, error) {
@@ -195,6 +192,41 @@ func Write(configDir, key string, value any) error {
 	defer db.Close()
 	_, err = db.Exec(`INSERT INTO host_state(key,value) VALUES(?,?)
  ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, data)
+	return err
+}
+
+// SSH passwords are plaintext desktop data, separate from preferences and plugin storage.
+func ReadSSHPassword(configDir, account string) ([]byte, error) {
+	db, err := open(context.Background(), configDir)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	var password []byte
+	err = db.QueryRow("SELECT password FROM ssh_passwords WHERE account = ?", account).Scan(&password)
+	return password, err
+}
+
+func SaveSSHPassword(configDir, account string, password []byte) error {
+	db, err := open(context.Background(), configDir)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec("INSERT INTO ssh_passwords(account, password) VALUES(?, ?)", account, string(password))
+	return err
+}
+
+func DeleteSSHPassword(configDir, account string) error {
+	db, err := open(context.Background(), configDir)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA secure_delete = ON"); err != nil {
+		return err
+	}
+	_, err = db.Exec("DELETE FROM ssh_passwords WHERE account = ?", account)
 	return err
 }
 

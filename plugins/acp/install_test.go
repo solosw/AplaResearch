@@ -6,13 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"aplaresearch/internal/pluginworker"
-	"aplaresearch/internal/rpc"
-	"aplaresearch/internal/store"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/rpc"
 )
 
 // The opt-in native smoke test creates one real AppKit window with a local
@@ -73,7 +73,7 @@ func TestNativeWindowWorker(t *testing.T) {
 	}
 }
 
-// Test a separately built package with the real installer and stripped RPC environment.
+// Exercise the packaged entry with the same stripped RPC environment as the host.
 func TestPackage(t *testing.T) {
 	if os.Getenv("ACP_TEST_PACKAGE") == "" {
 		t.Skip("build plugin package first")
@@ -84,30 +84,20 @@ func TestPackage(t *testing.T) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	s, err := store.Open()
+	dir := os.Getenv("ACP_TEST_PACKAGE")
+	if dir == "1" {
+		dir = "."
+	}
+	bin, err := filepath.Abs(filepath.Join(dir, "bin", runtime.GOOS+"-"+runtime.GOARCH, "acp"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := os.Getenv("ACP_TEST_PACKAGE")
-	if path == "1" {
-		path, err = os.Getwd()
-		if err != nil {
-			t.Fatal(err)
-		}
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
 	}
-	if err := s.Install(path); err != nil {
+	plugin := struct{ Executable, DataPath, LogPath string }{bin, filepath.Join(home, "data"), filepath.Join(home, "plugin.log")}
+	if err := os.Mkdir(plugin.DataPath, 0700); err != nil {
 		t.Fatal(err)
-	}
-	if err := s.SetEnabled("acp", true); err != nil {
-		t.Fatal(err)
-	}
-	plugin, release, err := s.Acquire("acp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	if plugin.Sidebar == nil || !plugin.Sidebar.Folders || len(plugin.Sidebar.Buttons) != 1 || plugin.Sidebar.Buttons[0].ID != "chat" {
-		t.Fatal(plugin.Sidebar)
 	}
 	workspace := filepath.Join(home, "work")
 	if err := os.Mkdir(workspace, 0700); err != nil {
@@ -124,7 +114,7 @@ func TestPackage(t *testing.T) {
 		Agents    []profile
 	}
 	call("chat.info", map[string]any{}, &info)
-	if info.Workspace != workspace || len(info.Agents) < 2 {
+	if info.Workspace != workspace || len(info.Agents) != 1 || !info.Agents[0].matches(defaultAgent) {
 		t.Fatal(info)
 	}
 	resident, err := rpc.Start(t.Context(), plugin.Executable, plugin.DataPath, plugin.LogPath, workspace, "desktop-A")

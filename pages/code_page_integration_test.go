@@ -65,8 +65,15 @@ func TestCodeLineCommands(t *testing.T) {
 
 func buildPluginArchive(t *testing.T, id string) string {
 	t.Helper()
+	root := filepath.Join("..", "plugins")
+	// Only host-only checkouts may omit the entire plugin source tree.
+	if _, err := os.Lstat(root); os.IsNotExist(err) {
+		t.Skipf("%s integration requires the plugins source tree", id)
+	} else if err != nil {
+		t.Fatal(err)
+	}
 	pkg := t.TempDir()
-	dir := filepath.Join("..", "plugins", id)
+	dir := filepath.Join(root, id)
 	manifest, err := os.ReadFile(filepath.Join(dir, "plugin.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -80,9 +87,10 @@ func buildPluginArchive(t *testing.T, id string) string {
 	}
 	entry := plugin.Entries[runtime.GOOS+"-"+runtime.GOARCH]
 	if entry == "" {
-		t.Skipf("%s plugin has no entry for this platform", id)
+		t.Fatalf("%s plugin has no entry for %s-%s", id, runtime.GOOS, runtime.GOARCH)
 	}
-	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(pkg, entry), dir)
+	build := exec.CommandContext(t.Context(), "go", "-C", dir, "build", "-buildvcs=false", "-o", filepath.Join(pkg, entry), ".")
+	build.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v: %s", id, err, out)
 	}
@@ -182,7 +190,7 @@ func TestFilesPluginEditor(t *testing.T) {
 	}
 	draw()
 	w := d.active
-	if len(d.tabs) != 1 || d.uiBars.tabs.count != 1 || d.tool != d.tabs[0] || !d.uiEntry(d.tool).pinnedFiles() {
+	if len(d.tabs) != 1 || d.uiBars.tabs.count != 1 || d.tool != d.tabs[0] || !d.uiEntry(d.tool).pinnedEditor() {
 		t.Fatalf("expected a single pinned editor, got %v, selected %q", d.tabs, d.tool)
 	}
 	var tab *uiEntry
@@ -380,7 +388,7 @@ func TestFilesPluginEditor(t *testing.T) {
 	draw()
 	d.endChange()
 	second := d.uiEntry(d.tool)
-	if !second.pinnedFiles() || second.page.editor == nil || second.page.editor == p {
+	if !second.pinnedEditor() || second.page.editor == nil || second.page.editor == p {
 		t.Fatal("second workspace did not open an independent file tree")
 	}
 	q := second.page.editor
@@ -594,7 +602,7 @@ func TestFilesPluginEditor(t *testing.T) {
 		if enabled {
 			await("restore Files after enabling", func() bool {
 				e := d.uiEntry(d.tool)
-				return e.pinnedFiles() && e.page.editor != nil && e.page.editor.tree.root != nil && !e.page.editor.busy
+				return e.pinnedEditor() && e.page.editor != nil && e.page.editor.tree.root != nil && !e.page.editor.busy
 			})
 			restored := d.uiEntry(d.tool).page.editor
 			if rows := restored.tree.rows(); len(rows) != 1 || rows[0].rel() != name || restored.active != nil {

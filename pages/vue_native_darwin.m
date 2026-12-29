@@ -40,11 +40,13 @@
         return;
     }
     if (!_web) {
-        WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
-        config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+        // Load WebKit on the AppKit thread only for a visible web panel.
+        NSBundle *kit = [NSBundle bundleWithPath:@"/System/Library/Frameworks/WebKit.framework"];
+        WKWebViewConfiguration *config = [[[kit classNamed:@"WKWebViewConfiguration"] alloc] init];
+        config.websiteDataStore = [[kit classNamed:@"WKWebsiteDataStore"] nonPersistentDataStore];
         config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
         config.allowsAirPlayForMediaPlayback = NO;
-        _web = [[WKWebView alloc] initWithFrame:frame configuration:config];
+        _web = [[[kit classNamed:@"WKWebView"] alloc] initWithFrame:frame configuration:config];
         [config release];
         _web.navigationDelegate = self;
         _web.UIDelegate = self;

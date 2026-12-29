@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/pluginworker"
 	"aplaresearch/internal/store"
 	"aplaresearch/internal/testplugin"
-	"aplaresearch/internal/workerlock"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/workerlock"
 )
 
 func TestPersistentCore(t *testing.T) {
@@ -92,14 +92,14 @@ func TestPersistentCore(t *testing.T) {
 	if err = c.Call(ctx, "demo", "probe", nil, nil); err == nil {
 		t.Fatal("started disabled plugin")
 	}
-	// Disable must retire the other RPC and its page pin even with the page open.
-	deadline := time.Now().Add(4 * time.Second)
-	for err = s.CheckUpdate("demo"); err != nil && time.Now().Before(deadline); err = s.CheckUpdate("demo") {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err != nil {
+	// Disable must retire the other RPC and its page pin before returning.
+	if err := s.CheckUpdate("demo"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := c.Update(ctx, link.Request{Op: "enable", ID: "demo", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	probe(second, a, "probe", 2)
 }
 
 func TestUpdateRetiresOnlyIdleLocalRPC(t *testing.T) {

@@ -3,8 +3,11 @@ package main
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -15,6 +18,27 @@ const (
 )
 
 var errCopyConflict = errors.New("复制过程中源文件或目录已变化，或包含链接，请刷新后重试")
+
+// Pick a same-directory copy name from the current directory, independent of
+// the editor's cached tree. The final rename still rejects concurrent conflicts.
+func copyName(dir *os.Root, name string, directory bool) (string, error) {
+	ext := path.Ext(name)
+	if directory || ext == name {
+		ext = ""
+	}
+	base := strings.TrimSuffix(name, ext)
+	for i := 1; ; i++ {
+		candidate := base + " copy" + ext
+		if i > 1 {
+			candidate = fmt.Sprintf("%s copy %d%s", base, i, ext)
+		}
+		if _, err := dir.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+}
 
 type copyBudget struct {
 	bytes    int64

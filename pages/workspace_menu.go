@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -100,24 +99,24 @@ func (d *Desktop) menuRow(w *workspaceSession, trigger *widget.Clickable, title 
 			return icon
 		}, func() { clicked = true })
 		cells := []layout.FlexChild{grow(content)}
-		if item != nil && item.chatRecord() {
-			_, stamp, _ := item.chatLabel()
+		if item != nil {
 			if active && item.menu != nil {
 				for i := range item.menu.actions {
 					a := &item.menu.actions[i]
-					if (a.id == "pin" || a.id == "unpin") && a.confirm == "" && a.input == nil {
-						icon := workspacePin
-						if a.id == "pin" {
-							icon = workspaceUnpin
-						}
-						button := d.navClickable(&item.menu.pin, d.itemActionTitle(*item, a), false, func(hot bool) W {
-							return inset(3, 3, glyph(icon, 14, d.listColors(false, hot).muted))
-						}, func() { d.runItemAction(w, *item, a, "") })
+					if a.inlineIcon != "" {
+						button := d.navClickable(&item.menu.inline, d.itemActionTitle(a), false, func(hot bool) W {
+							return inset(3, 3, glyph(itemGlyph(a.inlineIcon), 14, d.listColors(false, hot).muted))
+						}, func() { d.invokeItemAction(g, w, *item, a) })
 						cells = append(cells, fixed(button))
 						break
 					}
 				}
-			} else if !active && stamp != "" && g.Constraints.Max.X > g.Sp(134) {
+			} else if !active && item.UpdatedAt > 0 && g.Constraints.Max.X > g.Sp(134) {
+				updated := time.UnixMilli(item.UpdatedAt)
+				stamp := updated.Format("01/02")
+				if updated.Year() == g.Now.Year() && updated.YearDay() == g.Now.YearDay() {
+					stamp = updated.Format("15:04")
+				}
 				more = d.navClickable(trigger, d.tr("更多操作 ", "More actions for ")+title, false, func(bool) W { return inset(5, 1, d.label(stamp, 11, d.colors.Muted, false)) }, func() { clicked = true })
 			}
 		}
@@ -125,7 +124,7 @@ func (d *Desktop) menuRow(w *workspaceSession, trigger *widget.Clickable, title 
 		line := row(0, cells...)
 		if item != nil && item.Active {
 			line = box(d.color("list.activeSelectionBackground", d.colors.Selection), 5, line)
-			if item.chatRecord() {
+			if item.UpdatedAt > 0 {
 				selected := line
 				edge := d.color("list.focusOutline", d.color("focusBorder", d.colors.shade(0xe6b25b, d.colors.Accent)))
 				line = func(g C) D { return widget.Border{Width: 1, CornerRadius: 5, Color: edge}.Layout(g, selected) }
@@ -255,43 +254,32 @@ func (d *Desktop) copyWorkspacePath(g C, key, dir string) contextAction {
 	}}
 }
 
-func (item sidebarItem) chatRecord() bool {
-	return item.registered == nil && item.Folder != "" && item.Plugin == "acp" && item.ID != "" && item.ID != "new" && item.ID != "history"
+var itemIcons = map[string]*widget.Icon{
+	"add": workspaceAdd, "copy": workspaceCopy, "message": messageIcon,
+	"edit": workspaceEdit, "archive": workspaceArchive, "split": workspaceFork,
+	"trash": workspaceDelete, "bookmark": workspacePin, "bookmark-outline": workspaceUnpin,
 }
 
-func (m *itemMenu) rename() *itemAction {
-	if m != nil {
-		for i := range m.actions {
-			a := &m.actions[i]
-			if a.id == "rename" && a.input != nil {
-				return a
-			}
-		}
+func itemGlyph(name string) *widget.Icon {
+	if icon := itemIcons[name]; icon != nil {
+		return icon
 	}
-	return nil
+	return toolIcons["apla.plugins"]
 }
 
-// ACP includes the undecorated title in the rename action. Never strip a
-// user-entered date or pin prefix from that title.
-func (item sidebarItem) chatLabel() (title, stamp string, pinned bool) {
-	title = item.Title
-	if a := item.menu.rename(); a != nil {
-		title = *a.input
-		pinned = slices.ContainsFunc(item.menu.actions, func(a itemAction) bool { return a.id == "unpin" })
-		raw := item.Title
-		if pinned {
-			raw = strings.TrimPrefix(raw, "[置顶] ")
+func (d *Desktop) invokeItemAction(g C, w *workspaceSession, item sidebarItem, a *itemAction) {
+	switch {
+	case a.copyField != "":
+		text := d.sidebarItemTitle(item)
+		if a.copyField == "id" {
+			text = item.ID
 		}
-		if date, ok := strings.CutPrefix(raw, title+" · "); ok {
-			if _, err := time.Parse("01/02 15:04", date); err == nil {
-				stamp = date[:5]
-				if date[:5] == time.Now().Format("01/02") {
-					stamp = date[6:]
-				}
-			}
-		}
+		g.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(text))})
+	case a.input != nil || a.confirm != "":
+		d.startItemPrompt(g, w, item, a)
+	default:
+		d.runItemAction(w, item, a, "")
 	}
-	return
 }
 
 func (d *Desktop) startItemPrompt(g C, w *workspaceSession, item sidebarItem, a *itemAction) {
@@ -309,10 +297,6 @@ func (d *Desktop) startItemPrompt(g C, w *workspaceSession, item sidebarItem, a 
 	}
 	item.menu.prompt = p
 	m.item, m.form = item.menu, d.itemForm(w, item, p)
-}
-
-func (item sidebarItem) newChatAction() bool {
-	return item.registered == nil && item.Plugin == "acp" && item.ID == "new"
 }
 
 func localFolderCommand(dir string) (*exec.Cmd, error) {
@@ -342,9 +326,9 @@ func (d *Desktop) workspaceActions(g C, w *workspaceSession, key, dir string) []
 		children = d.folderItems(dir)
 	}
 	for _, item := range children {
-		if item.newChatAction() && !item.Disabled {
+		if item.workspaceMenu && !item.Disabled {
 			actions = append(actions, contextAction{
-				id: "layout:new-chat:" + key, title: d.sidebarItemTitle(item), icon: workspaceAdd,
+				id: "layout:workspace-item:" + item.Plugin + ":" + item.ID + ":" + key, title: d.sidebarItemTitle(item), icon: itemGlyph(item.Icon),
 				pluginIcon: d.pluginIcon(w, item.Plugin),
 				run: func() {
 					d.tree.expanded[key] = true
@@ -355,7 +339,6 @@ func (d *Desktop) workspaceActions(g C, w *workspaceSession, key, dir string) []
 					}
 				},
 			})
-			break
 		}
 	}
 	if w != nil {
@@ -443,7 +426,7 @@ func (d *Desktop) itemRows(rows []W, w *workspaceSession, item sidebarItem, cont
 	title := d.sidebarItemTitle(item)
 	wrapped := d.menuRow(w, more, title, &item, content, func(g C) []contextAction {
 		var items []contextAction
-		if !item.chatRecord() && (item.registered == nil || item.registered.method != "") {
+		if !item.customMenu && (item.registered == nil || item.registered.method != "") {
 			items = append(items, contextAction{id: "layout:menu-open-item", title: d.tr("打开", "Open"), icon: folderIcon, run: func() {
 				if item.registered != nil {
 					d.activateFolderEntry(w, item.registered)
@@ -454,62 +437,23 @@ func (d *Desktop) itemRows(rows []W, w *workspaceSession, item sidebarItem, cont
 				}
 			}})
 		}
-		text := title
-		copyTitle := d.tr("复制名称", "Copy Name")
-		if item.chatRecord() {
-			copyTitle = d.tr("复制标题", "Copy Title")
-			text, _, _ = item.chatLabel()
-			items = append(items, contextAction{id: "layout:menu-copy-session", title: d.tr("复制会话 ID", "Copy Session ID"), icon: workspaceCopy, run: func() {
-				g.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(item.ID))})
+		if !item.customMenu {
+			items = append(items, contextAction{id: "layout:menu-copy-title", title: d.tr("复制名称", "Copy Name"), icon: workspaceCopy, run: func() {
+				g.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(title))})
 			}})
 		}
-		items = append(items, contextAction{id: "layout:menu-copy-title", title: copyTitle, icon: workspaceCopy, run: func() {
-			g.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(text))})
-		}})
 		if item.menu == nil {
 			return items
 		}
-		if !item.chatRecord() {
+		if len(items) != 0 {
 			items = append(items, contextAction{})
 		}
 		for i := range item.menu.actions {
 			a := &item.menu.actions[i]
-			icon := toolIcons["apla.plugins"]
-			switch a.id {
-			case "pin":
-				icon = workspacePin
-			case "unpin":
-				icon = workspaceUnpin
-			case "archive":
-				icon = workspaceArchive
-			case "fork":
-				icon = workspaceFork
-			case "delete":
-				icon = workspaceDelete
-			case "edit", "rename":
-				icon = workspaceEdit
-			}
-			items = append(items, contextAction{id: "layout:item-action:" + a.id, title: d.itemActionTitle(item, a), icon: icon, danger: a.id == "delete", run: func() {
-				if a.input == nil && a.confirm == "" {
-					d.runItemAction(w, item, a, "")
-					return
-				}
-				d.startItemPrompt(g, w, item, a)
-			}})
-		}
-		if item.chatRecord() {
-			rank := func(id string) int {
-				switch id {
-				case "layout:item-action:rename":
-					return 0
-				case "layout:menu-copy-session", "layout:menu-copy-title":
-					return 2
-				case "layout:item-action:delete":
-					return 3
-				}
-				return 1
-			}
-			slices.SortStableFunc(items, func(a, b contextAction) int { return rank(a.id) - rank(b.id) })
+			items = append(items, contextAction{
+				id: "layout:item-action:" + a.id, title: d.itemActionTitle(a), icon: itemGlyph(a.icon), danger: a.danger,
+				run: func() { d.invokeItemAction(g, w, item, a) },
+			})
 		}
 		return items
 	})

@@ -228,18 +228,32 @@ func TestWorkspacePopup(t *testing.T) {
 	d := newDesktop(t.Context(), func() {})
 	defer d.Close()
 	client, server := sidebarClient(t)
-	d.attach("本机", client, &link.Snapshot{Workspace: "/two", OpenWorkspaces: []string{"/one", "/two"}, Plugins: []link.Plugin{{ID: "acp", Enabled: true, Protocol: "jsonrpc"}}, Sidebars: []link.Sidebar{{Plugin: "acp", Folders: true}}})
+	d.attach("本机", client, &link.Snapshot{Workspace: "/two", OpenWorkspaces: []string{"/one", "/two"}, Plugins: []link.Plugin{{ID: "demo", Enabled: true, Protocol: "jsonrpc"}}, Sidebars: []link.Sidebar{{Plugin: "demo", Folders: true}}})
 	w, active := d.sessionFor(client, "/one"), d.active
-	d.events.folders[active.path] = map[string][]sidebarItem{"acp": {}}
-	items := []sidebarItem{{Plugin: "acp", ID: "new", Title: "新建对话", Folder: w.path}, {Plugin: "acp", ID: "history", Title: "查看更多对话…", Folder: w.path}}
-	for i := 0; i < 20; i++ {
-		items = append(items, sidebarItem{Plugin: "acp", ID: fmt.Sprint(i), Title: fmt.Sprint("会话 ", i), Folder: w.path})
-	}
+	d.events.folders[active.path] = map[string][]sidebarItem{"demo": {}}
+	rows := []sidebarListItem{{ID: "create", Title: "新建对话", TitleEn: "Create", Placement: "workspaceMenu", Icon: "add"}, {ID: "more", Title: "查看更多对话…"}}
 	name := "[置顶] 测试 · 12/13 14:15"
+	const copies = `{"id":"identifier","title":"复制会话 ID","copy":"id","icon":"copy"},{"id":"name","title":"复制标题","copy":"title","icon":"copy"}`
+	for i := 0; i < 20; i++ {
+		rows = append(rows, sidebarListItem{ID: fmt.Sprint(i), Title: fmt.Sprint("会话 ", i), Menu: "custom", Actions: json.RawMessage("[" + copies + "]")})
+	}
+	rows[2] = sidebarListItem{ID: "0", Title: name, Pinned: true, UpdatedAt: time.Now().UnixMilli(), Menu: "custom", DoubleClick: "modify", Actions: json.RawMessage(`[
+		{"id":"modify","title":"重命名","titleEn":"Modify","input":"[置顶] 测试 · 12/13 14:15"},
+		{"id":"clear","title":"取消置顶","inlineIcon":"bookmark"},` + copies + `,
+		{"id":"remove","title":"删除","confirm":"确认删除？","confirmEn":"Remove?","style":"danger"}]`)}
+	w.events.folders[w.path] = map[string][]sidebarItem{}
+	w.events.replies <- sidebarReply{plugin: "demo", source: w.events.sources["demo"].ctx, folder: w.path, items: rows}
+	d.drainSidebar(&w.events)
+	items := d.sessionItems(w)
 	chat := &items[2]
-	chat.Title = "[置顶] " + name + " · 11/18 16:12"
-	chat.menu = &itemMenu{actions: []itemAction{{id: "unpin", title: "取消置顶"}, {id: "rename", title: "重命名", input: &name}, {id: "delete", title: "删除", confirm: "确认删除？"}}}
-	w.events.folders[w.path] = map[string][]sidebarItem{"acp": items}
+	if !chat.Pinned || chat.Title != name || chat.doubleClick == nil || !chat.menu.actions[4].danger {
+		t.Fatal("lost structured item metadata", chat)
+	}
+	d.prefs.Language = "en"
+	if d.sidebarItemTitle(items[0]) != "Create" || d.itemActionTitle(chat.doubleClick) != "Modify" {
+		t.Fatal("missing plugin translation")
+	}
+	d.prefs.Language = ""
 	k := folderKey(w.endpoint, w.path)
 	d.tree.expanded = map[string]bool{k: true}
 	var router input.Router
@@ -314,7 +328,7 @@ func TestWorkspacePopup(t *testing.T) {
 		t.Fatal("history command exposed a session ID")
 	}
 	press(key.NameEscape)
-	button := d.buttons["layout:child:\"acp\":\"0\":"+k]
+	button := d.buttons["layout:child:\"demo\":\"0\":"+k]
 	button.Click()
 	button.Click()
 	frame()
@@ -352,7 +366,7 @@ func TestWorkspacePopup(t *testing.T) {
 	}
 	for i := range 12 {
 		params := fmt.Sprintf(`{"id":"run%d","title":"执行%d","method":"run"}`, i, i)
-		if _, err := d.handleFolder(w, "acp", "apla.workspace.registerAction", json.RawMessage(params)); err != nil {
+		if _, err := d.handleFolder(w, "demo", "apla.workspace.registerAction", json.RawMessage(params)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -363,7 +377,7 @@ func TestWorkspacePopup(t *testing.T) {
 	}
 	press(key.NameDownArrow)
 	press(key.NameReturn)
-	if d.active != w || d.events.active.ID != "new" || d.events.active.Folder != w.path || d.tree.menu.trigger != nil {
+	if d.active != w || d.events.active.ID != "create" || d.events.active.Folder != w.path || d.tree.menu.trigger != nil {
 		t.Fatalf("new chat reached wrong workspace: %+v", d.events.active)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -383,7 +397,7 @@ func TestWorkspacePopup(t *testing.T) {
 			continue
 		}
 		var params map[string]string
-		if req.Workspace == nil || *req.Workspace != w.path || req.ID != "acp" || req.Method != "sidebar.activate" || json.Unmarshal(req.Params, &params) != nil || !maps.Equal(params, map[string]string{"id": "new", "folder": w.path, "kind": "item"}) {
+		if req.Workspace == nil || *req.Workspace != w.path || req.ID != "demo" || req.Method != "sidebar.activate" || json.Unmarshal(req.Params, &params) != nil || !maps.Equal(params, map[string]string{"id": "create", "folder": w.path, "kind": "item"}) {
 			t.Fatalf("misrouted chat %+v", req)
 		}
 		break
@@ -410,6 +424,13 @@ func TestFolderItemActionValidation(t *testing.T) {
 		`[{"id":"x","title":"x","confirm":" "}]`,
 		`[{"id":"x","title":"x","confirm":"sure","confirm":null}]`,
 		`[{"id":"x","title":"x","confirm":false}]`,
+		`[{"id":"x","title":"x","confirmEn":"missing original"}]`,
+		`[{"id":"x","title":"x","copy":"other"}]`,
+		`[{"id":"x","title":"x","copy":""}]`,
+		`[{"id":"x","title":"x","copy":"id","confirm":"sure?"}]`,
+		`[{"id":"x","title":"x","input":"value","inlineIcon":"edit"}]`,
+		`[{"id":"x","title":"x","inlineIcon":"add"},{"id":"y","title":"y","inlineIcon":"delete"}]`,
+		`[{"id":"x","title":"x","titleEn":"A"},{"id":"y","title":"A"}]`,
 		"[" + action + `,{"id":"delete","title":"置顶"}]`,
 		"[" + action + `,{"id":"pin","title":" 删除 "}]`,
 	} {

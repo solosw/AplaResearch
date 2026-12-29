@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"aplaresearch/internal/link"
+	"github.com/solosw/AplaResearch/sdk"
 )
 
 const (
@@ -34,7 +35,7 @@ func (s *Store) PutArchive(ctx context.Context, req link.Request, src io.ReaderA
 	if err != nil {
 		return err
 	}
-	change := packageChange{update: req.Method == "update", sync: req.Method == "sync", enable: req.Enabled}
+	change := packageChange{dependency: req.Method == "dependency", update: req.Method == "update", sync: req.Method == "sync", enable: req.Enabled}
 	return s.stagePackage(ctx, base, change, lock, func(next string) (Plugin, error) {
 		if err := extractArchive(ctx, src, req.ArchiveSize, next); err != nil {
 			return Plugin{}, fmt.Errorf("解压插件 ZIP 失败: %w", err)
@@ -83,7 +84,7 @@ func archivePrefix(files []*zip.File) (string, error) {
 			return "", fmt.Errorf("无效的 ZIP 路径 %q", name)
 		}
 		for part := range strings.SplitSeq(name, "/") {
-			if !validWindowsName(part) {
+			if !sdk.ValidWindowsName(part) {
 				return "", fmt.Errorf("无效的 ZIP 文件名 %q", part)
 			}
 		}
@@ -151,10 +152,15 @@ func PreviewArchive(ctx context.Context, data []byte, target string) (link.Plugi
 	}
 	var m struct {
 		ID, Name, Version, Protocol    string
+		Dependencies                   json.RawMessage
 		Entry, Platform, Entries, Icon json.RawMessage
 	}
 	if len(raw) > maxManifestSize || json.Unmarshal(raw, &m) != nil || !externalID(m.ID) || strings.TrimSpace(m.Name) == "" || packageVersion(m.Version) == "" {
 		return link.Plugin{}, errors.New("plugin.json 缺少有效的插件 ID、名称或版本")
+	}
+	deps, err := link.ParseDependencies(m.ID, m.Dependencies)
+	if err != nil {
+		return link.Plugin{}, err
 	}
 	switch m.Protocol {
 	case "theme":
@@ -171,7 +177,7 @@ func PreviewArchive(ctx context.Context, data []byte, target string) (link.Plugi
 	default:
 		return link.Plugin{}, fmt.Errorf("不支持的协议 %q", m.Protocol)
 	}
-	p := link.Plugin{ID: m.ID, Name: m.Name, Version: m.Version, Protocol: m.Protocol}
+	p := link.Plugin{ID: m.ID, Name: m.Name, Version: m.Version, Protocol: m.Protocol, Dependencies: deps}
 	if m.Icon != nil {
 		var name string
 		if json.Unmarshal(m.Icon, &name) != nil || !fs.ValidPath(name) || !strings.EqualFold(path.Ext(name), ".png") {

@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/vuepage"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 // Owned by a single desktop window. Never persist a browser URL, session
@@ -116,7 +116,7 @@ func (d *Desktop) restoreOffline(e *desktopEndpoint) {
 			p.close()
 			continue
 		}
-		if current := (*w.uiSources.Load())[p.owner]; current == nil || *current != *old {
+		if current := (*w.uiSources.Load())[p.owner]; current == nil || !current.Equal(*old) {
 			p.close()
 			continue
 		}

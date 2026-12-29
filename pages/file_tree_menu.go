@@ -1,7 +1,6 @@
 package pages
 
 import (
-	"fmt"
 	"io"
 	"path"
 	"slices"
@@ -82,14 +81,7 @@ func (t *fileTree) actions(g C, d *Desktop, p *codePage) []contextAction {
 	separator()
 	if n != t.root {
 		add("cut", d.tr("剪切", "Cut"), func() { t.clipboard, t.cut = n, true })
-		add("copy", d.tr("复制", "Copy"), func() {
-			if p.page != nil && p.page.owner == "files" && installedPlugin(d.plugins, "files").Version == "1.0.0" {
-				p.message = d.tr("复制需要文件插件 1.1.0 或以上，请在插件管理中更新。", "Update Files to 1.1.0 or later to copy files.")
-				t.clipboard = nil
-				return
-			}
-			t.clipboard, t.cut = n, false
-		})
+		add("copy", d.tr("复制", "Copy"), func() { t.clipboard, t.cut = n, false })
 	}
 	if n.Dir {
 		var paste func()
@@ -136,30 +128,17 @@ func (t *fileTree) paste(p *codePage, dir *fileNode) {
 	if !p.canChange(from) {
 		return
 	}
-	method, name := "files.copy", src.Name
-	if t.cut {
-		method = "files.rename"
-	} else if src.parent == dir {
-		ext := ""
-		if !src.Dir && path.Ext(name) != name {
-			ext = path.Ext(name)
+	destination, cut := dir.rel(), t.cut
+	var result struct{ Path string }
+	p.request("paste", map[string]any{"path": from, "destination": destination, "cut": cut}, &result, func() {
+		name := path.Base(result.Path)
+		if !treePath(result.Path) || result.Path != path.Join(destination, name) || result.Path == from {
+			p.message = p.d.tr("编辑器提供者返回了无效的粘贴路径", "Invalid paste path from editor provider")
+			return
 		}
-		base := strings.TrimSuffix(name, ext)
-		for i := 1; ; i++ {
-			name = base + " copy" + ext
-			if i > 1 {
-				name = fmt.Sprintf("%s copy %d%s", base, i, ext)
-			}
-			if !slices.ContainsFunc(dir.children, func(c *fileNode) bool { return strings.EqualFold(c.Name, name) }) {
-				break
-			}
-		}
-	}
-	to := path.Join(dir.rel(), name)
-	var result struct{ OK bool }
-	p.request(method, map[string]string{"path": from, "to": to}, &result, func() {
-		if method == "files.rename" {
-			p.renamed(from, to)
+		if cut {
+			p.renamed(from, result.Path)
+			src.Name = name
 			src.parent.children = slices.DeleteFunc(src.parent.children, func(c *fileNode) bool { return c == src })
 			src.parent = dir
 			dir.children = append(dir.children, src)

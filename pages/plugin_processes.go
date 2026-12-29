@@ -29,7 +29,7 @@ type processResult struct {
 
 func (v *processView) current(d *Desktop) bool {
 	return !d.disconnected && d.active == v.workspace && d.client == v.workspace.client &&
-		v.bound.Err() == nil && d.focusVersion == v.focus && d.packageSerial == v.serial && d.current() == v.plugin &&
+		v.bound.Err() == nil && d.focusVersion == v.focus && d.packageSerial == v.serial && d.current().Equal(v.plugin) &&
 		(!v.plugin.Enabled || v.workspace.currentUISource(v.bound, v.plugin.ID))
 }
 
@@ -112,10 +112,8 @@ func (v *processView) processRow(d *Desktop, info link.ProcessInfo, ready bool) 
 		kind = d.tr("轮询", "Polling")
 	case "window":
 		kind = d.tr("独立窗口", "Window")
-	case "terminal":
-		kind = d.tr("终端", "Terminal")
-	case "acp":
-		kind = d.tr("ACP 对话", "ACP chat")
+	case v.plugin.ID:
+		kind, _ = d.pluginCopy(v.plugin)
 	}
 	state := info.State
 	switch state {
@@ -138,7 +136,7 @@ func (v *processView) processRow(d *Desktop, info link.ProcessInfo, ready bool) 
 	}
 	title := d.label(titleText, 13, d.colors.Text, true)
 	canStop := info.CanStop && info.ID != "" && info.ExitedAt.IsZero() && info.Plugin == v.plugin.ID &&
-		(info.Kind == "window" || info.Kind == "terminal" || info.Kind == "acp") && (info.State == "running" || info.State == "busy")
+		(info.State == "running" || info.State == "busy")
 	confirm := canStop && v.confirm == info.ID
 	if canStop && !confirm {
 		stop := d.action("plugin.process.stop:"+info.ID, d.tr("停止", "Stop"), false, ready, func() {

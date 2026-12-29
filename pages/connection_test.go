@@ -73,7 +73,6 @@ func TestConnectionSwitchAndDisconnect(t *testing.T) {
 	connectionHome(t)
 	d := newDesktop(t.Context(), func() {})
 	defer d.Close()
-	d.passwords.store = &sshVault{}
 	d.prefs.Servers = []sshProfile{{Target: "alice@lab", Fingerprint: "saved"}, {Target: "bob@offline"}}
 	const lab = sshPrefix + "alice@lab"
 	const other = sshPrefix + "alice@other:2200"
@@ -143,7 +142,6 @@ func TestConnectionRecheckBeforeReconnect(t *testing.T) {
 	d := newDesktop(t.Context(), func() {})
 	d.sshCoreDir = fixtureCoreDir(t)
 	defer d.Close()
-	d.passwords.store = &sshVault{}
 	d.prefs.Servers = []sshProfile{p}
 	d.attach("本机", desktopCore(t), &link.Snapshot{})
 	local := d.active
@@ -224,7 +222,7 @@ func TestConnectionProfiles(t *testing.T) {
 	if !d.savePrefs() {
 		t.Fatal("cannot save fixture fingerprint")
 	}
-	click("0.connect")
+	d.openSSH(0)
 	click("")
 	if s.secret.Mask == 0 || s.secret.InputHint != key.HintPassword {
 		t.Fatal("passphrase field not masked")
@@ -442,7 +440,6 @@ func TestConnectionHandshake(t *testing.T) {
 	t.Setenv("PATH", home)
 	d := newDesktop(t.Context(), func() {})
 	d.sshCoreDir = fixtureCoreDir(t)
-	d.passwords.store = &sshVault{}
 	defer d.Close()
 	p := connectionServer(t, func(n int) string {
 		if n > 1 {
@@ -458,11 +455,10 @@ func TestConnectionHandshake(t *testing.T) {
 		t.Fatal("cannot save loopback profile")
 	}
 	d.connect(p.address())
-	if d.busy || d.ssh.mode != "retry" {
-		t.Fatal("target connected without consent")
+	if !d.connecting || d.ssh.mode != "dial" {
+		t.Fatal("explicit target did not request its fingerprint")
 	}
 	click := connectionUI(t, d, new(input.Router))
-	click("confirm")
 	completeOperation(t, d)
 	if d.ssh.mode != "verify" || d.ssh.fingerprint != fp || d.prefs.Servers[0].Fingerprint != "" || d.connectionError != "" || d.unread() != 0 {
 		t.Fatal("missing first-contact confirmation or spurious failure", d.connectionError)
@@ -488,7 +484,7 @@ func TestConnectionHandshake(t *testing.T) {
 	checkRemote := func() {
 		t.Helper()
 		snap := d.connectionFor(old).snapshot
-		if snap.Platform != "linux-amd64" || len(d.plugins) != 2 || d.current() != (link.Plugin{
+		if snap.Platform != "linux-amd64" || len(d.plugins) != 2 || !d.current().Equal(link.Plugin{
 			ID: "tools", Name: "远端工具", Description: "远端描述", Protocol: "jsonrpc", Executable: "bin/tools", Version: "2.1.0", Enabled: true,
 		}) || d.plugins[1].ID != "paused" || d.plugins[1].Enabled {
 			t.Fatalf("wrong remote plugin snapshot: %+v", snap)
@@ -499,14 +495,12 @@ func TestConnectionHandshake(t *testing.T) {
 	}
 	checkRemote()
 	click("0.connect")
-	d.ssh.secret.Insert(secret)
-	click("confirm")
 	if d.sshProgress == nil || d.sshProgress == firstProgress {
 		t.Fatal("reconnect did not isolate pending progress")
 	}
 	completeOperation(t, d)
-	if d.sshProgress != nil {
-		t.Fatal("failed reconnect retained pending progress")
+	if d.sshProgress != nil || d.ssh.mode != "retry" || len(d.sshLogins) != 1 {
+		t.Fatal("core initialization failure should keep the verified login for manual retry")
 	}
 	if !strings.Contains(d.connectionError, "fixture refused handshake") || d.ssh.secret.Text() != "" || d.client != old || d.disconnected || d.root != "/fixture/AplaResearch" {
 		t.Fatal("failed switch lost session or kept password")
@@ -518,7 +512,7 @@ func TestConnectionHandshake(t *testing.T) {
 	d.ssh.mode = "dial"
 	d.complete(response{connecting: true, err: &transport.HostKeyError{Fingerprint: "SHA256:new", Changed: true}})
 	click("")
-	if d.ssh.mode != "blocked" || d.prefs.Servers[0].Fingerprint != fp {
+	if d.ssh.mode != "blocked" || d.prefs.Servers[0].Fingerprint != fp || len(d.sshLogins) != 0 {
 		t.Fatal("changed host key accepted")
 	}
 	saved := newDesktop(t.Context(), func() {})
@@ -529,13 +523,37 @@ func TestConnectionHandshake(t *testing.T) {
 }
 
 func TestConnectionSyncProgress(t *testing.T) {
-	p := connectionServer(t, func(int) string { return "" })
-	d, passwords, _ := passwordDesktop(t, p)
+	started, proceed := make(chan struct{}), make(chan struct{})
+	p := connectionServerWithCore(t, func(int) string { return "" }, func(ch ssh.Channel, failure string) {
+		close(started)
+		select {
+		case <-proceed:
+			serveFixtureCore(ch, failure)
+		case <-t.Context().Done():
+			ch.Close()
+		}
+	})
+	d, click := passwordDesktop(t, p)
 	local := desktopCore(t)
 	plugin := link.Plugin{ID: "tools", Name: "本机工具", Version: "1.0.0", Protocol: "jsonrpc"}
 	d.attach("本机", local, &link.Snapshot{Plugins: []link.Plugin{plugin}, OpenWorkspaces: []string{}})
 	d.starting = false
-	proceed := pausePasswordWrite(t, d, passwords, fixturePassword)
+	click("0.connect")
+	d.ssh.secret.Insert(fixturePassword)
+	click("confirm")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out opening the fixture core")
+	}
+	deadline := time.After(5 * time.Second)
+	for d.progress != "正在同步远端插件信息…" {
+		select {
+		case d.progress = <-d.sshProgress:
+		case <-deadline:
+			t.Fatal("no SSH sync progress")
+		}
+	}
 	var router input.Router
 	var ops op.Ops
 	d.Layout(C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(1200, 800))})
@@ -547,7 +565,7 @@ func TestConnectionSyncProgress(t *testing.T) {
 	if d.progress != "正在同步远端插件信息…" || !strings.Contains(labels.String(), d.progress) || !strings.Contains(labels.String(), "自动部署") || strings.Contains(labels.String(), "PATH") {
 		t.Fatalf("missing SSH progress or deployment guidance: %s", labels.String())
 	}
-	if d.client != local || d.current() != plugin || len(d.events.buttons) != 0 {
+	if d.client != local || !d.current().Equal(plugin) || len(d.events.buttons) != 0 {
 		t.Fatal("candidate replaced local plugin data before handoff")
 	}
 	close(proceed)
@@ -558,7 +576,7 @@ func TestConnectionSyncProgress(t *testing.T) {
 	if len(d.notices.history) == 0 || !strings.Contains(d.notices.history[len(d.notices.history)-1].message, "已同步 2 个远端插件") {
 		t.Fatal("missing remote plugin synchronization notice")
 	}
-	if !d.activateEndpoint("本机") || d.current() != plugin || len(d.events.buttons) != 0 {
+	if !d.activateEndpoint("本机") || !d.current().Equal(plugin) || len(d.events.buttons) != 0 {
 		t.Fatal("remote synchronization changed local plugins")
 	}
 	if !d.activateEndpoint(sshPrefix+p.address()) || d.current().Version != "2.1.0" || len(d.events.buttons) != 1 {

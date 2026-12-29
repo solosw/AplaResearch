@@ -48,6 +48,7 @@ type uiEntry struct {
 	closed, selected  bool
 	background        bool // Hidden from the tab strip, with the page and its worker still mounted.
 	page              *pluginPage
+	titleEn           string
 	settingsLanguage  string
 	form              settingForm
 	list              widget.List
@@ -61,14 +62,18 @@ func (e *uiEntry) label() string {
 	return e.Title
 }
 
-func (e *uiEntry) pinnedFiles() bool {
-	return e != nil && e.owner == "files" && e.ID == "files" && e.page != nil && e.page.registration.Kind == "editor"
+func (e *uiEntry) pinnedEditor() bool {
+	if e == nil || e.ID != e.owner || e.page == nil || e.page.registration.Kind != "editor" {
+		return false
+	}
+	sources := e.page.session.uiSources.Load()
+	return sources != nil && (*sources)[e.owner] != nil && (*sources)[e.owner].Editor
 }
 
 func (e *uiEntry) canBackground() bool {
-	return (e.owner == "acp" || e.owner == "terminal") && e.scope != "" &&
+	return e.scope != "" && e.page != nil && e.page.registration.Background &&
 		(e.region == UITab || e.region == UIRight || e.region == UIBottom) &&
-		e.page != nil && !e.page.closing && e.page.server != nil && e.page.server.KeepingAlive()
+		!e.page.closing && e.page.server != nil && e.page.server.KeepingAlive()
 }
 
 func (e *uiEntry) prefKey() string { return e.scope + e.key }
@@ -152,7 +157,7 @@ func (d *Desktop) registerUI(w *workspaceSession, owner string, region UIRegion,
 	entries := d.registry(w)
 	key := uiKey(w, owner, item.ID)
 	old := findUI(*entries, key)
-	if old != nil && old.region != region {
+	if (old != nil && old.region != region) || (w != nil && region != UITab && findUI(d.eventsFor(w).tabs, key) != nil) {
 		return errors.New("该标识已用于其他界面区域")
 	}
 	if item.OnDrag != nil && dragRegion(region) == "" {
@@ -184,8 +189,8 @@ func (d *Desktop) registerUI(w *workspaceSession, owner string, region UIRegion,
 		}
 	case UISettings:
 		if page != nil {
-			if page.Kind != "" && page.Kind != "vue" || item.Draw != nil || item.Fields != nil || item.Text != "" {
-				return errors.New("设置页面只能使用 Vue 模块")
+			if page.Kind != "" && page.Kind != "vue" && page.Kind != "html" || item.Draw != nil || item.Fields != nil || item.Text != "" {
+				return errors.New("设置页面只能使用 Vue 模块或 HTML")
 			}
 			break
 		}
@@ -254,7 +259,7 @@ func (d *Desktop) registerUI(w *workspaceSession, owner string, region UIRegion,
 	}
 	if w == nil || w == d.active {
 		if region == UITab && old == nil {
-			if e.pinnedFiles() {
+			if e.pinnedEditor() {
 				d.tabs = slices.Insert(d.tabs, 0, key)
 			} else {
 				d.tabs = append(d.tabs, key)
@@ -281,8 +286,22 @@ func (d *Desktop) OpenUI(owner, id string) error {
 }
 
 func (d *Desktop) activateUI(e *uiEntry) {
-	if e != nil && d.active != nil && e == d.active.terminal.tab {
-		d.selectTerminal()
+	if e != nil && d.active != nil {
+		if group := d.active.groups[e.owner]; group != nil && e == group.tab {
+			if selected := d.selectedGroupPage(group); selected != nil {
+				d.openUI(selected)
+			} else {
+				d.newGroupPage(group)
+			}
+			return
+		}
+	}
+	if e != nil && findUI(d.events.tabs, e.key) == e {
+		if open := d.uiEntry(e.key); open != nil && open.region == UITab {
+			d.openUI(open)
+		} else if source := d.events.sources[e.owner]; source != nil && d.active != nil {
+			d.runSidebar(sidebarItem{Plugin: e.owner, ID: e.ID, Title: e.Title}, source.ctx, "sidebar.activate", "button", d.active.path)
+		}
 		return
 	}
 	if d.uiEntry(e.key) != e {
@@ -317,8 +336,11 @@ func (d *Desktop) openUI(e *uiEntry) {
 	case UISettings:
 		d.show(e.key)
 	case UITab:
-		if e.shellTab() {
-			d.active.terminal.selected = e.key
+		if old := d.groupFor(d.uiEntry(d.tool)); old != nil {
+			old.menu.close()
+		}
+		if group := d.groupFor(e); group != nil {
+			group.selected = e.key
 		}
 		d.clearPicker()
 		if !slices.Contains(d.tabs, e.key) {
@@ -355,7 +377,7 @@ func (d *Desktop) CloseUI(owner, id string) {
 }
 
 func (d *Desktop) closeUI(e *uiEntry) {
-	if d.uiEntry(e.key) != e || e.pinnedFiles() {
+	if d.uiEntry(e.key) != e || e.pinnedEditor() {
 		return
 	}
 	if e.page != nil && e.page.editor != nil && e.page.editor.preventClose() {
@@ -424,10 +446,13 @@ func (d *Desktop) hideUI(e *uiEntry, background bool) {
 				if len(d.tabs) > 0 {
 					d.tool = d.tabs[min(i, len(d.tabs)-1)]
 				}
-				if e.shellTab() {
-					d.active.terminal.selected = d.tool
-					if next := d.selectedShell(); next != nil {
-						d.tool, d.active.terminal.selected = next.key, next.key
+				if group := d.groupFor(e); group != nil {
+					group.menu.close()
+					group.selected = d.tool
+					if next := d.selectedGroupPage(group); next != nil {
+						d.tool, group.selected = next.key, next.key
+					} else {
+						group.selected = ""
 					}
 				}
 			}
@@ -512,7 +537,7 @@ func (d *Desktop) syncSessionUI(w *workspaceSession, s *link.Snapshot, changed b
 	next := make(uiSources)
 	for _, p := range s.Plugins {
 		if p.Enabled && p.Protocol == "jsonrpc" {
-			if old := previous[p.ID]; !changed && old != nil && *old == p {
+			if old := previous[p.ID]; !changed && old != nil && old.Equal(p) {
 				next[p.ID] = old
 			} else {
 				next[p.ID] = &p
@@ -523,19 +548,29 @@ func (d *Desktop) syncSessionUI(w *workspaceSession, s *link.Snapshot, changed b
 		if next[id] != old {
 			d.unregisterUI(w, id, "")
 			d.clearFolderPlugin(w, id)
+			delete(w.groups, id)
 		}
 	}
 	w.uiSources.Store(&next)
-	if w.path != "" && next["files"] != nil {
-		page := &pageRegistration{ID: "files", Title: "文件", Region: UITab, Kind: "editor"}
-		if err := d.registerUI(w, "files", UITab, UIItem{ID: page.ID, Title: page.Title}, page); err != nil {
-			d.notify(err.Error(), true)
-		}
+	if w.path == "" {
+		return
 	}
-	if previous["terminal"] != next["terminal"] {
-		w.terminal = terminalTabs{}
-		if w.path != "" && next["terminal"] != nil {
-			w.terminal.tab = &uiEntry{UIItem: UIItem{ID: "terminal", Title: "终端"}, owner: "terminal", key: terminalTabKey, region: UITab}
+	for _, p := range s.Plugins {
+		if next[p.ID] == nil {
+			continue
+		}
+		if p.Editor {
+			page := &pageRegistration{ID: p.ID, Title: p.Name, TitleEn: p.NameEn, Region: UITab, Kind: "editor"}
+			if err := d.registerUI(w, p.ID, UITab, UIItem{ID: page.ID, Title: page.Title}, page); err != nil {
+				d.notify(err.Error(), true)
+			}
+		}
+		if p.GroupMethod != "" && w.groups[p.ID] == nil {
+			if w.groups == nil {
+				w.groups = make(map[string]*tabGroup)
+			}
+			tab := &uiEntry{UIItem: UIItem{ID: p.ID, Title: p.Name}, owner: p.ID, key: "group:" + p.ID, titleEn: p.NameEn, region: UITab}
+			w.groups[p.ID] = &tabGroup{tab: tab}
 		}
 	}
 }
@@ -546,7 +581,7 @@ func (d *Desktop) resetUI() {
 	d.leftPanel = ""
 	d.rightPanel, d.bottomPanel = "", ""
 	for _, e := range d.uiItems(UITab) {
-		if e.pinnedFiles() {
+		if e.pinnedEditor() {
 			d.tabs = append(d.tabs, e.key)
 			d.tool = e.key
 			continue
@@ -577,7 +612,7 @@ func (d *Desktop) switchUI() {
 	}
 	d.tabs = nil
 	for _, e := range d.uiItems(UITab) {
-		if e.pinnedFiles() {
+		if e.pinnedEditor() {
 			d.tabs = slices.Insert(d.tabs, 0, e.key)
 		} else {
 			d.tabs = append(d.tabs, e.key)

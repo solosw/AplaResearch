@@ -160,7 +160,7 @@ func TestSSH(t *testing.T) {
 		},
 	}
 	server.AddHostKey(signer)
-	for _, name := range []string{"unknown", "changed", "wrong-password", "password", "key", "encrypted-key", "memory-key", "memory-encrypted-key", "wrong-passphrase", "invalid-memory-key"} {
+	for _, name := range []string{"unknown", "changed", "wrong-password", "password", "key", "encrypted-key", "wrong-passphrase", "invalid-key"} {
 		t.Run(name, func(t *testing.T) {
 			cfg, done := sshFixture(t, server, readyCore(t, func(stream ssh.Channel, cmd *ssh.Request) {
 				cmd.Reply(true, nil)
@@ -173,15 +173,18 @@ func TestSSH(t *testing.T) {
 				cfg.Fingerprint = ""
 			case "changed":
 				cfg.Fingerprint = ssh.FingerprintSHA256(allowed)
-				cfg.PrivateKey = []byte("must not parse before pin verification")
+				cfg.KeyPath = "must not read before pin verification"
 			case "wrong-password":
 				cfg.Password = "wrong"
 			case "password":
 				cfg.Password = "test-password"
-			case "invalid-memory-key":
-				cfg.PrivateKey = []byte("invalid PEM")
+			case "invalid-key":
+				cfg.KeyPath = filepath.Join(dir, name)
+				if err := os.WriteFile(cfg.KeyPath, []byte("invalid PEM"), 0600); err != nil {
+					t.Fatal(err)
+				}
 				cfg.Password = "test-password"
-			case "key", "encrypted-key", "memory-key", "memory-encrypted-key", "wrong-passphrase":
+			case "key", "encrypted-key", "wrong-passphrase":
 				var block *pem.Block
 				var err error
 				if strings.HasSuffix(name, "encrypted-key") || name == "wrong-passphrase" {
@@ -199,37 +202,21 @@ func TestSSH(t *testing.T) {
 					t.Fatal(err)
 				}
 				cfg.KeyPath = "~/" + name
-				if strings.HasPrefix(name, "memory-") || name == "wrong-passphrase" {
-					cfg.PrivateKey, err = ReadPrivateKey(cfg.KeyPath)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer clear(cfg.PrivateKey)
-					if err := os.Remove(filepath.Join(dir, name)); err != nil {
-						t.Fatal(err)
-					}
-					if name == "memory-encrypted-key" {
-						cfg.KeyPath = ""
-					}
-					if name == "wrong-passphrase" {
-						cfg.Passphrase = "wrong-passphrase"
-					}
+				if name == "wrong-passphrase" {
+					cfg.Passphrase = "wrong-passphrase"
 				}
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			stream, err := StartSSH(ctx, cfg)
-			if original != nil && cfg.PrivateKey != nil && !bytes.Equal(cfg.PrivateKey, original) {
-				t.Fatal("connection modified caller-owned private key")
-			}
 			var keyErr *HostKeyError
 			switch name {
 			case "unknown", "changed":
 				if !errors.As(err, &keyErr) || keyErr.Fingerprint != pin || keyErr.Changed != (name == "changed") {
 					t.Fatalf("expected host key rejection, got %v", err)
 				}
-			case "wrong-password", "wrong-passphrase", "invalid-memory-key":
-				if err == nil || errors.As(err, &keyErr) || !strings.Contains(err.Error(), "认证") ||
+			case "wrong-password", "wrong-passphrase", "invalid-key":
+				if !IsSSHAuthError(err) || errors.As(err, &keyErr) || !strings.Contains(err.Error(), "认证") ||
 					cfg.Password != "" && strings.Contains(err.Error(), cfg.Password) ||
 					cfg.Passphrase != "" && strings.Contains(err.Error(), cfg.Passphrase) {
 					t.Fatalf("expected authentication failure, got %v", err)

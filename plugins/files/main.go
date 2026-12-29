@@ -16,13 +16,14 @@ import (
 
 const maxMessage = 1 << 20
 
-var methods = []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.rename", "files.delete", "files.search"}
+var methods = []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search"}
 
 type params struct {
 	Path, To, Revision, Query string
 	Paths                     []string
 	Text                      *string
-	Dir                       *bool
+	Destination               *string
+	Dir, Cut                  *bool
 }
 
 // encoding/json replaces unpaired UTF-16 surrogates with U+FFFD. Reject

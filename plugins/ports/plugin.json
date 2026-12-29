@@ -1,0 +1,31 @@
+{
+  "id": "ports",
+  "name": "端口映射",
+  "nameEn": "Port Forwarding",
+  "descriptionEn": "Forward TCP ports in either direction over a connected workspace session.",
+  "version": "2.0.0",
+  "icon": "icon.png",
+  "persistent": true,
+  "description": "通过已登录的 SSH 会话，在本机和服务器之间双向转发 TCP 端口。",
+  "usage": "本机和服务器均需启用同版本的端口插件。连接 SSH 后打开「端口」，点「＋」，选择方向并填写服务端口。监听端口留空时优先同号，冲突时自动分配。核对系统授权后，使用列表中的实际地址。SSH 工作区自动跟随所属服务器。箭头从服务所在端指向访问端。关闭保活标签后可从后台任务恢复，点 × 停止并忘记映射。",
+  "usageEn": "Enable the same plugin version locally and on the server. Connect over SSH, open Ports and click +. Choose a direction and enter the service port. Leave the listening port blank to prefer the same number and fall back to a free port. Confirm both endpoints and use the address shown. An SSH workspace follows its own server. The arrow points from the service to the listening side. Stop a mapping to forget it.",
+  "entries": {
+    "darwin-amd64": "bin/darwin-amd64/ports",
+    "darwin-arm64": "bin/darwin-arm64/ports",
+    "linux-amd64": "bin/linux-amd64/ports",
+    "linux-arm64": "bin/linux-arm64/ports",
+    "windows-amd64": "bin/windows-amd64/ports.exe",
+    "windows-arm64": "bin/windows-arm64/ports.exe"
+  },
+  "sidebar": {
+    "buttons": [
+      {
+        "id": "ports",
+        "title": "端口",
+        "titleEn": "Ports",
+        "region": "tab"
+      }
+    ]
+  },
+  "peer": true
+}

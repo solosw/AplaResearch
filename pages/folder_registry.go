@@ -2,6 +2,7 @@ package pages
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -26,8 +27,10 @@ type folderEntry struct {
 }
 
 type itemAction struct {
-	id, title, confirm string
-	input              *string
+	id, title, titleEn, confirm, confirmEn string
+	icon, inlineIcon, copyField            string
+	danger                                 bool
+	input                                  *string
 }
 
 // Reject duplicate keys, null strings and unexpected fields. In particular a
@@ -79,13 +82,19 @@ func parseItemMenu(raw json.RawMessage) (*itemMenu, error) {
 	}
 	menu := new(itemMenu)
 	for _, row := range rows {
-		fields, _, err := folderFields(row, "id", "title", "input", "confirm")
-		a := itemAction{id: fields["id"], title: fields["title"]}
-		if err != nil || !validUIID(a.id) || !validUITitle(a.title) {
+		fields, _, err := folderFields(row, "id", "title", "titleEn", "input", "confirm", "confirmEn", "icon", "inlineIcon", "style", "copy")
+		a := itemAction{id: fields["id"], title: fields["title"], titleEn: fields["titleEn"], confirmEn: fields["confirmEn"],
+			icon: fields["icon"], inlineIcon: fields["inlineIcon"], copyField: fields["copy"], danger: fields["style"] == "danger"}
+		if err != nil || !validUIID(a.id) || !validUITitle(a.title) || a.titleEn != "" && !validUITitle(a.titleEn) ||
+			fields["style"] != "" && !a.danger || a.icon != "" && !validUIID(a.icon) || a.inlineIcon != "" && !validUIID(a.inlineIcon) {
 			return nil, invalid
 		}
 		for _, old := range menu.actions {
-			if old.id == a.id || strings.TrimSpace(old.title) == strings.TrimSpace(a.title) {
+			if old.inlineIcon != "" && a.inlineIcon != "" {
+				return nil, invalid
+			}
+			if old.id == a.id || strings.TrimSpace(old.title) == strings.TrimSpace(a.title) ||
+				strings.TrimSpace(cmp.Or(old.titleEn, old.title)) == strings.TrimSpace(cmp.Or(a.titleEn, a.title)) {
 				return nil, errors.New("子项操作标识或名称重复")
 			}
 		}
@@ -100,6 +109,15 @@ func parseItemMenu(raw json.RawMessage) (*itemMenu, error) {
 				return nil, invalid
 			}
 			a.confirm = s
+		}
+		if a.confirmEn != "" && (a.confirm == "" || strings.TrimSpace(a.confirmEn) == "" || !validSettingText(a.confirmEn)) {
+			return nil, invalid
+		}
+		if _, ok := fields["copy"]; ok && a.copyField != "title" && a.copyField != "id" {
+			return nil, invalid
+		}
+		if (a.copyField != "" || a.inlineIcon != "") && (a.input != nil || a.confirm != "") {
+			return nil, invalid
 		}
 		menu.actions = append(menu.actions, a)
 	}

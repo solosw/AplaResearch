@@ -20,8 +20,9 @@ func TestFilePreferences(t *testing.T) {
 	defer d.Close()
 	entry := func(scope string) *uiEntry {
 		w := &workspaceSession{path: "/project"}
-		page := &pluginPage{session: w, owner: "files", registration: &pageRegistration{Kind: "editor"}}
-		e := &uiEntry{owner: "files", region: UITab, key: uiKey(w, "files", "files"), scope: scope, UIItem: UIItem{ID: "files"}, page: page}
+		w.uiSources.Store(&uiSources{"reader": {ID: "reader", Editor: true, Enabled: true, Protocol: "jsonrpc"}})
+		page := &pluginPage{session: w, owner: "reader", registration: &pageRegistration{Kind: "editor"}}
+		e := &uiEntry{owner: "reader", region: UITab, key: uiKey(w, "reader", "reader"), scope: scope, UIItem: UIItem{ID: "reader"}, page: page}
 		w.ui = []*uiEntry{e}
 		return e
 	}
@@ -113,7 +114,7 @@ func TestFilePreferences(t *testing.T) {
 
 func TestFilePreferencesWithoutEditor(t *testing.T) {
 	var d Desktop
-	for _, e := range []*uiEntry{nil, {}, {owner: "files", UIItem: UIItem{ID: "files"}, page: &pluginPage{}}} {
+	for _, e := range []*uiEntry{nil, {}, {owner: "reader", UIItem: UIItem{ID: "reader"}, page: &pluginPage{}}} {
 		if len(d.filePreferences(e)) != 0 {
 			t.Fatal("settings offered without a registered files editor")
 		}

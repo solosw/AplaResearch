@@ -143,30 +143,30 @@ func readReference(root *os.Root, rel string) ([]byte, error) {
 	return data, nil
 }
 
-func (a imageAttachment) validate() error {
+func (a imageAttachment) decode(maxSide int) ([]byte, error) {
 	invalid := errors.New("请选择有效的 PNG 或 JPEG 图片")
 	if a.MimeType != "image/png" && a.MimeType != "image/jpeg" || a.Data == "" || len(a.Data) > maxImageData || strings.ContainsAny(a.Data, "\r\n") {
-		return invalid
+		return nil, invalid
 	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(a.Data)
 	if err != nil {
-		return invalid
+		return nil, invalid
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || "image/"+format != a.MimeType {
-		return invalid
+		return nil, invalid
 	}
-	if cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 1568 || cfg.Height > 1568 {
-		return errors.New("图片长边不能超过 1568 像素")
+	if cfg.Width < 1 || cfg.Height < 1 || cfg.Width > maxSide || cfg.Height > maxSide || cfg.Width*cfg.Height > 4<<20 {
+		return nil, fmt.Errorf("图片尺寸超限，长边不能超过 %d 像素", maxSide)
 	}
 	if format == "jpeg" && bytes.Index(raw, []byte{0xff, 0xd9}) != len(raw)-2 {
-		return invalid
+		return nil, invalid
 	}
 	reader := bytes.NewReader(raw)
 	if _, _, err := image.Decode(reader); err != nil || reader.Len() != 0 {
-		return invalid
+		return nil, invalid
 	}
-	return nil
+	return raw, nil
 }
 
 func attachBlocks(workspace string, p params, imageAllowed bool, blocks []map[string]string) ([]map[string]string, error) {
@@ -203,8 +203,10 @@ func attachBlocks(workspace string, p params, imageAllowed bool, blocks []map[st
 		if total > maxImageData {
 			return nil, errors.New("图片总大小超限，请减少图片数量")
 		}
-		if err := pic.validate(); err != nil {
-			return nil, err
+		if !p.imagesChecked {
+			if _, err := pic.decode(1568); err != nil {
+				return nil, err
+			}
 		}
 		blocks = append(blocks, map[string]string{"type": "image", "mimeType": pic.MimeType, "data": pic.Data})
 	}

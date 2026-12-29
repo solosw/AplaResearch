@@ -128,6 +128,7 @@ func (p *edgePanel) fail() {
 }
 
 func (p *edgePanel) start() {
+	initEdge()
 	if !p.watchWindow() {
 		p.fail()
 		return

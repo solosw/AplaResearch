@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	codeFindBytes       = 512 << 10 // plugins/files 的文本读写上限。
+	codeFindBytes       = 512 << 10 // Bound the editor’s search and replacement buffers.
 	codeFindQuery       = 1024
 	codeFindReplacement = 4096
 )

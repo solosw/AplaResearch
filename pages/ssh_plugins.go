@@ -34,25 +34,21 @@ func (s *sshPluginSync) run(ctx context.Context, client *link.Client, snap *link
 	if err != nil {
 		warnings = append(warnings, "部分本机插件无法读取。"+err.Error())
 	}
-	versions := make(map[string]string, len(snap.Plugins))
+	installed := make(map[string]link.Plugin, len(snap.Plugins))
+	graph := make(map[string][]string)
 	for _, p := range snap.Plugins {
-		versions[p.ID] = p.Version
+		installed[p.ID] = p
+		graph[p.ID] = p.Dependencies
 	}
+	pending := make(map[string]store.Plugin)
 	for _, p := range plugins {
-		select {
-		case <-ctx.Done():
-			return snap
-		case <-client.Done():
-			return snap
-		default:
-		}
 		version := "v" + strings.TrimPrefix(p.Version, "v")
 		if !semver.IsValid(version) {
 			warnings = append(warnings, p.ID+" 的本机版本无效，已跳过。")
 			continue
 		}
-		if installed, ok := versions[p.ID]; ok {
-			remote := "v" + strings.TrimPrefix(installed, "v")
+		if old, ok := installed[p.ID]; ok {
+			remote := "v" + strings.TrimPrefix(old.Version, "v")
 			if !semver.IsValid(remote) {
 				warnings = append(warnings, p.ID+" 的远端版本无法比较，已跳过。")
 				continue
@@ -60,17 +56,67 @@ func (s *sshPluginSync) run(ctx context.Context, client *link.Client, snap *link
 			if semver.Compare(version, remote) <= 0 {
 				continue
 			}
+			p.Enabled = old.Enabled
+		}
+		if len(p.Dependencies) > 0 && !snap.PluginDependencies {
+			warnings = append(warnings, p.ID+" 未同步。请升级远端内核以支持插件依赖。")
+			continue
+		}
+		pending[p.ID] = p
+		graph[p.ID] = p.Dependencies
+	}
+	upload := func(p store.Plugin) (*link.Snapshot, error) {
+		if p.Enabled {
+			for _, dep := range p.Dependencies {
+				if !installed[dep].Enabled {
+					return nil, fmt.Errorf("远端依赖 %s 未启用。", dep)
+				}
+			}
 		}
 		if progress != nil {
 			progress(fmt.Sprintf(s.progressLabel, p.ID))
 		}
-		next, err := uploadSSHPlugin(ctx, client, local, p, target)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s 未同步。%v", p.ID, err))
+		return uploadSSHPlugin(ctx, client, local, p, target)
+	}
+	// Resolve roots separately so a broken chain cannot block unrelated uploads.
+	for _, root := range plugins {
+		if _, ok := pending[root.ID]; !ok {
 			continue
 		}
-		s.changed++
-		snap = next
+		order, err := link.DependencyOrder([]string{root.ID}, graph)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s 未同步。%v", root.ID, err))
+			continue
+		}
+		for _, id := range order {
+			p, ok := pending[id]
+			if !ok {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return snap
+			case <-client.Done():
+				return snap
+			default:
+			}
+			delete(pending, id)
+			next, err := upload(p)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("%s 未同步。%v", id, err))
+				delete(graph, id)
+				if id != root.ID {
+					warnings = append(warnings, fmt.Sprintf("%s 未同步。依赖 %s 同步失败。", root.ID, id))
+				}
+				break
+			}
+			s.changed++
+			snap = next
+			clear(installed)
+			for _, current := range snap.Plugins {
+				installed[current.ID] = current
+			}
+		}
 	}
 	if snap.Warning != warnings[0] {
 		warnings = append(warnings, snap.Warning)

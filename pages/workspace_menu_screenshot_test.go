@@ -32,14 +32,18 @@ func TestWorkspaceMenuScreenshots(t *testing.T) {
 	var selected sidebarItem
 	for i, folder := range folders {
 		w := d.sessionFor(client, folder)
-		items := []sidebarItem{{Plugin: "acp", ID: "new", Title: "新建对话", Folder: folder}}
+		items := []sidebarItem{{Plugin: "acp", ID: "new", Title: "新建对话", workspaceMenu: true, Icon: "add", Folder: folder}}
 		for j, name := range [][]string{{"工作区与会话菜单", "编辑器快捷键与重命名", "插件加载与历史记录", "远程工作区连接", "侧栏自动化测试"}, {"整理阅读笔记", "更新项目计划"}, {"检查构建脚本"}}[i] {
-			title, pin := name+" · 11/08 15:30", itemAction{id: "pin", title: "置顶"}
-			if i == 0 && j == 0 {
-				title = "[置顶] " + title
-				pin = itemAction{id: "unpin", title: "取消置顶"}
+			pin := itemAction{id: "pin", title: "置顶", icon: "bookmark", inlineIcon: "bookmark-outline"}
+			pinned := i == 0 && j == 0
+			if pinned {
+				pin = itemAction{id: "unpin", title: "取消置顶", icon: "bookmark-outline", inlineIcon: "bookmark"}
 			}
-			record := sidebarItem{Plugin: "acp", ID: name, Title: title, Folder: folder, menu: &itemMenu{actions: []itemAction{pin, {id: "rename", title: "重命名", input: &name}, {id: "fork", title: "创建分支"}, {id: "archive", title: "归档"}, {id: "delete", title: "删除", confirm: "删除此会话？"}}}}
+			record := sidebarItem{Plugin: "acp", ID: name, Title: name, Folder: folder, UpdatedAt: time.Date(2025, 11, 8, 15, 30, 0, 0, time.Local).UnixMilli(), Pinned: pinned, customMenu: true, menu: &itemMenu{actions: []itemAction{
+				{id: "rename", title: "重命名", input: &name, icon: "edit"}, pin, {id: "fork", title: "创建分支", icon: "split"}, {id: "archive", title: "归档", icon: "archive"},
+				{id: "identifier", title: "复制会话 ID", copyField: "id", icon: "copy"}, {id: "name", title: "复制标题", copyField: "title", icon: "copy"}, {id: "delete", title: "删除", confirm: "删除此会话？", icon: "trash", danger: true},
+			}}}
+			record.doubleClick = &record.menu.actions[0]
 			items = append(items, record)
 			if i == 0 && j == 1 {
 				selected = record
@@ -48,7 +52,7 @@ func TestWorkspaceMenuScreenshots(t *testing.T) {
 		d.eventsFor(w).folders[folder] = map[string][]sidebarItem{"acp": items}
 	}
 	d.events.active = selected
-	d.events.buttons = []sidebarItem{{Plugin: "acp", ID: "chat", Title: "AI 对话"}}
+	d.events.buttons = []sidebarItem{{Plugin: "acp", ID: "chat", Title: "AI 对话", Icon: "message"}}
 	var router input.Router
 	var ops op.Ops
 	capture := func(name string, size image.Point, scale float32, draw func(C)) {

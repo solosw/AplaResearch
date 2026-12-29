@@ -45,6 +45,28 @@ func startCore(t *testing.T) (*store.Store, *link.Client) {
 	return s, client
 }
 
+func waitBlockedPID(t *testing.T, ctx context.Context, s *store.Store, id string) int {
+	t.Helper()
+	for {
+		data, err := os.ReadFile(filepath.Join(s.Root, "Data", id, "pid"))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(data) != 0 {
+			pid, err := strconv.Atoi(string(data))
+			if err != nil || pid <= 0 {
+				t.Fatalf("invalid pid %q for %s", data, id)
+			}
+			return pid
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("blocked plugin %s failed to start: %v", id, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 func TestCloseWorkspaceWithBlockedStdin(t *testing.T) {
 	home := t.TempDir()
 	setTestHome(t, home)
@@ -90,27 +112,10 @@ func TestCloseWorkspaceWithBlockedStdin(t *testing.T) {
 	if n < 128<<10 || !errors.Is(err, yamux.ErrTimeout) {
 		t.Fatalf("expected backpressure, wrote %d: %v", n, err)
 	}
-	var pidText []byte
-	for len(pidText) == 0 {
-		pidText, err = os.ReadFile(filepath.Join(s.Root, "Data", "blocked", "pid"))
-		if err != nil && !os.IsNotExist(err) {
-			t.Fatal(err)
-		}
-		if ctx.Err() != nil {
-			t.Fatal("blocked plugin failed to start")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	pid, err := strconv.Atoi(string(pidText))
-	if err != nil {
-		t.Fatal(err)
-	}
+	pid := waitBlockedPID(t, ctx, s, "blocked")
 	update("workspace.open", b)
 	streamB := open(client, b, "echo")
 	update("workspace.forget", a)
-	if err := s.SetEnabled("blocked", false); err != nil {
-		t.Fatal(err)
-	}
 	if err := s.CheckUpdate("blocked"); !errors.Is(err, store.ErrRunning) {
 		t.Fatalf("switching or forgetting stopped A: %v", err)
 	}
@@ -239,9 +244,6 @@ func TestPageLeaseProtectsInstallation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pin.Close()
-	if err := b.SetEnabled("demo", false); err != nil {
-		t.Fatal(err)
-	}
 	if err := b.CheckUpdate("demo"); !errors.Is(err, store.ErrRunning) {
 		t.Fatalf("unprotected page: %v", err)
 	}
@@ -255,6 +257,98 @@ func TestPageLeaseProtectsInstallation(t *testing.T) {
 	if err := b.CheckUpdate("demo"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestDisableNonpersistentTasks(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	s, first := startCore(t)
+	_, second := startCore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	fixture(t, s.Root, "demo", "jsonrpc", "blocked")
+	if err := s.SetEnabled("demo", true); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := second.PinPlugin(ctx, "demo", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	result := make(chan error, 1)
+	go func() { result <- second.Call(ctx, "demo", "probe", nil, nil) }()
+	pid := waitBlockedPID(t, ctx, s, "demo")
+	if _, err := first.Update(ctx, link.Request{Op: "enable", ID: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("disabled RPC %d still running: %v", pid, err)
+	}
+	if err := <-result; err == nil || ctx.Err() != nil {
+		t.Fatalf("expected cancellation by disable: %v, context: %v", err, ctx.Err())
+	}
+	if err := s.Uninstall("demo"); err != nil {
+		t.Fatalf("pending RPC or page lease after disable: %v", err)
+	}
+}
+
+func TestDisableStreamsAcrossCores(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	s, first := startCore(t)
+	_, second := startCore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, id := range []string{"demo", "other"} {
+		fixture(t, s.Root, id, "stream", "cat")
+		if err := s.SetEnabled(id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(c *link.Client, id string) net.Conn {
+		t.Helper()
+		ch, err := c.OpenStream(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ch.Close() })
+		return ch
+	}
+	echo := func(ch net.Conn) {
+		t.Helper()
+		if _, err := io.WriteString(ch, "hello"); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(ch, buf); err != nil || string(buf) != "hello" {
+			t.Fatalf("echo: %q %v", buf, err)
+		}
+	}
+	local, peer := open(first, "demo"), open(second, "demo")
+	other := open(second, "other")
+	echo(local)
+	echo(peer)
+	if _, err := first.Update(ctx, link.Request{Op: "enable", ID: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckUpdate("demo"); err != nil {
+		t.Fatalf("disable returned while a stream held the installation: %v", err)
+	}
+	if ch, err := second.OpenStream(ctx, "demo"); err == nil {
+		ch.Close()
+		t.Fatal("started another stream after disable")
+	}
+	if _, err := second.Update(ctx, link.Request{Op: "enable", ID: "demo", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range []net.Conn{local, peer} {
+		ch.SetDeadline(time.Now().Add(2 * time.Second))
+		// Yamux may accept a local write after FIN, but it must never reach a plugin.
+		_, _ = io.WriteString(ch, "stale")
+		if n, err := ch.Read(make([]byte, 5)); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("old stream survived re-enable: %d %v", n, err)
+		}
+	}
+	echo(other)
+	echo(open(first, "demo"))
 }
 
 func TestConcurrentCores(t *testing.T) {
@@ -288,18 +382,11 @@ func TestConcurrentCores(t *testing.T) {
 		defer ch.Close()
 		streams = append(streams, ch)
 	}
-	if err := b.SetEnabled("demo", false); err != nil {
-		t.Fatal(err)
-	}
-	if ch, err := first.OpenStream(ctx, "demo"); err == nil {
-		ch.Close()
-		t.Fatal("started another stream after disable")
-	}
 	if err := b.Uninstall("other"); err != nil {
 		t.Fatal(err)
 	}
 	for _, ch := range streams {
-		for _, err := range []error{b.CheckUpdate("demo"), b.Install(src), b.Update("demo", src), b.Uninstall("demo")} {
+		for _, err := range []error{b.CheckUpdate("demo"), b.Install(src), b.Update("demo", src)} {
 			if !errors.Is(err, store.ErrRunning) {
 				t.Fatalf("expected running plugin: %v", err)
 			}
@@ -311,6 +398,19 @@ func TestConcurrentCores(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A held installation lock must still block removal after the opt-in is
+	// revoked, even if the operation holding it is on another connection.
+	_, release, err := a.Acquire("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetEnabled("demo", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Uninstall("demo"); !errors.Is(err, store.ErrRunning) {
+		t.Fatalf("removed pinned installation: %v", err)
+	}
+	release()
 	if err := b.Update("demo", src); err != nil {
 		t.Fatal(err)
 	}

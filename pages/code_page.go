@@ -60,7 +60,7 @@ type codeDocument struct {
 
 func newCodePage(d *Desktop, page *pluginPage, id string) *codePage {
 	p := &codePage{d: d, page: page, root: page.session.path, prefix: "code:" + id + ":", completed: make(chan func(), 1)}
-	if e := findUI(page.session.ui, id); e.pinnedFiles() {
+	if e := findUI(page.session.ui, id); e.pinnedEditor() {
 		p.filePrefKey = e.prefKey()
 	}
 	p.tabs.Axis, p.tabs.ScrollAnyAxis = layout.Horizontal, true
@@ -131,7 +131,7 @@ func (p *codePage) request(method string, params, result any, done func()) bool 
 		return false
 	}
 	p.busy, p.message = true, ""
-	p.mutating = method == "files.delete" || method == "files.rename"
+	p.mutating = method == "delete" || method == "rename" || method == "paste"
 	return p.call(method, params, result, p.completed, func(problem string) {
 		p.busy, p.mutating, p.message = false, false, problem
 		if problem == "" {
@@ -150,15 +150,16 @@ func (p *codePage) call(method string, params, result any, completed chan func()
 	}
 	ctx := w.bind(w.ctx)
 	owner := p.page.owner
-	changed := p.d.tr("文件插件已更改，请重新打开页面", "Files plugin changed. Reopen this page.")
+	changed := p.d.tr("编辑器提供者已更改，请重新打开页面", "Editor provider changed. Reopen this page.")
 	if !w.currentUISource(ctx, owner) {
 		done(changed)
 		return false
 	}
+	version := (*w.uiSources.Load())[owner].Version
 	w.calls.Add(1)
 	go func() {
 		defer w.calls.Add(-1)
-		err := w.client.Call(ctx, owner, method, params, result)
+		err := w.client.CallVersion(ctx, owner, version, owner+"."+method, params, result)
 		completed <- func() {
 			switch {
 			case err != nil:
@@ -228,7 +229,7 @@ func (p *codePage) openFile(name string, line, column int) {
 		}
 	}
 	var file struct{ Text, Revision string }
-	p.request("files.read", map[string]string{"path": name}, &file, func() {
+	p.request("read", map[string]string{"path": name}, &file, func() {
 		if file.Revision == "" || len(file.Text) > 512<<10 || strings.ContainsRune(file.Text, 0) {
 			p.message = p.d.tr("插件返回的文件内容或版本无效", "Invalid file contents or version from plugin")
 			return
@@ -309,7 +310,7 @@ func (p *codePage) saveDocument(doc *codeDocument) {
 		return
 	}
 	doc.saving = make(chan func(), 1)
-	p.call("files.write", map[string]string{"path": doc.name, "text": data, "revision": doc.revision}, &result, doc.saving, finish)
+	p.call("write", map[string]string{"path": doc.name, "text": data, "revision": doc.revision}, &result, doc.saving, finish)
 }
 
 // The window no longer receives frames after DestroyEvent. Flush pending edits

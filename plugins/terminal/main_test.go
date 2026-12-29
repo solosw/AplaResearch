@@ -21,11 +21,52 @@ func TestTerminalManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var manifest struct {
-		Version string
-		Sidebar json.RawMessage
+		Version, GroupMethod, NameEn string
+		Sidebar                      json.RawMessage
 	}
-	if json.Unmarshal(data, &manifest) != nil || manifest.Version != "1.3.0" || manifest.Sidebar != nil {
-		t.Fatal("expected terminal 1.3.0 without a sidebar")
+	if json.Unmarshal(data, &manifest) != nil || manifest.Version != "1.4.1" || manifest.Sidebar != nil || manifest.GroupMethod != "terminal.open" || manifest.NameEn != "Terminal" {
+		t.Fatal("expected grouped terminal 1.4.1 without a sidebar")
+	}
+}
+
+func TestTerminalAssetValidation(t *testing.T) {
+	dir := t.TempDir()
+	load := func() (string, error) { return loadModule(dir) }
+	checkRejected := func(asset, reason string) {
+		t.Helper()
+		req := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"terminal.open","params":{}}`)
+		var out bytes.Buffer
+		if err := serve(req, &out, dir, load); err != nil {
+			t.Fatal(err)
+		}
+		var reply struct{ Error struct{ Message string } }
+		if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		msg := reply.Error.Message
+		if !strings.Contains(msg, asset) || !strings.Contains(msg, reason) || !strings.Contains(msg, "重新安装") {
+			t.Fatalf("expected actionable %s error for %s, got %q", reason, asset, msg)
+		}
+	}
+	for _, asset := range []string{"xterm.js", "addon-fit.js", "xterm.css"} {
+		checkRejected(asset, "缺失")
+		data, err := os.ReadFile(asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, asset)
+		data[0] ^= 1
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		checkRejected(asset, "SHA-256")
+		data[0] ^= 1
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if source, err := load(); err != nil || !strings.HasSuffix(source, pageJS) {
+		t.Fatalf("loading verified assets failed: %v", err)
 	}
 }
 
@@ -54,7 +95,7 @@ func TestTerminalTabs(t *testing.T) {
 			Method string
 			Params struct {
 				ID, Title, Source, Region string
-				Open                      bool
+				Open, Background          bool
 				Methods                   []string
 			}
 		}
@@ -62,7 +103,7 @@ func TestTerminalTabs(t *testing.T) {
 		if dec.Decode(&callback) != nil || dec.Decode(&result) != nil || callback.Method != "apla.layout.registerPage" ||
 			callback.Params.ID == previous || callback.Params.Region != "tab" || !callback.Params.Open || callback.Params.Source != pageJS ||
 			!strings.HasPrefix(callback.Params.ID, "shell-") || !sessionID.MatchString(strings.TrimPrefix(callback.Params.ID, "shell-")) ||
-			callback.Params.Title != filepath.Base(shellExecutable()) || !slices.Equal(callback.Params.Methods, methods) || !result.Result.OK {
+			callback.Params.Title != filepath.Base(shellExecutable()) || !callback.Params.Background || !slices.Equal(callback.Params.Methods, append(slices.Clone(methods), "terminal.badge")) || !result.Result.OK {
 			t.Fatal("expected a fresh, selected terminal tab")
 		}
 		previous = callback.Params.ID

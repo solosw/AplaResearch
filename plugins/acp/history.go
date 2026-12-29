@@ -64,7 +64,13 @@ func historyDB(workspace string) (*sql.DB, error) {
  CREATE TABLE IF NOT EXISTS chat_usage (id TEXT PRIMARY KEY, used INTEGER NOT NULL, size INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS messages (
  seq INTEGER PRIMARY KEY, chat TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL);
- CREATE INDEX IF NOT EXISTS transcript ON messages(chat,seq);`)
+ CREATE INDEX IF NOT EXISTS transcript ON messages(chat,seq);
+ CREATE TABLE IF NOT EXISTS media_blobs (id TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS chat_media (chat TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(chat,id));
+ CREATE INDEX IF NOT EXISTS media_owners ON chat_media(id);
+ CREATE TRIGGER IF NOT EXISTS release_media AFTER DELETE ON chat_media BEGIN
+   DELETE FROM media_blobs WHERE id=OLD.id AND NOT EXISTS(SELECT 1 FROM chat_media WHERE id=OLD.id);
+ END;`)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -114,22 +120,29 @@ func sidebarChats(workspace string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	items := []map[string]any{{"id": "new", "title": "新建对话"}}
+	items := []map[string]any{{"id": "new", "title": "新建对话", "titleEn": "New chat", "placement": "workspaceMenu", "icon": "add"}}
 	for _, s := range list[:min(len(list), recentCount)] {
-		pin := map[string]string{"id": "pin", "title": "置顶"}
-		title := s.Title + " · " + time.UnixMilli(s.Updated).Format("01/02 15:04")
+		pin := map[string]string{"id": "pin", "title": "置顶", "titleEn": "Pin", "icon": "bookmark", "inlineIcon": "bookmark-outline"}
 		if s.Pinned {
-			pin = map[string]string{"id": "unpin", "title": "取消置顶"}
-			title = "[置顶] " + title
+			pin = map[string]string{"id": "unpin", "title": "取消置顶", "titleEn": "Unpin", "icon": "bookmark-outline", "inlineIcon": "bookmark"}
 		}
-		items = append(items, map[string]any{"id": s.ID, "title": title, "actions": []map[string]string{
-			pin, {"id": "rename", "title": "重命名", "input": s.Title},
-			{"id": "fork", "title": "创建分支"}, {"id": "archive", "title": "归档"},
-			{"id": "delete", "title": "删除", "confirm": "删除「" + s.Title + "」和全部消息？此操作无法撤销。"},
-		}})
+		items = append(items, map[string]any{
+			"id": s.ID, "title": s.Title, "updatedAt": s.Updated, "pinned": s.Pinned,
+			"menu": "custom", "doubleClick": "rename",
+			"actions": []map[string]string{
+				{"id": "rename", "title": "重命名", "titleEn": "Rename", "icon": "edit", "input": s.Title},
+				pin,
+				{"id": "fork", "title": "创建分支", "titleEn": "Fork Conversation", "icon": "split"},
+				{"id": "archive", "title": "归档", "titleEn": "Archive", "icon": "archive"},
+				{"id": "copy-id", "title": "复制会话 ID", "titleEn": "Copy Session ID", "icon": "copy", "copy": "id"},
+				{"id": "copy-title", "title": "复制标题", "titleEn": "Copy Title", "icon": "copy", "copy": "title"},
+				{"id": "delete", "title": "删除", "titleEn": "Delete", "icon": "trash", "style": "danger",
+					"confirm": "删除「" + s.Title + "」和全部消息？此操作无法撤销。", "confirmEn": "Delete “" + s.Title + "” and all its messages? This cannot be undone."},
+			},
+		})
 	}
 	if len(list) > recentCount {
-		items = append(items, map[string]any{"id": "history", "title": "查看更多对话…"})
+		items = append(items, map[string]any{"id": "history", "title": "查看更多对话…", "titleEn": "More chats…"})
 	}
 	return map[string]any{"items": items}, nil
 }
@@ -229,6 +242,9 @@ func changeChat(workspace string, p params) (map[string]string, error) {
 		if _, err = tx.Exec("INSERT INTO chat_pages(id,region) SELECT ?,region FROM chat_pages WHERE id=?", branch, p.ID); err != nil {
 			return nil, err
 		}
+		if _, err = tx.Exec("INSERT INTO chat_media(chat,id) SELECT ?,id FROM chat_media WHERE chat=?", branch, p.ID); err != nil {
+			return nil, err
+		}
 		if _, err = tx.Exec("INSERT INTO messages(chat,kind,text,status) SELECT ?,kind,text,status FROM messages WHERE chat=? ORDER BY seq", branch, p.ID); err != nil {
 			return nil, err
 		}
@@ -250,6 +266,9 @@ func changeChat(workspace string, p params) (map[string]string, error) {
 	case "delete":
 		text = "已删除对话。"
 		if _, err = tx.Exec("DELETE FROM archived_chats WHERE id=?", p.ID); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec("DELETE FROM chat_media WHERE chat=?", p.ID); err != nil {
 			return nil, err
 		}
 		if _, err = tx.Exec("DELETE FROM messages WHERE chat=?", p.ID); err != nil {
@@ -336,7 +355,13 @@ func readChat(workspace, id string, before int64) (any, error) {
 		if err := rows.Scan(&seq, &m.Kind, &m.Text, &m.Status); err != nil {
 			return nil, err
 		}
-		if m.Kind == "plan" || m.Kind == "subagent" {
+		if m.Kind == "user" && m.Status != "" {
+			if err := json.Unmarshal([]byte(m.Status), &m.sentAttachments); err != nil {
+				return nil, errors.New("附件记录无效")
+			}
+			m.Status = ""
+		}
+		if m.Kind == "plan" || m.Kind == "subagent" || m.Kind == "media" {
 			var saved event
 			if json.Unmarshal([]byte(m.Text), &saved) != nil || saved.Kind != m.Kind {
 				return nil, errors.New("对话进度记录无效")
@@ -378,6 +403,7 @@ func readChat(workspace, id string, before int64) (any, error) {
 // A file lock covers an entire turn, including the gaps between RPC calls.
 // The revision also rejects a stale document once a newer turn has finished.
 type turnLog struct {
+	images    []mediaItem
 	title     string
 	db        *sql.DB
 	lock      *os.File
@@ -484,7 +510,11 @@ func prepareTurn(workspace string, p params, negotiate bool) (*turnLog, *agentRe
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err = tx.Exec("INSERT INTO messages(chat,kind,text,status) VALUES(?,'user',?,'')", id, p.Text); err != nil {
+	attachments, err := l.saveAttachments(tx, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err = tx.Exec("INSERT INTO messages(chat,kind,text,status) VALUES(?,'user',?,?)", id, p.Text, attachments); err != nil {
 		return nil, nil, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -678,7 +708,7 @@ func (l *turnLog) record(e event) error {
 		}
 		l.buffered.WriteString(e.Text)
 		return nil
-	case "plan", "subagent", "tool", "done", "error", "notice":
+	case "plan", "subagent", "tool", "done", "error", "notice", "media":
 	default:
 		return nil
 	}
@@ -686,6 +716,8 @@ func (l *turnLog) record(e event) error {
 		return err
 	}
 	switch e.Kind {
+	case "media":
+		return l.recordMedia(e)
 	case "plan":
 		return l.recordPlan(e.Entries)
 	case "subagent":

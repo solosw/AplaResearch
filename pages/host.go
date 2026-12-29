@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"aplaresearch/internal/link"
+	"github.com/solosw/AplaResearch/sdk"
 )
 
 func publicMethods(id string) []string {
@@ -22,11 +23,11 @@ func publicMethods(id string) []string {
 	case "apla.settings":
 		return []string{id + ".get", id + ".registerSection", id + ".getValue"}
 	case "apla.plugins":
-		return []string{id + ".list"}
+		return []string{id + ".list", id + ".registerTab"}
 	case "apla.storage":
 		return []string{id + ".get", id + ".set", id + ".delete", id + ".keys"}
 	case "apla.connection":
-		return []string{id + ".status"}
+		return []string{id + ".status", id + ".sshInfo"}
 	case "apla.notification":
 		return []string{id + ".show"}
 	}
@@ -39,12 +40,43 @@ type hostCall struct {
 	pluginID, method, message string
 	ui                        *uiRequest
 	folder                    json.RawMessage
+	channel                   json.RawMessage
+	tab                       *tabRequest
 	reply                     chan hostReply
 }
 
 type hostReply struct {
 	result json.RawMessage
 	err    error
+}
+
+type tabRequest struct {
+	Plugin, ID string
+	Params     json.RawMessage
+}
+
+type tabCallerKey struct{}
+
+// Use the original call goroutine for the nested RPC. The window must remain
+// free to handle the target's own callbacks, including registerPage.
+func (d *Desktop) callTab(call hostCall) (json.RawMessage, error) {
+	w, target := sessionFromContext(call.ctx), call.tab.Plugin
+	client, ctx, release := d.pageCall(call.ctx, w)
+	defer release()
+	current := func() bool { return w.currentUISource(call.ctx, call.pluginID) && w.currentUISource(call.ctx, target) }
+	if client != call.client || !current() {
+		return nil, net.ErrClosed
+	}
+	sources := call.ctx.Value(uiSourceKey{}).(*uiSources)
+	version := (*sources)[target].Version
+	ctx = context.WithValue(ctx, tabCallerKey{}, call.pluginID)
+	params := map[string]any{"caller": call.pluginID, "params": call.tab.Params}
+	var result json.RawMessage
+	err := client.CallVersion(ctx, target, version, target+".register", params, &result)
+	if !current() {
+		return nil, net.ErrClosed
+	}
+	return result, err
 }
 
 // Validate notification text and parameterless queries on the link goroutine.
@@ -84,6 +116,17 @@ func (d *Desktop) callHost(ctx context.Context, client *link.Client, pluginID, m
 	var err error
 	if isUIMethod(method) {
 		call.ui, err = decodeUIRequest(method, params)
+	} else if method == "apla.connection.channel" {
+		call.channel = params
+	} else if method == "apla.plugins.registerTab" {
+		call.tab = new(tabRequest)
+		dec := json.NewDecoder(bytes.NewReader(params))
+		dec.DisallowUnknownFields()
+		if len(params) > 128<<10 || !utf8.Valid(params) || !json.Valid(params) || dec.Decode(call.tab) != nil ||
+			!sdk.ValidPluginID(call.tab.Plugin) || !validUIID(call.tab.ID) || call.tab.ID != call.tab.Plugin ||
+			len(call.tab.Params) == 0 || call.tab.Params[0] != '{' {
+			return nil, errors.New("标签注册需要同名的 plugin、id 和对象参数 params")
+		}
 	} else if strings.HasPrefix(method, "apla.workspace.") && method != "apla.workspace.current" && slices.Contains(publicMethods("apla.workspace"), method) {
 		call.folder = params
 	} else {
@@ -104,6 +147,13 @@ func (d *Desktop) callHost(ctx context.Context, client *link.Client, pluginID, m
 	}
 	select {
 	case reply := <-call.reply:
+		if reply.err == nil && call.tab != nil {
+			return d.callTab(call)
+		}
+		if reply.err == nil && method == "apla.connection.channel" && call.channel != nil {
+			grant := ctx.Value(sshGrantKey{}).(*sshGrant)
+			return grant.openPeer(call)
+		}
 		return reply.result, reply.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -118,13 +168,15 @@ func (d *Desktop) callHost(ctx context.Context, client *link.Client, pluginID, m
 // inactive window without a FrameEvent, so callbacks cannot depend on Layout.
 func (d *Desktop) ProcessHostCalls() {
 	for _, w := range d.sessions {
-		select {
-		case err := <-w.terminal.opening:
-			w.terminal.opening = nil
-			if err != nil && w.ctx.Err() == nil {
-				d.notify(w.path+" · "+err.Error(), true)
+		for _, group := range w.groups {
+			select {
+			case err := <-group.opening:
+				group.opening = nil
+				if err != nil && w.ctx.Err() == nil {
+					d.notify(w.path+" · "+err.Error(), true)
+				}
+			default:
 			}
-		default:
 		}
 	}
 	// Leave new arrivals for the next event. A canceled caller cannot block the UI.
@@ -172,6 +224,9 @@ func (d *Desktop) dispatchHost(call hostCall) (json.RawMessage, error) {
 	}) {
 		return nil, errors.New("仅已启用的 JSON-RPC 插件可调用内置方法")
 	}
+	if caller, nested := call.ctx.Value(tabCallerKey{}).(string); nested && (w == nil || !w.currentUISource(call.ctx, caller) || call.method == "apla.plugins.registerTab") {
+		return nil, errors.New("不允许递归注册标签或使用失效的调用方")
+	}
 	if call.ui != nil || call.folder != nil {
 		// UI registrations must never follow the foreground across a session switch.
 		if w == nil || d.sessionChanging(w) || !w.currentUISource(call.ctx, call.pluginID) {
@@ -218,6 +273,20 @@ func (d *Desktop) dispatchHost(call hostCall) (json.RawMessage, error) {
 			plugins = append(plugins, plugin{ID: p.ID, Name: p.Name, Version: p.Version, Enabled: p.Enabled})
 		}
 		return json.Marshal(map[string][]plugin{"plugins": plugins})
+	case "apla.plugins.registerTab":
+		if w == nil || w.path == "" || call.tab == nil || d.sessionChanging(w) || !w.currentUISource(call.ctx, call.pluginID) {
+			return nil, errors.New("标签注册需要稳定的工作区会话")
+		}
+		target := call.tab.Plugin
+		if target == call.pluginID || target != call.tab.ID || !w.currentUISource(call.ctx, target) ||
+			findUI(d.eventsFor(w).tabs, uiKey(w, target, target)) == nil {
+			return nil, errors.New("目标必须是其他已启用插件声明的同名固定标签")
+		}
+		return nil, nil // callHost invokes the authorized target off the window thread.
+	case "apla.connection.sshInfo":
+		return d.sshInfo(call, w)
+	case "apla.connection.channel":
+		return d.sshChannel(call, w)
 	case "apla.connection.status":
 		return json.Marshal(map[string]bool{"connected": true, "remote": strings.HasPrefix(endpoint, sshPrefix)})
 	case "apla.notification.show":

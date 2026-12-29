@@ -28,7 +28,7 @@ func main() {
 }
 
 func run() error {
-	target := flag.String("ssh", "", "open the SSH sign-in form for a remote core ([user@]host[:port])")
+	target := flag.String("ssh", "", "connect to an SSH core or prompt for sign-in ([user@]host[:port])")
 	flag.Parse()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

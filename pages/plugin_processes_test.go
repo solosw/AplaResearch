@@ -10,12 +10,12 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/pluginworker"
 	"gioui.org/io/semantic"
 	"gioui.org/layout"
 	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"github.com/hashicorp/yamux"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
 )
 
 func attachProcessClient(t *testing.T, u *pluginSourceUI, host string) *yamux.Session {
@@ -116,11 +116,11 @@ func TestPluginProcesses(t *testing.T) {
 	u.click("plugin.processes")
 	u.expect("正在更新进程列表")
 	now := time.Now()
-	item := link.ProcessInfo{Info: pluginworker.Info{ID: "worker", Plugin: "demo", Workspace: "/project", PID: 123, ChildPID: 456, State: "busy", Kind: "acp", StartedAt: now, RSSBytes: 8 << 20}, CanStop: true}
+	item := link.ProcessInfo{Info: pluginworker.Info{ID: "worker", Plugin: "demo", Workspace: "/project", PID: 123, ChildPID: 456, State: "busy", Kind: "custom-task", StartedAt: now, RSSBytes: 8 << 20}, CanStop: true}
 	other := item
 	other.ID, other.CanStop = "other", false
 	processReply(t, u, server, item, other)
-	u.expect("ACP 对话", "PID 123", "忙碌", "/project", "子 PID 456", "驻留内存 8.0 MiB", now.Format("2006-01-02"))
+	u.expect("custom-task", "PID 123", "忙碌", "/project", "子 PID 456", "驻留内存 8.0 MiB", now.Format("2006-01-02"))
 	if u.d.buttons["plugin.process.stop:other"] != nil {
 		t.Fatal("foreign worker has stop control")
 	}

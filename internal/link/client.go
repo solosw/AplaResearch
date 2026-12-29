@@ -58,7 +58,7 @@ func (c *Client) Done() <-chan struct{} { return c.session.CloseChan() }
 // Yamux Close only sends FIN. Also interrupt reads and release the context hook.
 type channel struct {
 	net.Conn
-	stop func() bool
+	stop func()
 }
 
 func (s *channel) Close() error { s.stop(); s.SetDeadline(time.Now()); return s.Conn.Close() }
@@ -68,14 +68,14 @@ func (c *Client) exchange(ctx context.Context, req Request) (Reply, net.Conn, er
 	if err := ctx.Err(); err != nil {
 		return rep, nil, err
 	}
-	stream, err := c.session.Open()
+	stream, err := c.session.OpenStream()
 	if err != nil {
 		return rep, nil, err
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	stream.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { stream.SetDeadline(time.Now()); stream.Close() })
-	ch := &channel{stream, stop}
+	ch := &channel{stream, func() { stop() }}
 	c.mu.Lock()
 	handler := c.handler
 	c.mu.Unlock()
@@ -115,7 +115,15 @@ func (c *Client) exchange(ctx context.Context, req Request) (Reply, net.Conn, er
 	if err == nil && rep.Error != "" {
 		err = errors.New(rep.Error)
 	}
-	if err == nil && (req.Op == "stream" || req.Op == "pin") {
+	// Asset bytes follow the reply on the same stream, under its original deadline.
+	if err == nil && req.Op == PageAssetOp && ctx.Err() == nil {
+		return rep, ch, nil
+	}
+	if err == nil && longLived(req.Op) {
+		if req.Op == "peer.open" || req.Op == "peer.attach" {
+			stop()
+			ch.stop = c.watchPeer(ctx, stream)
+		}
 		ch.SetDeadline(time.Time{})
 		if ctx.Err() == nil {
 			return rep, ch, nil
@@ -162,8 +170,8 @@ func (c *Client) Update(ctx context.Context, req Request) (*Snapshot, error) {
 	if req.ArchiveVersion != "" || req.ArchiveSize != 0 || req.Op == ArchiveOp || req.Op == "install" || req.Op == "update" {
 		return nil, errors.New("请通过 UpdateArchive 上传 ZIP 插件包")
 	}
-	if req.Op == "stream" || req.Op == "pin" {
-		return nil, errors.New("长连接操作不能通过 Update 请求")
+	if longLived(req.Op) || req.Op == PageAssetOp {
+		return nil, errors.New("流式操作不能通过 Update 请求")
 	}
 	rep, _, err := c.exchange(ctx, req)
 	if err == nil && rep.Snapshot == nil {

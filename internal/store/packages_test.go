@@ -46,17 +46,17 @@ func expectFile(t *testing.T, path, want string) {
 }
 
 func TestPlatformEntry(t *testing.T) {
-	data, err := os.ReadFile("../../plugins/files/plugin.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var manifest struct{ Entries json.RawMessage }
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		t.Fatal(err)
-	}
+	entries := json.RawMessage(`{
+		"darwin-amd64":"bin/darwin-amd64/demo",
+		"darwin-arm64":"bin/darwin-arm64/demo",
+		"linux-amd64":"bin/linux-amd64/demo",
+		"linux-arm64":"bin/linux-arm64/demo",
+		"windows-amd64":"bin/windows-amd64/demo.exe",
+		"windows-arm64":"bin/windows-arm64/demo.exe"
+	}`)
 	for _, target := range []string{"darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"} {
-		entry, err := selectEntry(target, nil, nil, manifest.Entries)
-		want := "bin/" + target + "/files"
+		entry, err := selectEntry(target, nil, nil, entries)
+		want := "bin/" + target + "/demo"
 		if strings.HasPrefix(target, "windows-") {
 			want += ".exe"
 		}

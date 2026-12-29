@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"aplaresearch/internal/pluginworker"
-	"aplaresearch/internal/rpc"
-	"aplaresearch/internal/vuepage"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/rpc"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 // Use both legacy RPC and a resident process. The shell must survive the
@@ -258,9 +258,15 @@ func TestPackagedTerminalBrowser(t *testing.T) {
 	chunks := [][]byte{[]byte("\x1b[3"), []byte("1m\xe4"), []byte("\xb8\xad文\x1b[0m\r\n")}
 	const exercise = `
 const bridge = globalThis.apla
-let released = false, cols, disconnected = false, exiting = false
+let released = false, cols, disconnected = false, exiting = false, lines = 0, resets = 0, finished = 0
 // Check lease parameters and pass through to the host when supported.
 globalThis.apla = {...bridge, call(method, params) {
+  if (method === 'terminal.badge') {
+    if (params.reset && params.state === 'running') resets++
+    if (params.state === 'done') finished++
+    lines += params.increment || 0
+    return Promise.resolve(true)
+  }
   if (method === 'terminal.start' || method === 'terminal.resize') cols = params.cols
   if (method === 'terminal.poll') {
     if (exiting) return Promise.resolve({done:true})
@@ -284,6 +290,7 @@ globalThis.apla = {...bridge, call(method, params) {
   await until(() => el('[role="status"]')?.textContent.includes('等待工作区连接'))
   await until(() => el('.xterm-rows')?.textContent.includes('中文'))
   if(!el('.xterm-fg-1')) throw Error('missing ANSI red')
+  await until(() => lines === 1 && resets === 1)
   const box = el('.xterm-helper-textarea')
   if (el('.toolbar, .actions, .panel button') || el('.status').offsetHeight || el('.screen').offsetHeight < innerHeight - 12) throw Error('unexpected terminal chrome')
   const initialCols = cols
@@ -322,6 +329,7 @@ globalThis.apla = {...bridge, call(method, params) {
   released = false
   el('.status button').click()
   await until(() => released && el('[role="status"]')?.textContent.includes('已退出'))
+  await until(() => resets === 2 && finished === 2)
   await apla.call('test.done',{ok:true})
 })().catch(e=>apla.call('test.done',{error:String(e)}))
 `

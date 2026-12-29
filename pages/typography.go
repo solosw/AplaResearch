@@ -3,9 +3,13 @@ package pages
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
+	"unsafe"
+	"weak"
 
 	"gioui.org/font"
 	"gioui.org/font/gofont"
@@ -13,12 +17,63 @@ import (
 	"gioui.org/text"
 	gtfont "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
+	"github.com/go-text/typesetting/font/opentype/tables"
 )
 
 // A parsed font is immutable. Each Gio shaper needs its own face caches.
 type systemFont struct{ *gtfont.Font }
 
 func (f systemFont) Face() *gtfont.Face { return gtfont.NewFace(f.Font) }
+
+// go-text v0.3.5 keeps even zero-length instruction slices backed by the
+// entire glyf table. Gio draws unhinted paths from the decoded points. Detach
+// the bytecode before publishing the font, never after a face can see it.
+func detachFontHints(ft *gtfont.Font) bool {
+	// There is no public accessor. Only use the exact slice type we know,
+	// without relying on field offsets or the layout of the rest of Font.
+	field := reflect.ValueOf(ft).Elem().FieldByName("glyf")
+	if !field.IsValid() || field.Type() != reflect.TypeFor[tables.Glyf]() || field.Len() == 0 {
+		return false
+	}
+	glyphs := unsafe.Slice((*tables.Glyph)(field.UnsafePointer()), field.Len())
+	for i := range glyphs {
+		switch data := glyphs[i].Data.(type) {
+		case tables.SimpleGlyph:
+			data.Instructions = nil
+			glyphs[i].Data = data
+		case tables.CompositeGlyph:
+			data.Instructions = nil
+			glyphs[i].Data = data
+		}
+	}
+	return true
+}
+
+// The two regional faces in each Heiti collection have different cmaps.
+// Share only identical faces while another window still uses them.
+var heitiFonts = struct {
+	sync.Mutex
+	faces map[[2]string]weak.Pointer[gtfont.Font]
+}{faces: make(map[[2]string]weak.Pointer[gtfont.Font])}
+
+func loadHeiti(ld *ot.Loader, path, family string) (*gtfont.Font, error) {
+	heitiFonts.Lock()
+	defer heitiFonts.Unlock()
+	key := [2]string{path, family}
+	if ft := heitiFonts.faces[key].Value(); ft != nil {
+		return ft, nil
+	}
+	ft, err := gtfont.NewFont(ld)
+	if err != nil {
+		return nil, err
+	}
+	if detachFontHints(ft) {
+		// Return the 51 MiB scratch table before loading the next weight.
+		debug.FreeOSMemory()
+	}
+	heitiFonts.faces[key] = weak.Make(ft)
+	return ft, nil
+}
 
 type desktopFontSet struct {
 	faces    []font.FontFace
@@ -57,12 +112,18 @@ func (s *desktopFontSet) readFile(path, selected string) {
 			}
 			continue
 		}
-		ft, err := gtfont.NewFont(ld)
+		var ft *gtfont.Font
+		name := filepath.Base(path)
+		if name == "STHeiti Light.ttc" || name == "STHeiti Medium.ttc" {
+			ft, err = loadHeiti(ld, path, family)
+		} else {
+			ft, err = gtfont.NewFont(ld)
+		}
 		if err != nil {
 			continue
 		}
 		meta := opentype.DescriptionToFont(desc)
-		if filepath.Base(path) == "STHeiti Medium.ttc" {
+		if name == "STHeiti Medium.ttc" {
 			meta.Weight = font.Bold
 		}
 		s.faces = append(s.faces, font.FontFace{Font: meta, Face: systemFont{ft}})
@@ -143,8 +204,7 @@ func (d *Desktop) syncFont() {
 		family = ""
 	}
 	if d.Theme.Shaper == nil || d.extraFont != family {
-		// Keep the selected family local to this window. Switching away
-		// releases it and preserves the indices of all editor fonts.
+		// Append to a window-local collection so editor font indices stay stable.
 		set.faces = slices.Clip(set.faces)
 		for _, path := range set.optional[family] {
 			set.readFile(path, family)

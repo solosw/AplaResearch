@@ -9,12 +9,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/releases"
-	"aplaresearch/internal/store"
+	"aplaresearch/internal/vault"
 	"gioui.org/layout"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -65,7 +65,10 @@ type Desktop struct {
 	ssh             sshState
 	sshCoreDir      string
 	sshProgress     <-chan string
-	passwords       sshPasswords
+	sshLogins       map[sshIdentity]sshLogin
+	vault           sshVault
+	passwords       sshVault
+	sshRemovals     []<-chan error
 	connectionError string
 	starting        bool
 	*consoleState
@@ -97,9 +100,10 @@ type response struct {
 	endpoint         string
 	fingerprint      string
 	connecting       bool
-	passwordWarning  string
-	unlocked         *sshVault
 	pluginSync       *sshPluginSync
+	login            *sshProfile
+	discardLogin     func() bool
+	saveFailed       bool
 	snapshot         *link.Snapshot
 	op               string
 	methods          []string
@@ -107,9 +111,13 @@ type response struct {
 	err              error
 }
 
-// New restores local preferences and opens the SSH form for a remote target.
+// New opens the local core or connects to an explicitly requested SSH target.
 func New(ctx context.Context, target string, invalidate func()) *Desktop {
 	d := newDesktop(ctx, invalidate)
+	d.passwords = databasePasswords()
+	if vault.DeviceAvailable {
+		d.vault = sshVault{get: vault.DeviceGet, put: vault.DevicePut, remove: vault.DeviceDelete}
+	}
 	d.connect(target)
 	if target != "" {
 		d.starting = false
@@ -131,6 +139,7 @@ func newDesktop(ctx context.Context, invalidate func()) *Desktop {
 		Theme: th, ctx: ctx, invalidate: invalidate,
 		buttons: make(map[string]*widget.Clickable), done: make(chan response, 1),
 		hostCalls: make(chan hostCall, 16),
+		sshLogins: make(map[sshIdentity]sshLogin),
 		endpoint:  "本机", disconnected: true, starting: true,
 		pages: []Page{LayoutPlugin(), Settings(), Workspace(), Plugins(), Connection(), Notification()},
 	}
@@ -192,7 +201,6 @@ func (d *Desktop) show(id string) {
 func (d *Desktop) Layout(g C) {
 	d.pluginSettingsPage = nil
 	d.pluginDrop = nil
-	d.pollSSHPasswords()
 	select {
 	case message := <-d.sshProgress:
 		if d.ctx.Err() == nil {
@@ -206,15 +214,19 @@ func (d *Desktop) Layout(g C) {
 	default:
 	}
 	d.checkConnections()
+	d.pollSSHRemovals()
 	d.ProcessHostCalls()
 	d.processSidebar()
 	d.pollCodePages(g)
 	d.processPicker()
 	// The workspace route hosts transient pickers and text results only when
-	// a native Files tab is available. Restore it without changing visibility.
+	// a pinned editor is available. Restore it without changing visibility.
 	if !d.settings && d.tool == "apla.workspace" && d.active != nil && d.picker.client == nil && d.picker.targets == nil && d.events.active.Plugin == "" {
-		if e := d.uiEntry(uiKey(d.active, "files", "files")); e.pinnedFiles() && !e.closed {
-			d.tool = e.key
+		for _, e := range d.active.ui {
+			if e.pinnedEditor() && !e.closed {
+				d.tool = e.key
+				break
+			}
 		}
 	}
 	d.pollThemeImport()
@@ -262,14 +274,10 @@ func (d *Desktop) Close() {
 	if d.cancel != nil {
 		d.cancel()
 	}
-	// Wait only for the database write, never for the SSH handshake.
-	if pending := d.passwords.saving; pending.Remember {
-		d.passwords.writeMu.Lock()
-		_, _ = d.passwords.backend().removeUnused(pending.passwordAccount())
-		d.passwords.writeMu.Unlock()
-		d.passwords.saving = sshProfile{}
+	clear(d.ssh.pending.secret)
+	for id := range d.sshLogins {
+		d.forgetLogin(id)
 	}
-	d.passwords.store = nil
 	// A successful handshake may still be waiting for its next frame.
 	for range len(d.done) {
 		if r := <-d.done; r.connecting && r.client != nil {
@@ -306,17 +314,14 @@ func (d *Desktop) complete(r response) {
 	if r.connecting {
 		d.sshProgress = nil
 		d.starting = false
-		if r.unlocked != nil {
-			d.passwords.store = r.unlocked
+		if r.discardLogin != nil {
+			r.discardLogin()
 		}
-		// The connection may have closed while writing a credential.
+		// The candidate can disconnect before the UI adopts it.
 		if r.err == nil {
 			select {
 			case <-r.client.Done():
 				r.err = errCandidateDisconnected
-				if r.passwordWarning != "" {
-					d.passwords.saving = sshProfile{}
-				}
 			default:
 			}
 		}
@@ -331,11 +336,17 @@ func (d *Desktop) complete(r response) {
 			w.packageOp, w.packageErr = r.op, ""
 			if r.err != nil {
 				w.packageErr = r.err.Error()
+				if r.snapshot != nil {
+					d.updateSnapshot(d.connectionFor(r.client), r.snapshot, r)
+				}
 			}
 		}
 	}
 	if r.err != nil {
 		if r.connecting {
+			if r.discardLogin != nil {
+				d.removeSSHItem(*r.login)
+			}
 			d.connectionError = r.err.Error()
 			// Preserve the folder request only while retrying the same SSH form.
 			sameForm := d.ssh.mode == "dial" && d.settings && d.section == "apla.connection" &&
@@ -345,7 +356,7 @@ func (d *Desktop) complete(r response) {
 				errors.Is(r.err, errCandidateDisconnected) || errors.Is(r.err, context.Canceled) {
 				d.cancelWorkspaceIntent()
 			}
-			if d.connectionError == "" { // Waiting for host key confirmation.
+			if d.connectionError == "" { // Waiting for host key confirmation or a private key passphrase.
 				return
 			}
 			if d.client == nil {
@@ -362,7 +373,7 @@ func (d *Desktop) complete(r response) {
 	}
 	if r.connecting {
 		d.adopt(r)
-		d.sshConnected(r.passwordWarning)
+		d.sshConnected(r)
 		if r.client == d.client {
 			d.workspaceConnected()
 		} else {
@@ -385,9 +396,6 @@ func (d *Desktop) complete(r response) {
 					d.manage(link.Request{Op: "workspace.open", Path: desktop})
 				}
 			}
-		}
-		if r.passwordWarning != "" {
-			d.notify(r.passwordWarning, true)
 		}
 	} else if r.snapshot != nil {
 		d.updateSnapshot(d.connectionFor(r.client), r.snapshot, r)
@@ -447,7 +455,7 @@ func (d *Desktop) operationStatus(op string, done bool) string {
 		return status("更新插件", "Updating plugin", "Plugin updated")
 	case "uninstall":
 		return status("卸载插件", "Uninstalling plugin", "Plugin uninstalled")
-	case "enable":
+	case "enable", "enable.confirmed":
 		return status("更改启用状态", "Changing plugin status", "Plugin status changed")
 	default:
 		return status("扫描插件", "Scanning plugins", "Plugins scanned")
@@ -465,6 +473,14 @@ func (d *Desktop) manage(req link.Request) {
 		}
 		d.closeSession(w)
 		return
+	}
+	if req.Op == "enable" && !req.Enabled {
+		for _, p := range d.plugins {
+			if (p.Enabled || p.DependencyBlocked) && slices.Contains(p.Dependencies, req.ID) {
+				d.notify(d.tr("请先停用依赖此插件的 ", "First disable the dependent plugin ")+p.ID, true)
+				return
+			}
+		}
 	}
 	if req.Op == "uninstall" || req.Op == "enable" && !req.Enabled {
 		for _, w := range d.sessions {
@@ -499,63 +515,6 @@ func (d *Desktop) startManagement(w *workspaceSession, req link.Request, persist
 	})
 }
 
-func (d *Desktop) manageArchive(req link.Request, source string, official *releases.Plugin) {
-	if d.busy || d.active == nil || d.disconnected {
-		return
-	}
-	w := d.active
-	if official != nil {
-		selected := *official
-		official = &selected
-		if req.ID == "" && req.Op == "install" {
-			req.ID = selected.ID
-		}
-		req.ArchiveVersion = selected.Version
-	}
-	// A direct URL can upgrade an installed editor even from the install form.
-	// Capture busy editors on the UI thread, then check only the downloaded ID.
-	var blocked map[string]string
-	if req.ID == "" {
-		blocked = make(map[string]string)
-		for _, session := range d.sessions {
-			if session.client != w.client {
-				continue
-			}
-			for _, e := range session.ui {
-				if e.page != nil && e.page.editor != nil && e.page.editor.preventClose() {
-					blocked[e.owner] = d.tr("请先完成文件操作并保存修改：", "Finish file operations and save changes in ") + session.path
-				}
-			}
-		}
-	}
-	d.runManagement(w, req.Op, false, func() (*link.Snapshot, error) {
-		if official != nil && req.ID != official.ID {
-			return nil, errors.New("官方插件和要更新的插件 ID 不符")
-		}
-		path, err := releases.Download(d.ctx, source, official)
-		if err != nil {
-			return nil, err
-		}
-		defer os.Remove(path)
-		if len(blocked) != 0 {
-			data, err := readDroppedZIP(path)
-			if err != nil {
-				return nil, err
-			}
-			p, err := store.PreviewArchive(d.ctx, data, "")
-			if err != nil {
-				return nil, err
-			}
-			if message := blocked[p.ID]; message != "" {
-				return nil, errors.New(message)
-			}
-			req.ID = p.ID
-			return w.client.UpdateArchiveData(d.ctx, req, data)
-		}
-		return w.client.UpdateArchive(d.ctx, req, path)
-	})
-}
-
 func (d *Desktop) runManagement(w *workspaceSession, op string, persist bool, run func() (*link.Snapshot, error)) {
 	d.managing, d.busy = w.client, true
 	d.progress = d.operationStatus(op, false)
@@ -587,7 +546,7 @@ func (d *consoleState) syncPlugins(previous []link.Plugin, s *link.Snapshot, cha
 			d.selected = s.Plugins[0].ID
 		}
 	}
-	if changed || before != d.selectedPlugin(s.Plugins) {
+	if changed || !before.Equal(d.selectedPlugin(s.Plugins)) {
 		d.reset()
 	}
 }

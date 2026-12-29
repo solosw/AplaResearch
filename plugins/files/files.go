@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"mime"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -159,6 +160,12 @@ func operate(root *os.Root, method string, p params) (any, error) {
 		return nil, err
 	}
 	if !safeEntry(info) {
+		// A concurrent atomic save can unlink the inode during Lstat.
+		if method == "files.write" && info.Mode().IsRegular() {
+			if current, err := dir.Lstat(name); err == nil && !os.SameFile(info, current) {
+				return nil, errConflict
+			}
+		}
 		return nil, errors.New("不支持链接或特殊文件")
 	}
 	switch method {
@@ -166,19 +173,42 @@ func operate(root *os.Root, method string, p params) (any, error) {
 		return readText(dir, name, info)
 	case "files.write":
 		return save(dir, name, info, p)
-	case "files.copy", "files.rename":
-		target, to, err := parentDir(root, p.To, info)
+	case "files.copy", "files.rename", "files.paste":
+		copying := method == "files.copy"
+		destination := p.To
+		if method == "files.paste" {
+			if p.Destination == nil || p.Cut == nil {
+				return nil, errors.New("请指定粘贴目录和操作类型")
+			}
+			copying = !*p.Cut
+			// Do not clean untrusted input before parentDir checks each component.
+			destination = name
+			if *p.Destination != "" {
+				destination = *p.Destination + "/" + name
+			}
+		}
+		target, to, err := parentDir(root, destination, info)
 		if err != nil {
 			return nil, err
 		}
 		defer target.Close()
+		var result any = ok
+		if method == "files.paste" {
+			if copying && destination == p.Path {
+				to, err = copyName(target, name, info.IsDir())
+				if err != nil {
+					return nil, err
+				}
+			}
+			result = map[string]string{"path": path.Join(*p.Destination, to)}
+		}
 		if _, err := target.Lstat(to); err == nil {
 			return nil, fs.ErrExist
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-		if method == "files.copy" {
-			return ok, copyEntry(dir, name, info, target, to)
+		if copying {
+			return result, copyEntry(dir, name, info, target, to)
 		}
 		src, err := dir.Open(".")
 		if err != nil {
@@ -190,7 +220,7 @@ func operate(root *os.Root, method string, p params) (any, error) {
 			return nil, err
 		}
 		defer dst.Close()
-		return ok, renameExclusive(src, name, dst, to)
+		return result, renameExclusive(src, name, dst, to)
 	case "files.delete":
 		// A single Remove also protects against a new child arriving after confirmation.
 		if err := dir.Remove(name); err != nil {

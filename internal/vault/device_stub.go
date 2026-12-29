@@ -2,6 +2,10 @@
 
 package vault
 
+import "errors"
+
+var errUnavailable = errors.New("system credential store unavailable")
+
 const DeviceAvailable = false
 
 func DeviceGet(string) ([]byte, error) { return nil, errUnavailable }

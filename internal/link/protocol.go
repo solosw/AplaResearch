@@ -35,28 +35,43 @@ func DecodePluginIcon(data []byte) (image.Image, error) {
 }
 
 type Plugin struct {
-	Icon                                                 string `json:",omitempty"` // Standard base64 PNG, omitted on older cores.
-	Persistent                                           bool   `json:",omitempty"`
+	NameEn, DescriptionEn                                string   `json:",omitempty"`
+	Editor                                               bool     `json:",omitempty"`
+	GroupMethod                                          string   `json:",omitempty"`
+	Dependencies                                         []string `json:",omitempty"`
+	Icon                                                 string   `json:",omitempty"` // Standard base64 PNG, omitted on older cores.
+	Persistent                                           bool     `json:",omitempty"`
 	ID, Name, Description, Protocol, Executable, Version string
 	Enabled                                              bool
+	DependencyBlocked                                    bool   `json:",omitempty"` // Configured on, but a prerequisite is unavailable.
 	SettingsPage                                         bool   `json:",omitempty"`
 	Usage, UsageEn                                       string `json:",omitempty"`
 }
+
+func (p Plugin) Equal(q Plugin) bool {
+	return p.Editor == q.Editor && p.GroupMethod == q.GroupMethod && p.NameEn == q.NameEn && p.DescriptionEn == q.DescriptionEn &&
+		p.ID == q.ID && p.Name == q.Name && p.Description == q.Description && p.Version == q.Version &&
+		p.Protocol == q.Protocol && p.Executable == q.Executable && p.Enabled == q.Enabled && p.DependencyBlocked == q.DependencyBlocked && p.Persistent == q.Persistent &&
+		p.SettingsPage == q.SettingsPage && p.Usage == q.Usage && p.UsageEn == q.UsageEn && p.Icon == q.Icon && slices.Equal(p.Dependencies, q.Dependencies)
+}
+
 type Snapshot struct {
-	Platform        string // Core GOOS-GOARCH. Empty on older v2 cores.
-	Root, Workspace string
-	Recent          []string
-	OpenWorkspaces  []string // Missing on older v2 cores.
-	PageLeases      bool     `json:",omitempty"`
-	Plugins         []Plugin
-	Sidebars        []Sidebar        `json:",omitempty"`
-	Themes          map[string]Theme `json:",omitempty"`
-	Warning         string
+	PluginDependencies bool   `json:",omitempty"`
+	Platform           string // Core GOOS-GOARCH. Empty on older v2 cores.
+	Root, Workspace    string
+	Recent             []string
+	OpenWorkspaces     []string // Missing on older v2 cores.
+	PageLeases         bool     `json:",omitempty"`
+	Plugins            []Plugin
+	Sidebars           []Sidebar        `json:",omitempty"`
+	Themes             map[string]Theme `json:",omitempty"`
+	Warning            string
 }
 type Request struct {
 	Version              int
 	Op, ID, Method, Path string
 	Enabled              bool
+	Activation           []ActivationItem `json:",omitempty"`
 	Params               json.RawMessage
 	HostCalls            bool    `json:",omitempty"`
 	Workspace            *string `json:",omitempty"`

@@ -66,7 +66,7 @@ func main() {
 			}
 			out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		}
-	case "test", "ok", "where", "info", "inspect", "system":
+	case "test", "ok", "where", "info", "inspect", "system", "tabs":
 		if name == "test" {
 			if os.Getenv("APLA_TEST_SECRET") != "" {
 				os.Exit(9)
@@ -85,6 +85,9 @@ func rpc(in *bufio.Scanner, name, workspace string) {
 		return
 	}
 	methods := []string{name}
+	if name == "tabs" {
+		methods = []string{"requestTab", "tool.register", "sidebar.activate"}
+	}
 	if name == "system" {
 		methods = []string{"info", "hostInfo", "storageDemo", "sidebar.items", "sidebar.activate", "folderDemo", "uiDemo"}
 	}
@@ -101,6 +104,33 @@ func rpc(in *bufio.Scanner, name, workspace string) {
 	}
 	var result any = 42
 	switch name {
+	case "tabs":
+		var req struct {
+			Method string
+			Params json.RawMessage
+		}
+		if err := json.Unmarshal(in.Bytes(), &req); err != nil {
+			panic(err)
+		}
+		if req.Method == "requestTab" {
+			result = call(3, "plugins.registerTab", string(req.Params))
+			break
+		}
+		if req.Method == "tool.register" {
+			var p struct{ Params struct{ Action string } }
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				panic(err)
+			}
+			if p.Params.Action == "fail" {
+				out.Encode(map[string]any{"jsonrpc": "2.0", "id": 2, "error": map[string]any{"code": -32000, "message": "target refused"}})
+				return
+			}
+			if p.Params.Action == "again" {
+				result = call(4, "plugins.registerTab", `{"plugin":"caller","id":"caller","params":{}}`)
+				break
+			}
+		}
+		result = map[string]any{"workspace": workspace, "request": req.Params, "page": call(5, "layout.registerPage", `{"region":"tab","id":"tool","title":"Tool","open":true,"entry":"demo.js","source":"export default {}","methods":["requestTab"]}`)}
 	case "system":
 		var failure map[string]any
 		result, failure = system(in.Bytes(), workspace, call)

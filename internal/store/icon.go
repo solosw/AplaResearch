@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"aplaresearch/internal/link"
+	"github.com/solosw/AplaResearch/sdk"
 )
 
 // ReadPluginIcon resolves an optional manifest icon inside its package. The
@@ -35,7 +36,7 @@ func ReadPluginIcon(dir string, raw json.RawMessage) (string, []byte, error) {
 	var info fs.FileInfo
 	var local string
 	for part := range strings.SplitSeq(name, "/") {
-		if !validWindowsName(part) {
+		if !sdk.ValidWindowsName(part) {
 			return "", nil, errors.New("插件图标路径无效")
 		}
 		local = filepath.Join(local, part)

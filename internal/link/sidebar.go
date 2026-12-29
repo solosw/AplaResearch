@@ -9,6 +9,9 @@ type Sidebar struct {
 }
 
 type SidebarButton struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	TitleEn string `json:"titleEn,omitempty"`
+	Icon    string `json:"icon,omitempty"`
+	Region  string `json:"region,omitempty"`
 }

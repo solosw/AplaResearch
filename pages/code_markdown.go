@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
-	"aplaresearch/internal/vuepage"
 	"gioui.org/op/clip"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
@@ -112,7 +112,7 @@ func (p *codePage) drawMarkdown(g C, doc *codeDocument) D {
 	page := p.page
 	if page.server == nil && page.err == nil {
 		// Read Gio state here. The HTTP handler can run on any goroutine
-		// and must never consult the active tab or call the Files plugin.
+		// and must never consult the active tab or call the editor provider.
 		// A final input event can share a frame with the Preview click.
 		doc.updateEditor(g)
 		text := doc.ed.Text()

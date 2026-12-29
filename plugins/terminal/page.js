@@ -64,6 +64,11 @@ export default {
     let session = '', release, disposed = false, resizeTimer, pending = '', writing = false
     const size = () => ({cols:term.cols, rows:term.rows})
     const announce = (message, error = false) => { this.status = message; this.error = error }
+    // Serialize badge updates so late output cannot overwrite a restart.
+    let badges = Promise.resolve()
+    const badge = change => {
+      badges = badges.then(() => call('badge', change)).catch(() => {})
+    }
     const finish = (message, error = false) => {
       const id = session
       session = ''; pending = ''; this.running = false; this.menu = false
@@ -72,6 +77,7 @@ export default {
       if (id) closeSession(id)
       releaseLease(release)
       release = undefined
+      if (!disposed) badge({state:error ? 'failed' : 'done'})
       announce(message, error)
     }
     const poll = async id => {
@@ -84,7 +90,11 @@ export default {
           failures = 0
           if (result.data) {
             const bytes = Uint8Array.from(atob(result.data), c => c.charCodeAt(0))
+            let lines = 0
+            for (const byte of bytes) if (byte === 10 && ++lines === 100) break
+            if (lines) badge({increment:lines})
             await new Promise(resolve => term.write(bytes, resolve))
+            if (session !== id) return
             after += bytes.length
           }
           if (result.done) {
@@ -190,6 +200,7 @@ export default {
     this.start = async () => {
       if (session || this.starting || disposed) return
       this.starting = true
+      badge({reset:true, state:'running'})
       announce('正在启动…')
       this.host = ''; this.name = '终端'
       term.reset(); term.clear(); resize()

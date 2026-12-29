@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"aplaresearch/internal/link"
+	"github.com/solosw/AplaResearch/sdk/webasset"
 )
 
 // ExportPlugin writes a single-target ZIP for UpdateArchive. Discard dst on error.
@@ -65,13 +66,18 @@ func (s *Store) ExportPlugin(ctx context.Context, p Plugin, target string, dst i
 	}
 	var m struct {
 		ID, Name, Version, Protocol    string
+		Dependencies                   json.RawMessage
 		Entry, Platform, Entries, Icon json.RawMessage
 		Colors                         link.Theme
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return err
 	}
-	if m.ID != p.ID || m.Version != p.Version || strings.TrimSpace(m.Name) == "" {
+	deps, err := link.ParseDependencies(m.ID, m.Dependencies)
+	if err != nil {
+		return err
+	}
+	if m.ID != p.ID || m.Version != p.Version || !slices.Equal(deps, p.Dependencies) || strings.TrimSpace(m.Name) == "" {
 		return errors.New("插件清单已变更，请重新扫描")
 	}
 	var entry string
@@ -196,7 +202,7 @@ func exportSources(ctx context.Context, root *os.Root, entry string, raw json.Ra
 // Only runtime files from packaging/copyPluginAssets belong in a remote install.
 func exportAssetDir(name string) bool {
 	base, _, _ := strings.Cut(name, "/")
-	if base != "assets" && base != "static" {
+	if base != "assets" && base != "static" && base != "dist" {
 		return false
 	}
 	switch strings.ToLower(path.Base(name)) {
@@ -213,8 +219,14 @@ func exportAsset(name string, entries map[string]string) bool {
 		}
 	}
 	nested := strings.Contains(name, "/")
+	if strings.EqualFold(name, "vite.config.js") {
+		return false
+	}
 	if nested && !exportAssetDir(path.Dir(name)) {
 		return false
+	}
+	if strings.HasPrefix(name, "dist/") {
+		return webasset.Valid(name)
 	}
 	ext := path.Ext(name)
 	switch ext {

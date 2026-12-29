@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
-	"aplaresearch/internal/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
 )
 
 type ProcessInfo struct {

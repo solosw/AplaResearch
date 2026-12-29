@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"aplaresearch/internal/vuepage"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 func settingsRPC(method string, raw json.RawMessage) (json.RawMessage, error) {
@@ -69,8 +69,9 @@ func TestSettingsPage(t *testing.T) {
 		var page struct {
 			ID, Title, Region, Entry, Source string
 			Methods                          []string
+			Background                       bool
 		}
-		if err != nil || json.Unmarshal(raw, &page) != nil || page.ID != "preferences" || page.Region != "settings" || page.Entry != "settings.js" || page.Title != map[string]string{"en": "Agent settings", "zh-CN": "Agent 设置"}[lang] || !slices.Equal(page.Methods, []string{"chat.info", "chat.save"}) || !strings.Contains(page.Source, settingsJS) {
+		if err != nil || json.Unmarshal(raw, &page) != nil || page.ID != "preferences" || page.Background || page.Region != "settings" || page.Entry != "settings.js" || page.Title != map[string]string{"en": "Agent settings", "zh-CN": "Agent 设置"}[lang] || !slices.Equal(page.Methods, []string{"chat.info", "chat.save"}) || !strings.Contains(page.Source, settingsJS) {
 			t.Fatal("unexpected page", lang, err)
 		}
 		if err := vuepage.Validate(page.Source, page.Methods); err != nil {
@@ -112,20 +113,24 @@ func TestSettingsBrowser(t *testing.T) {
  }
  const fits=()=>document.documentElement.scrollWidth<=innerWidth&&el('.primary').getBoundingClientRect().bottom<=Math.min(innerHeight,330)
  check(fits(),'layout '+[innerWidth,innerHeight,document.documentElement.scrollWidth,el('.primary').getBoundingClientRect().bottom])
- el('.profile:nth-child(3)').click();await wait(()=>el('textarea').value==='--acp')
+ check(document.querySelectorAll('.profile').length===1 && el('[name=name]').value==='OpenCode' && el('textarea').value==='acp','default agent')
  input('command','demo-cli');el('.add').click();await wait(()=>!el('[name=name]').value)
- input('name','Codex');input('command','example');await wait(()=>el('footer [role=alert]'))
+ const missing='apla-uninstalled-settings-fixture-394873'
+ input('name','OpenCode');input('command',missing);await wait(()=>el('footer [role=alert]'))
  check(el('.primary').disabled,'duplicate name')
  input('name','Local agent');input('args','--password\nexample');await wait(()=>!el('.primary').disabled)
  el('.primary').click();await wait(()=>el('footer [role=alert]')?.innerText.includes(en?'password':'密码'))
  input('args','--mode\nwith spaces');await wait(()=>!el('.primary').disabled)
  el('.primary').click();await wait(()=>el('footer [role=status]')?.innerText===(en?'Saved':'已保存'))
  check(el('.profile[aria-current=true] b').textContent==='Local agent','saved selection')
+ check(el('.editor > [role=alert]')?.innerText.includes(en?'absolute path':'绝对路径'),'missing executable warning')
+ input('command','other-cli');await wait(()=>!el('.editor > [role=alert]'))
+ input('command',missing);await wait(()=>el('.editor > [role=alert]'))
  input('name','Copy');await wait(()=>el('.primary').textContent===(en?'Save as new':'另存为新配置'))
  check(fits(),'copy action clipped')
  el('footer button[type=button]').click();await wait(()=>el('[name=name]').value==='Local agent')
- el('.profile:nth-child(3)').click();await wait(()=>el('[name=command]').value==='demo-cli')
- el('footer button[type=button]').click();await wait(()=>el('[name=command]').value==='gemini')
+ el('.profile:nth-child(1)').click();await wait(()=>el('[name=command]').value==='demo-cli')
+ el('footer button[type=button]').click();await wait(()=>el('[name=command]').value==='opencode')
  input('command','updated-cli');await wait(()=>!el('.primary').disabled);el('.primary').click()
  await wait(()=>el('.profile[aria-current=true] small').textContent==='updated-cli')
  await apla.call('test.done',{ok:true,width:innerWidth,height:innerHeight})
@@ -180,7 +185,7 @@ func TestSettingsBrowser(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			list, err := profiles()
-			if err != nil || len(list) != 5 || list[2].Command != "updated-cli" || list[4].Name != "Local agent" || !slices.Equal(list[4].Args, []string{"--mode", "with spaces"}) {
+			if err != nil || len(list) != 2 || list[0].Command != "updated-cli" || list[1].Name != "Local agent" || !slices.Equal(list[1].Args, []string{"--mode", "with spaces"}) {
 				t.Fatal("wrong saved profiles", err)
 			}
 		})

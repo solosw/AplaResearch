@@ -17,6 +17,7 @@ import (
 
 	"aplaresearch/internal/link"
 	"aplaresearch/internal/state"
+	"github.com/solosw/AplaResearch/sdk"
 )
 
 type Store struct {
@@ -26,10 +27,13 @@ type Store struct {
 }
 
 type Plugin struct {
+	NameEn, DescriptionEn, GroupMethod       string
+	Editor                                   bool
+	Dependencies                             []string
 	Icon                                     string
-	Enabled                                  bool
+	Enabled, DependencyBlocked               bool
 	ID, Name, Description, Protocol, Version string
-	SettingsPage, Persistent                 bool
+	SettingsPage, Persistent, Peer           bool
 	Usage, UsageEn                           string
 	Executable, DataPath, LogPath            string
 	Sidebar                                  *link.Sidebar
@@ -111,10 +115,32 @@ func (s *Store) Enabled(id string) bool {
 		return false
 	}
 	defer lock.Close()
-	return enabled[id]
+	if !enabled[id] || !externalID(id) {
+		return false
+	}
+	base, err := s.packageDir()
+	if err != nil {
+		return false
+	}
+	p, err := validatePackage(filepath.Join(base, id), id, launchPlugin)
+	if err != nil {
+		return false
+	}
+	_, err = resolveDependencies(base, p, launchPlugin, enabled)
+	return err == nil
 }
 
 func (s *Store) SetEnabled(id string, enabled bool) error {
+	return s.setEnabled(id, enabled, nil, false)
+}
+
+// SetEnabledConfirmed binds a desktop request to the displayed installations.
+// Legacy clients may only enable a single package without dependencies.
+func (s *Store) SetEnabledConfirmed(id string, enabled bool, plan []link.ActivationItem) error {
+	return s.setEnabled(id, enabled, plan, true)
+}
+
+func (s *Store) setEnabled(id string, enabled bool, plan []link.ActivationItem, check bool) error {
 	if !externalID(id) {
 		return fmt.Errorf("invalid plugin ID: %q", id)
 	}
@@ -123,16 +149,48 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 		return err
 	}
 	defer lock.Close()
+	base, err := s.packageDir()
+	if err != nil {
+		return err
+	}
 	if enabled {
-		base, err := s.packageDir()
+		p, err := readPackage(filepath.Join(base, id), id)
 		if err != nil {
 			return err
 		}
-		if _, err := readPackage(filepath.Join(base, id), id); err != nil {
+		versions := make(map[string]string)
+		order, err := resolveVersions(base, p, inspectPackage, nil, versions)
+		if err != nil {
 			return err
 		}
-		next[id] = true
+		if check && (len(plan) != 0 || len(order) > 1) {
+			changed := errors.New("插件版本、依赖或启用状态已变化，请重新扫描并确认")
+			if len(plan) != len(order) {
+				return changed
+			}
+			for i, dep := range order {
+				if plan[i] != (link.ActivationItem{ID: dep, Version: versions[dep], Enabled: next[dep]}) {
+					return changed
+				}
+			}
+		}
+		for _, dep := range order {
+			if next[dep] {
+				continue
+			}
+			// The registry write lock excludes new starts. Do not revive an old
+			// stream or worker while a different core is still stopping it.
+			pin, err := s.lock(".run-"+dep, true, true)
+			if err != nil {
+				return err
+			}
+			pin.Close()
+			next[dep] = true
+		}
 	} else {
+		if err := checkDependents(base, id, next); err != nil {
+			return err
+		}
 		delete(next, id)
 	}
 	return s.writeEnabled(next)
@@ -161,6 +219,7 @@ func (s *Store) Plugins() ([]Plugin, error) {
 		return nil, err
 	}
 	var plugins []Plugin
+	graph := make(map[string][]string)
 	var issues []error
 	iconBudget := 1 << 20 // Encoded artwork may occupy at most 1 MiB of a snapshot.
 	for _, e := range entries {
@@ -185,19 +244,26 @@ func (s *Store) Plugins() ([]Plugin, error) {
 				p.Icon = ""
 			}
 			iconBudget -= len(p.Icon)
+			graph[p.ID] = p.Dependencies
 			p.Enabled = enabled[p.ID]
 			plugins = append(plugins, p)
+		}
+	}
+	for i := range plugins {
+		p := &plugins[i]
+		if p.Enabled && len(p.Dependencies) > 0 {
+			if _, err := dependencyOrder(p.ID, graph, enabled); err != nil {
+				p.Enabled = false
+				p.DependencyBlocked = true
+				issues = append(issues, err)
+			}
 		}
 	}
 	return plugins, errors.Join(issues...)
 }
 
 func externalID(id string) bool {
-	switch strings.ToLower(id) {
-	case "apla.layout", "apla.settings", "apla.plugins", "apla.workspace", "apla.connection", "apla.notification", "apla.storage":
-		return false
-	}
-	return validID.MatchString(id) && validWindowsName(id)
+	return sdk.ValidPluginID(id)
 }
 
 type packageMode int
@@ -226,11 +292,14 @@ func validatePackage(dir, id string, validation packageMode) (Plugin, error) {
 		return Plugin{}, err
 	}
 	var m struct {
-		ID, Name, Description, Protocol, Version string
-		Persistent, SettingsPage, Usage, UsageEn json.RawMessage
-		Entry, Platform, Entries, Icon           json.RawMessage
-		Sidebar                                  *link.Sidebar
-		Colors                                   link.Theme
+		ID, Name, Description, Protocol, Version       string
+		NameEn, DescriptionEn, GroupMethod             string
+		Editor                                         json.RawMessage
+		Persistent, SettingsPage, Usage, UsageEn, Peer json.RawMessage
+		Dependencies                                   json.RawMessage
+		Entry, Platform, Entries, Icon                 json.RawMessage
+		Sidebar                                        *link.Sidebar
+		Colors                                         link.Theme
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return Plugin{}, err
@@ -242,12 +311,40 @@ func validatePackage(dir, id string, validation packageMode) (Plugin, error) {
 		m.Protocol = "jsonrpc"
 	}
 	p := Plugin{ID: m.ID, Name: m.Name, Description: m.Description, Protocol: m.Protocol, Version: m.Version}
+	p.NameEn, p.DescriptionEn, p.GroupMethod = m.NameEn, m.DescriptionEn, m.GroupMethod
+	if m.Editor != nil && (string(m.Editor) == "null" || json.Unmarshal(m.Editor, &p.Editor) != nil) {
+		return Plugin{}, errors.New("editor must be a boolean")
+	}
+	if p.Editor || p.GroupMethod != "" {
+		if m.Protocol != "jsonrpc" || p.Editor && p.GroupMethod != "" {
+			return Plugin{}, errors.New("editor and groupMethod require jsonrpc and are mutually exclusive")
+		}
+		if !validCaption(p.Name) || !validID.MatchString(p.ID) || len(p.ID) > 64 {
+			return Plugin{}, errors.New("invalid tab id or name")
+		}
+		if p.GroupMethod != "" {
+			method, ok := strings.CutPrefix(p.GroupMethod, p.ID+".")
+			if !ok || !validID.MatchString(method) || len(p.GroupMethod) > 128 {
+				return Plugin{}, errors.New("groupMethod must name a method of this plugin")
+			}
+		}
+	}
+	if p.NameEn != "" && !validCaption(p.NameEn) || len(p.DescriptionEn) > 4096 || strings.IndexFunc(p.DescriptionEn, unicode.IsControl) >= 0 {
+		return Plugin{}, errors.New("invalid localized plugin text")
+	}
+	p.Dependencies, err = link.ParseDependencies(m.ID, m.Dependencies)
+	if err != nil {
+		return Plugin{}, err
+	}
 	if m.Icon != nil && validation != launchPlugin {
 		_, data, err := ReadPluginIcon(dir, m.Icon)
 		if err != nil {
 			return Plugin{}, fmt.Errorf("icon: %w", err)
 		}
 		p.Icon = base64.StdEncoding.EncodeToString(data)
+	}
+	if m.Peer != nil && (string(m.Peer) == "null" || json.Unmarshal(m.Peer, &p.Peer) != nil || p.Peer && (p.Protocol != "jsonrpc" || p.Version == "")) {
+		return Plugin{}, errors.New("peer requires a boolean and a versioned JSON-RPC plugin")
 	}
 	if m.Persistent != nil {
 		if string(m.Persistent) == "null" || json.Unmarshal(m.Persistent, &p.Persistent) != nil {
@@ -343,6 +440,10 @@ func parseUsage(raw json.RawMessage) (string, error) {
 	return text, nil
 }
 
+func validCaption(text string) bool {
+	return strings.TrimSpace(text) != "" && utf8.RuneCountInString(text) <= 64 && strings.IndexFunc(text, unicode.IsControl) < 0 && !strings.ContainsAny(text, "\u2028\u2029")
+}
+
 func validateSidebar(sidebar *link.Sidebar) error {
 	if len(sidebar.Buttons) > 16 || len(sidebar.Buttons) == 0 && !sidebar.Folders {
 		return errors.New("sidebar requires buttons (up to 16) or a folder provider")
@@ -354,11 +455,17 @@ func validateSidebar(sidebar *link.Sidebar) error {
 			return fmt.Errorf("invalid or duplicate sidebar button id at index %d", i)
 		}
 		ids[b.ID] = true
+		if b.Region != "" && b.Region != "tab" {
+			return fmt.Errorf("invalid sidebar region for %q", b.ID)
+		}
 		if strings.IndexFunc(b.Title, unicode.IsControl) >= 0 || strings.ContainsAny(b.Title, "\u2028\u2029") {
 			return fmt.Errorf("invalid sidebar title for %q", b.ID)
 		}
 		b.Title = strings.TrimSpace(b.Title)
-		if b.Title == "" || utf8.RuneCountInString(b.Title) > 64 {
+		if b.Icon != "" && (len(b.Icon) > 64 || !validID.MatchString(b.Icon)) {
+			return fmt.Errorf("invalid sidebar icon for %q", b.ID)
+		}
+		if !validCaption(b.Title) || b.TitleEn != "" && !validCaption(b.TitleEn) {
 			return fmt.Errorf("invalid sidebar title for %q", b.ID)
 		}
 	}

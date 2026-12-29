@@ -5,11 +5,11 @@ import (
 	"maps"
 	"strconv"
 
-	"aplaresearch/internal/theme"
 	"aplaresearch/internal/vstheme"
-	"aplaresearch/internal/vuepage"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+	"github.com/solosw/AplaResearch/sdk/theme"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 const darkKey = "builtin:dark"
@@ -134,14 +134,7 @@ func (d *Desktop) syncTheme() {
 	a.colors = colors
 	p = colors.palette(p)
 	d.applyPalette(p)
-	css := colors.css(p)
-	if choice.key == "" && len(values) == 0 {
-		css["chat.requestBackground"] = "#eeece9"
-		css["chat.requestBorder"] = "#d8d5cf"
-		css["chat.sendBackground"] = "#e9b86d"
-		css["chat.sendForeground"] = "#30271c"
-	}
-	d.syncVueTheme(kind, css)
+	d.syncVueTheme(kind, colors.css(p))
 }
 
 func (c themeColors) css(p palette) map[string]string { return theme.Palette(p).CSS(c) }

@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"image"
 	"net"
@@ -19,6 +20,7 @@ import (
 // A client, path and context are immutable once published to page callers.
 type desktopEndpoint struct {
 	name, fingerprint string
+	sshID             string
 	lostAt            atomic.Pointer[time.Time]
 	client            *link.Client
 	snapshot          *link.Snapshot
@@ -35,7 +37,7 @@ type workspaceSession struct {
 	folders        folderRegistry
 	ui             []*uiEntry
 	uiSources      atomic.Pointer[uiSources]
-	terminal       terminalTabs
+	groups         map[string]*tabGroup
 	sidebarSynced  bool
 	*consoleState
 	workspacePage, pluginsPage Page
@@ -287,7 +289,9 @@ func (d *Desktop) display(e *desktopEndpoint, w *workspaceSession) {
 					page.drawn, page.visible = false, false
 				}
 			}
-			d.active.terminal.menu.close()
+			for _, group := range d.active.groups {
+				group.menu.close()
+			}
 			d.active.events = d.events
 		}
 		d.events = sidebarState{}
@@ -351,7 +355,7 @@ func (d *Desktop) updateSnapshot(e *desktopEndpoint, snapshot *link.Snapshot, r 
 		plugins = previous.Plugins
 	}
 	changed := previous == nil || previous.Root != s.Root
-	refresh := changed || !slices.Equal(plugins, s.Plugins) || !reflect.DeepEqual(previous.Sidebars, s.Sidebars)
+	refresh := changed || !slices.EqualFunc(plugins, s.Plugins, link.Plugin.Equal) || !reflect.DeepEqual(previous.Sidebars, s.Sidebars)
 
 	if r.op == "workspace.close" && r.owner != nil {
 		d.removeSession(r.owner)
@@ -416,6 +420,9 @@ func (d *Desktop) adopt(r response) {
 		}
 	}
 	e := &desktopEndpoint{name: endpoint, client: client, fingerprint: r.fingerprint}
+	if r.fingerprint != "" {
+		e.sshID = rand.Text()
+	}
 	d.endpoints = append(d.endpoints, e)
 	client.SetHostHandler(func(ctx context.Context, pluginID, method string, params json.RawMessage) (json.RawMessage, error) {
 		return d.callHost(ctx, client, pluginID, method, params)

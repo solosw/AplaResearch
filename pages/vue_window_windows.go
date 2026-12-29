@@ -29,7 +29,10 @@ var (
 	panelProc      uintptr
 )
 
-func init() { panelProc = windows.NewCallback(edgeWindowProc) }
+var initEdge = sync.OnceFunc(func() {
+	panelProc = windows.NewCallback(edgeWindowProc)
+	registerEdgeHandlers()
+})
 
 // The apartment outlives every page, including a closed page whose creation
 // callback is still pending. Its lifetime ends only at WM_NCDESTROY.

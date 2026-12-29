@@ -16,7 +16,7 @@ func packageServers() error {
 			t := target{goos, arch}
 			name := "apla-core-" + goos + "-" + arch
 			err := buildArchive("servers", name, t.exe("apla-core"), func(output string) error {
-				return t.build("./cmd/apla-core", output)
+				return t.build("./cmd/apla-core", output, buildOptions{})
 			})
 			if err != nil {
 				return err

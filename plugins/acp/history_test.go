@@ -407,8 +407,10 @@ func TestHistoryPagingAndSidebar(t *testing.T) {
 	var menu struct {
 		Result struct {
 			Items []struct {
-				ID, Title string
-				Actions   []struct{ ID, Title, Input, Confirm string }
+				ID, Title, TitleEn, DoubleClick, Menu, Placement string
+				UpdatedAt                                        int64
+				Pinned                                           bool
+				Actions                                          []struct{ ID, Title, TitleEn, Input, Confirm, ConfirmEn, Icon, InlineIcon, Copy, Style string }
 			}
 		}
 	}
@@ -416,7 +418,12 @@ func TestHistoryPagingAndSidebar(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := menu.Result.Items[1]
-	if row.ID != ids[0] || len(row.Actions) != 5 || row.Actions[2].ID != "fork" || row.Actions[3].ID != "archive" || row.Actions[0].ID != "unpin" || row.Actions[1].Input != "会话 00" || !strings.Contains(row.Actions[4].Confirm, "会话 00") || len(menu.Result.Items[0].Actions) != 0 || len(menu.Result.Items[11].Actions) != 0 {
+	if row.ID != ids[0] || row.Title != "会话 00" || !row.Pinned || row.UpdatedAt <= 0 || row.DoubleClick != "rename" || row.Menu != "custom" || len(row.Actions) != 7 ||
+		row.Actions[0].ID != "rename" || row.Actions[0].Input != row.Title || row.Actions[1].ID != "unpin" || row.Actions[1].InlineIcon != "bookmark" ||
+		row.Actions[2].ID != "fork" || row.Actions[3].ID != "archive" || row.Actions[4].Copy != "id" || row.Actions[5].Copy != "title" ||
+		row.Actions[6].Style != "danger" || !strings.Contains(row.Actions[6].Confirm, row.Title) || !strings.Contains(row.Actions[6].ConfirmEn, row.Title) ||
+		menu.Result.Items[0].Placement != "workspaceMenu" || menu.Result.Items[0].TitleEn != "New chat" || menu.Result.Items[11].TitleEn != "More chats…" ||
+		len(menu.Result.Items[0].Actions) != 0 || len(menu.Result.Items[11].Actions) != 0 {
 		t.Fatal(row)
 	}
 	action.Action = "unpin"

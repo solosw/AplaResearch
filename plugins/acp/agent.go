@@ -23,7 +23,10 @@ type planEntry struct {
 }
 
 type event struct {
-	ParentID   string `json:"parentId,omitempty"`
+	sentAttachments
+	Media      *mediaItem `json:"media,omitempty"`
+	image      []byte     // Only between ACP decoding and the SQLite transaction.
+	ParentID   string     `json:"parentId,omitempty"`
 	configured bool
 	Detail     string          `json:"detail,omitempty"`
 	Entries    []planEntry     `json:"entries,omitempty"`
@@ -119,7 +122,7 @@ func runAgent(ctx context.Context, cmd *exec.Cmd, actions <-chan agentAction, em
 	if err := cmd.Start(); err != nil {
 		stdout.Close()
 		output.Close()
-		return err
+		return fmt.Errorf("Agent 启动失败（%w）。请检查当前内核主机上的程序格式、执行权限和所需解释器。", err)
 	}
 	if resume != nil && resume.OnProcess != nil {
 		resume.OnProcess(cmd.Process.Pid)

@@ -88,7 +88,7 @@ func (m *pluginManager) submit(d *Desktop) {
 		return
 	}
 	// Replacing an editor unregisters its views in every workspace on this core.
-	// A URL install has no known ID until the core opens the downloaded ZIP.
+	// A URL install has no known ID until the desktop previews the ZIP.
 	id := req.ID
 	if m.selectedRelease != nil {
 		id = m.selectedRelease.ID
@@ -114,16 +114,13 @@ func (m *pluginManager) submit(d *Desktop) {
 			req.Op, req.ID = "update", r.ID
 		}
 		m.problem = ""
-		d.manageArchive(req, "", r)
+		m.manageArchive(d, req, "")
 	case "drop":
 		p := m.preview
 		if p.plugin.ID == "" || p.owner == nil || p.owner != d.active || d.busy || d.disconnected {
 			return
 		}
-		req.ID, req.ArchiveVersion = p.plugin.ID, p.plugin.Version
-		d.runManagement(p.owner, req.Op, false, func() (*link.Snapshot, error) {
-			return p.upload(req)
-		})
+		m.manageArchive(d, req, "")
 	case "remote":
 		if err := releases.ValidateURL(source); err != nil {
 			m.problem = d.tr(err.Error(), "Use an HTTPS download URL without credentials or a fragment.")
@@ -133,7 +130,7 @@ func (m *pluginManager) submit(d *Desktop) {
 			return
 		}
 		m.problem = ""
-		d.manageArchive(req, source, nil)
+		m.manageArchive(d, req, source)
 	}
 	m.submitted = req.Op
 }

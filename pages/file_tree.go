@@ -48,7 +48,7 @@ type fileNode struct {
 	expanded bool
 }
 
-// Only names returned by files.list or validated single components enter the tree.
+// Only names returned by the editor provider or validated single components enter the tree.
 // The root has no name. Its absolute display path never enters an RPC.
 func (n *fileNode) rel() string {
 	if n.parent == nil {
@@ -182,7 +182,7 @@ func (t *fileTree) syncDirs(request treeRequest, dirs []*fileNode) {
 
 func (t *fileTree) listDir(request treeRequest, dir *fileNode, done func()) {
 	var result struct{ Entries []treeEntry }
-	request("files.list", map[string]string{"path": dir.rel()}, &result, func() {
+	request("list", map[string]string{"path": dir.rel()}, &result, func() {
 		t.replace(dir, result.Entries)
 		done()
 	})
@@ -239,7 +239,7 @@ func (t *fileTree) submit(p *codePage) {
 	var result struct{ OK bool }
 	switch mode {
 	case "delete":
-		p.request("files.delete", map[string]string{"path": n.rel()}, &result, func() {
+		p.request("delete", map[string]string{"path": n.rel()}, &result, func() {
 			if t.clipboard != nil && underFile(t.clipboard.rel(), n.rel()) {
 				t.clipboard = nil
 			}
@@ -254,7 +254,7 @@ func (t *fileTree) submit(p *codePage) {
 			return
 		}
 		from, to := n.rel(), path.Join(n.parent.rel(), name)
-		p.request("files.rename", map[string]string{"path": from, "to": to}, &result, func() {
+		p.request("rename", map[string]string{"path": from, "to": to}, &result, func() {
 			p.renamed(from, to)
 			n.Name = name
 			t.changed()
@@ -268,7 +268,7 @@ func (t *fileTree) submit(p *codePage) {
 		dir := n.directory()
 		e := treeEntry{Name: name, Dir: mode == "folder"}
 		target := path.Join(dir.rel(), name)
-		p.request("files.create", map[string]any{"path": target, "dir": e.Dir}, &result, func() {
+		p.request("create", map[string]any{"path": target, "dir": e.Dir}, &result, func() {
 			t.changed()
 			dir.expanded = true
 			t.listDir(p.request, dir, func() {
@@ -306,7 +306,7 @@ func (t *fileTree) search(p *codePage) {
 		return
 	}
 	var result treeMatches
-	p.request("files.search", map[string]string{"query": q}, &result, func() {
+	p.request("search", map[string]string{"query": q}, &result, func() {
 		t.searched, t.hits = q, result
 		t.results.Position = layout.Position{}
 	})

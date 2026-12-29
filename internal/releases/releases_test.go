@@ -2,10 +2,12 @@ package releases
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -81,9 +83,56 @@ func TestReleaseDownload(t *testing.T) {
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatalf("failed download leaked files: %v, %v", files, err)
 	}
-	for _, bad := range []string{"{}", strings.Replace(index, "files.zip", "../files.zip", 1), strings.Replace(index, "1.10.0", "invalid", 1), strings.Replace(index, "sha256", "unknown", 1), strings.Replace(index, record, record+","+record, 1)} {
+	for _, bad := range []string{"{}", strings.Replace(index, `"asset":`, `"dependencies":null,"asset":`, 1), strings.Replace(index, "files.zip", "../files.zip", 1), strings.Replace(index, "1.10.0", "invalid", 1), strings.Replace(index, "sha256", "unknown", 1), strings.Replace(index, record, record+","+record, 1)} {
 		if _, err := parseIndex(bad); err == nil {
 			t.Errorf("accepted invalid catalog %s", bad)
+		}
+	}
+}
+
+func TestIndexDependencies(t *testing.T) {
+	record := func(id string, deps ...string) Plugin {
+		return Plugin{ID: id, Name: id, Version: "1.2.3", Asset: id + ".zip", SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(id))), Dependencies: deps}
+	}
+	parse := func(plugins ...Plugin) ([]Plugin, error) {
+		t.Helper()
+		raw, err := json.Marshal(map[string][]Plugin{"plugins": plugins})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parseIndex(string(raw))
+	}
+	app, lib, base := record("app", "lib", "base"), record("lib", "base"), record("base")
+	got, err := parse(app, lib, base)
+	if err != nil || len(got) != 3 || !slices.Equal(got[0].Dependencies, app.Dependencies) || !slices.Equal(got[1].Dependencies, lib.Dependencies) || got[2].Dependencies != nil {
+		t.Fatalf("dependency metadata: %+v, %v", got, err)
+	}
+	for name, plugins := range map[string][]Plugin{
+		"missing":             {record("app", "lib"), lib},
+		"wrong case":          {record("app", "Base"), base},
+		"duplicate id":        {base, record("BASE")},
+		"duplicate reference": {record("app", "base", "base"), base},
+		"self":                {record("base", "base")},
+		"cycle":               {app, lib, record("base", "app")},
+		"reserved":            {record("apla.layout")},
+		"invalid":             {record("app", "../../lib")},
+	} {
+		if _, err := parse(plugins...); err == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+	for _, field := range []string{"asset", "version", "digest"} {
+		bad := base
+		switch field {
+		case "asset":
+			bad.Asset = "other.zip"
+		case "version":
+			bad.Version = "latest"
+		case "digest":
+			bad.SHA256 = "deadbeef"
+		}
+		if _, err := parse(app, lib, bad); err == nil {
+			t.Errorf("accepted dependency with invalid %s", field)
 		}
 	}
 }

@@ -12,9 +12,10 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
-	"aplaresearch/internal/pluginworker"
-	"aplaresearch/internal/rpc"
 	"aplaresearch/internal/store"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/rpc"
+	"github.com/solosw/AplaResearch/sdk/workerlock"
 )
 
 const idleLimit = 90 * time.Second
@@ -170,7 +171,7 @@ func (srv *server) reap(ctx context.Context) {
 				return !enabled[id]
 			}
 			for task := range srv.tasks {
-				if task.pinID != "" && disabled(task.pinID) {
+				if disabled(task.plugin) {
 					task.cancel()
 				}
 			}
@@ -213,18 +214,19 @@ func (srv *server) stopWorkers(workspace string) {
 	workers.Wait()
 }
 
-func (srv *server) toggle(ctx context.Context, id string, enabled bool) error {
+func (srv *server) toggle(ctx context.Context, req link.Request) error {
+	id, enabled := req.ID, req.Enabled
 	srv.mu.Lock()
 	p, err := srv.find(id)
 	if err == nil {
-		err = srv.store.SetEnabled(id, enabled)
+		err = srv.store.SetEnabledConfirmed(id, enabled, req.Activation)
 	}
-	if err != nil || enabled || !p.Persistent {
+	if err != nil || enabled {
 		srv.mu.Unlock()
 		return err
 	}
 	for task := range srv.tasks {
-		if task.pinID == id {
+		if task.plugin == id {
 			task.cancel()
 		}
 	}
@@ -233,7 +235,39 @@ func (srv *server) toggle(ctx context.Context, id string, enabled bool) error {
 	closeResidents(old)
 	stop, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pluginworker.StopAll(stop, p.DataPath)
+	// Other cores revoke their own tasks in reap. Do not acknowledge disable
+	// while an old stream, page or RPC still owns the shared installation lock.
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := srv.store.CheckUpdate(id); !errors.Is(err, store.ErrRunning) {
+			return err
+		}
+		// A retiring RPC in another core may still be registering a worker.
+		// Pin before rechecking: re-enable requires an exclusive run lock, so
+		// StopAll cannot accidentally terminate a new generation's workers.
+		if p.Persistent {
+			pin, err := workerlock.HoldWorker(p.DataPath, id)
+			if err != nil {
+				return err
+			}
+			enabled := srv.store.Enabled(id)
+			if !enabled {
+				err = pluginworker.StopAll(stop, p.DataPath)
+			}
+			pin.Close()
+			if enabled || err != nil {
+				return err
+			}
+		} else if srv.store.Enabled(id) {
+			return nil
+		}
+		select {
+		case <-stop.Done():
+			return store.ErrRunning
+		case <-tick.C:
+		}
+	}
 }
 
 func (srv *server) processRequest(ctx context.Context, stream net.Conn, req link.Request) error {

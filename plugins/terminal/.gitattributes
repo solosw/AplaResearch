@@ -1,0 +1,4 @@
+# Preserve the pinned npm bundles on checkouts with core.autocrlf.
+xterm.js -text
+addon-fit.js -text
+xterm.css -text

@@ -10,7 +10,7 @@ const labels = {
   path: tr('命令名或程序的绝对路径', 'Command name or absolute path'),
   args: tr('启动参数', 'Arguments'), lines: tr('每行一个，无需引号', 'One per line, no quotes needed'),
   warning: tr('参数以明文保存，请勿填写密码或密钥。', 'Arguments are stored as plain text. Keep secrets out.'),
-  shared: tr('此内核的所有对话共享配置，已有连接不受影响。', 'Shared across chats on this core. Active connections keep their settings.'),
+  shared: tr('此内核的所有对话共享配置。首次连接时，插件会自动下载默认的 OpenCode。', 'Shared across chats on this core. The plugin downloads the default OpenCode agent on first connection.'),
   duplicate: tr('该名称已存在，请从列表选择它进行编辑。', 'Name already in use. Select that profile to edit it.'),
   save: tr('保存', 'Save'), copy: tr('另存为新配置', 'Save as new'), reset: tr('撤销修改', 'Revert'),
   saving: tr('保存中…', 'Saving…'), saved: tr('已保存', 'Saved'), loading: tr('正在读取配置…', 'Loading profiles…'),
@@ -23,9 +23,12 @@ function errorMessage(error) {
     ['密码或密钥', 'Remove passwords and keys. Sign in with the Agent’s own tools.'],
     ['名称和程序', 'Use a name of up to 120 bytes and a command name or absolute path.'],
     ['另一个窗口', 'Another window is saving. Try again shortly.'],
-    ['配置文件无效', 'The Agent configuration file is invalid.'],
+    ['配置文件无效', 'Invalid Agent profiles. Back up and repair agents.json in the plugin data directory, or move it aside and reopen settings to restore presets.'],
     ['超过 64 KiB', 'Agent profiles exceed the 64 KiB limit.'],
     ['工作区不匹配', 'The workspace changed. Reopen settings.'],
+    ['未找到启动程序', 'Command not found. Install the Agent on the core host or enter the absolute path to its executable.'],
+    ['启动程序不可执行', 'Cannot execute this file. Check its type and permissions on the core host or choose another program.'],
+    ['启动程序的绝对路径', 'Use an absolute path or a command name. Enter arguments separately.'],
   ]
   return messages.find(([text]) => error.message.includes(text))?.[1] || error.message
 }
@@ -42,6 +45,10 @@ export default {
   computed: {
     editor() { return this.drafts.get(this.selected) },
     name() { return this.editor.name.trim() },
+    programWarning() {
+      const agent = this.agents.find(a => a.name === this.selected)
+      if (agent?.problem && agent.command === this.editor.command.trim()) return errorMessage({ message: agent.problem })
+    },
     duplicate() { return this.name !== this.selected && this.agents.some(a => a.name === this.name) },
     dirty() {
       const original = fields(this.agents.find(a => a.name === this.selected))
@@ -105,10 +112,10 @@ export default {
         </nav>
       </aside>
       <section class="editor" @input="saved = false; error = ''">
-        <label>{{ labels.name }}<input ref="name" name="name" autocomplete="off" v-model="editor.name" :disabled="pending" placeholder="Codex" required></label>
+        <label>{{ labels.name }}<input ref="name" name="name" autocomplete="off" v-model="editor.name" :disabled="pending" placeholder="OpenCode" required></label>
         <label>{{ labels.command }}<input name="command" autocomplete="off" v-model="editor.command" :disabled="pending" :placeholder="labels.path" spellcheck="false" required></label>
         <label>{{ labels.args }} <small>{{ labels.lines }}</small>
-          <textarea name="args" v-model="editor.args" :disabled="pending" rows="2" spellcheck="false" placeholder="--acp"></textarea>
+          <textarea name="args" v-model="editor.args" :disabled="pending" rows="2" spellcheck="false" placeholder="acp"></textarea>
         </label>
         <div class="note">{{ labels.warning }}</div>
         <footer>
@@ -117,6 +124,7 @@ export default {
           <button type="button" :disabled="!dirty || pending" @click="revert">{{ labels.reset }}</button>
           <button class="primary" :disabled="!canSave" @click="save">{{ pending ? labels.saving : selected && name !== selected ? labels.copy : labels.save }}</button>
         </footer>
+        <small v-if="programWarning" role="alert">{{ programWarning }}</small>
         <small>{{ labels.shared }}</small>
       </section>
     </main>

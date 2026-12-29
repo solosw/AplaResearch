@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"aplaresearch/internal/rpc"
+	"github.com/solosw/AplaResearch/sdk/rpc"
 )
 
 func TestJSONText(t *testing.T) {
@@ -36,12 +36,12 @@ func TestManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var m struct {
-		ID, Name, Version string
-		Persistent        bool
-		Entries           map[string]string
-		Sidebar           json.RawMessage
+		ID, Name, NameEn, DescriptionEn, Version string
+		Persistent, Editor                       bool
+		Entries                                  map[string]string
+		Sidebar                                  json.RawMessage
 	}
-	if json.Unmarshal(b, &m) != nil || m.ID != "files" || m.Name != "文件" || m.Version != "1.5.2" || !m.Persistent || len(m.Entries) != 6 || m.Sidebar != nil {
+	if json.Unmarshal(b, &m) != nil || m.ID != "files" || m.Name != "文件" || m.NameEn != "Files" || m.DescriptionEn == "" || !m.Editor || m.Version != "1.6.0" || !m.Persistent || len(m.Entries) != 6 || m.Sidebar != nil {
 		t.Fatalf("manifest: %+v", m)
 	}
 	for _, platform := range []string{"darwin", "linux", "windows"} {
@@ -77,7 +77,7 @@ func TestRPC(t *testing.T) {
 	if slices.Contains(registration.Methods, "sidebar.activate") {
 		t.Fatal("Files must not register a sidebar action")
 	}
-	for _, method := range []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.rename", "files.delete", "files.search"} {
+	for _, method := range []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search"} {
 		if !slices.Contains(registration.Methods, method) {
 			t.Errorf("missing %s", method)
 		}
@@ -118,6 +118,9 @@ func TestRPC(t *testing.T) {
 		t.Fatal(result)
 	}
 	path := map[string]any{"path": "b"}
+	if result := call("paste", map[string]any{"path": "b", "destination": "", "cut": false}); result["path"] != "b copy" {
+		t.Fatal(result)
+	}
 	before := call("read", path)
 	if before["text"] != "" || before["revision"] != digest(nil) {
 		t.Fatal(before)

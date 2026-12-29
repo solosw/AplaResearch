@@ -12,28 +12,27 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
 
 	"aplaresearch/internal/link"
+	"github.com/solosw/AplaResearch/sdk"
 	"golang.org/x/mod/semver"
 )
 
 const latest = "https://github.com/solosw/AplaResearch/releases/latest/download/"
 const maxIndexSize = 1 << 20
 
-var pluginID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
-
 type Plugin struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Version     string `json:"version"`
-	Description string `json:"description"`
-	Icon        string `json:"icon,omitempty"`
-	Asset       string `json:"asset"`
-	SHA256      string `json:"sha256"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Version      string   `json:"version"`
+	Description  string   `json:"description"`
+	Dependencies []string `json:"dependencies,omitempty"`
+	Icon         string   `json:"icon,omitempty"`
+	Asset        string   `json:"asset"`
+	SHA256       string   `json:"sha256"`
 }
 
 func (p Plugin) NewerThan(version string) bool {
@@ -42,7 +41,7 @@ func (p Plugin) NewerThan(version string) bool {
 
 func (p Plugin) valid() bool {
 	digest, err := hex.DecodeString(p.SHA256)
-	return err == nil && len(digest) == sha256.Size && pluginID.MatchString(p.ID) && p.Asset == p.ID+".zip" && strings.TrimSpace(p.Name) != "" && semver.IsValid("v"+strings.TrimPrefix(p.Version, "v"))
+	return err == nil && len(digest) == sha256.Size && sdk.ValidPluginID(p.ID) && p.Asset == p.ID+".zip" && strings.TrimSpace(p.Name) != "" && semver.IsValid("v"+strings.TrimPrefix(p.Version, "v"))
 }
 
 func ValidateURL(raw string) error {
@@ -110,26 +109,44 @@ func List(ctx context.Context) ([]Plugin, error) {
 
 func parseIndex(data string) ([]Plugin, error) {
 	var index struct {
-		Plugins []Plugin `json:"plugins"`
+		Plugins []struct {
+			Plugin
+			Dependencies json.RawMessage `json:"dependencies"`
+		} `json:"plugins"`
 	}
 	if json.Unmarshal([]byte(data), &index) != nil || index.Plugins == nil {
 		return nil, errors.New("官方插件列表格式无效")
 	}
 	seen := map[string]bool{}
-	for _, p := range index.Plugins {
+	plugins := make([]Plugin, 0, len(index.Plugins))
+	ids := make([]string, 0, len(index.Plugins))
+	graph := make(map[string][]string, len(index.Plugins))
+	for _, record := range index.Plugins {
+		p := record.Plugin
 		id := strings.ToLower(p.ID)
 		if !p.valid() || seen[id] {
 			return nil, errors.New("官方插件信息不完整或 ID 重复")
 		}
 		seen[id] = true
+		deps, err := link.ParseDependencies(p.ID, record.Dependencies)
+		if err != nil {
+			return nil, fmt.Errorf("官方插件 %s 的依赖无效：%w", p.ID, err)
+		}
+		p.Dependencies = deps
+		plugins = append(plugins, p)
+		ids = append(ids, p.ID)
+		graph[p.ID] = p.Dependencies
 	}
-	return index.Plugins, nil
+	if _, err := link.DependencyOrder(ids, graph); err != nil {
+		return nil, fmt.Errorf("官方插件依赖无效：%w", err)
+	}
+	return plugins, nil
 }
 
 // Download returns a closed, private temporary file owned by the caller.
 func Download(ctx context.Context, address string, official *Plugin) (string, error) {
 	if official != nil {
-		if !official.valid() {
+		if !official.valid() || link.ValidateDependencies(official.ID, official.Dependencies) != nil {
 			return "", errors.New("官方插件记录无效，请刷新列表")
 		}
 		address = latest + official.Asset

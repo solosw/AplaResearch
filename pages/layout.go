@@ -144,7 +144,7 @@ var (
 	expandIcon    = navIcon(icons.NavigationChevronLeft)
 	collapseIcon  = navIcon(icons.NavigationChevronRight)
 	hostIcon      = navIcon(icons.HardwareDesktopMac)
-	chatIcon      = navIcon(icons.CommunicationChatBubbleOutline)
+	messageIcon   = navIcon(icons.CommunicationChatBubbleOutline)
 )
 
 func glyph(icon *widget.Icon, size unit.Dp, fg color.NRGBA) W {
@@ -299,17 +299,17 @@ func (d *Desktop) treeLabel(text string, fg color.NRGBA, heading bool) W {
 
 func (d *Desktop) pluginEntry(g C, item sidebarItem, w *workspaceSession) D {
 	title := d.sidebarItemTitle(item)
-	chat := item.Folder == "" && item.Plugin == "acp" && item.ID == "chat"
+	prominent := item.Folder == "" && item.Icon != ""
 	g.Constraints.Min.X = g.Constraints.Max.X
 	label := func(c listText) W {
 		fg := c.normal
-		if item.Active && !item.chatRecord() {
+		if item.Active && item.UpdatedAt == 0 {
 			fg = c.accent
 		}
 		if item.Folder == "" {
 			custom := d.pluginIcon(w, item.Plugin)
-			if chat {
-				icon := d.pluginIcons.widget(custom, 17, glyph(chatIcon, 17, fg))
+			if prominent {
+				icon := d.pluginIcons.widget(custom, 17, glyph(itemGlyph(item.Icon), 17, fg))
 				return inset(11, 8, row(8, fixed(icon), grow(d.treeLabel(title, fg, true))))
 			}
 			icon := d.pluginIcons.widget(custom, 16, glyph(toolIcons["apla.plugins"], 16, fg))
@@ -317,13 +317,9 @@ func (d *Desktop) pluginEntry(g C, item sidebarItem, w *workspaceSession) D {
 		}
 		left := unit.Dp(28)
 		text := d.treeLabel(title, fg, false)
-		if item.chatRecord() {
-			name, _, pinned := item.chatLabel()
-			text = d.treeLabel(name, fg, false)
-			if pinned {
-				left = 8
-				text = row(6, fixed(glyph(workspacePin, 14, c.muted)), grow(text))
-			}
+		if item.Pinned {
+			left = 8
+			text = row(6, fixed(glyph(workspacePin, 14, c.muted)), grow(text))
 		}
 		return func(g C) D {
 			return layout.Inset{Left: left, Right: 4}.Layout(g, func(g C) D {
@@ -348,10 +344,10 @@ func (d *Desktop) pluginEntry(g C, item sidebarItem, w *workspaceSession) D {
 				d.activateSessionItem(w, item)
 			}
 		}
-		if rename := item.menu.rename(); item.chatRecord() && rename != nil {
+		if item.doubleClick != nil {
 			if click, ok := d.button("layout:" + key).Update(g); ok {
 				if click.NumClicks == 2 {
-					d.startItemPrompt(g, w, item, rename)
+					d.invokeItemAction(g, w, item, item.doubleClick)
 				} else {
 					activate()
 				}
@@ -363,7 +359,7 @@ func (d *Desktop) pluginEntry(g C, item sidebarItem, w *workspaceSession) D {
 		disabled := d.color("disabledForeground", d.colors.Muted)
 		content = label(listText{normal: disabled, accent: disabled})
 	}
-	if chat {
+	if prominent {
 		edge := d.color("button.border", d.colors.Border)
 		bg := d.color("button.secondaryBackground", d.colors.Surface)
 		if item.Active {
@@ -455,7 +451,7 @@ func (d *Desktop) folderTree(g C) D {
 				items = d.sessionItems(w)
 			}
 			for _, item := range items {
-				if item.newChatAction() {
+				if item.workspaceMenu {
 					continue
 				}
 				rows = d.itemRows(rows, w, item, func(g C) D { return d.pluginEntry(g, item, w) })
@@ -714,7 +710,7 @@ func (d *Desktop) workspaceHeader(g C, tabs W, active *uiEntry) D {
 		if visible {
 			title = d.tr("隐藏", "Hide ") + name
 		}
-		if i == 1 && visible && (active == nil || active.pinnedFiles()) {
+		if i == 1 && visible && (active == nil || active.pinnedEditor()) {
 			icon = inset(4, 6, glyph(closeIcon, 17, fg))
 		}
 		if last {

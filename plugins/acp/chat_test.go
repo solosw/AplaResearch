@@ -7,10 +7,105 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestOpenCodeProfiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	info, err := (&chat{}).call(t.Context(), "chat.info", params{})
+	if err != nil || info.(map[string]any)["preferred"] != "OpenCode" {
+		t.Fatal(info, err)
+	}
+	list, err := profiles()
+	if err != nil || len(list) != 1 || !list[0].matches(profile{"OpenCode", "opencode", []string{"acp"}}) {
+		t.Fatal(list, err)
+	}
+	if _, err := os.Stat("opencode"); !os.IsNotExist(err) {
+		t.Fatal("reading settings must not install OpenCode", err)
+	}
+	legacy := []profile{{"Claude Code", "claude-agent-acp", nil}, {"Codex", "my-codex", []string{"custom"}}, {"Gemini CLI", "gemini", []string{"--acp"}}, defaultAgent, {"Local", "my-agent", nil}}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configFile, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	list, err = profiles()
+	if err != nil || len(list) != 3 || !list[0].matches(defaultAgent) || !list[1].matches(legacy[1]) || !list[2].matches(legacy[4]) {
+		t.Fatal(list, err)
+	}
+	if got, err := os.ReadFile(configFile); err != nil || !bytes.Equal(data, got) {
+		t.Fatal("reading profiles changed the file", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := profile{"OpenCode", exe, []string{"acp"}}
+	if err := saveProfile(custom); err != nil {
+		t.Fatal(err)
+	}
+	if p, path, err := configuredAgent(custom.Name); err != nil || path != exe || !p.matches(custom) {
+		t.Fatal(p, path, err)
+	}
+}
+
+func TestOpenCodeConnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix test peer wrapper")
+	}
+	t.Chdir(t.TempDir())
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := openCodePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := fmt.Sprintf(`#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = acp ] && [ "$OPENCODE_DISABLE_AUTOUPDATE" = 1 ] || exit 1
+exec %q '-test.run=^TestChatPeer$' -- %q
+`, peer, filepath.Base(workspace))
+	if err = os.WriteFile(path, []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := &chat{workspace: workspace}
+	defer c.close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err = c.call(ctx, "chat.connect", params{Agent: profile{Name: "OpenCode"}}); err != nil {
+		t.Fatal(err)
+	}
+	for after := 0; ctx.Err() == nil; {
+		result, err := c.poll(ctx, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := result.(map[string]any)
+		after = r["after"].(int)
+		for _, e := range r["events"].([]event) {
+			if e.Kind == "ready" && e.Text == "test peer" {
+				return
+			}
+			if e.Kind == "error" || strings.Contains(e.Text, "下载") {
+				t.Fatal(e.Text)
+			}
+		}
+	}
+	t.Fatal(ctx.Err())
+}
 
 func TestPreferredInstalledAgent(t *testing.T) {
 	t.Chdir(t.TempDir())
@@ -29,6 +124,80 @@ func TestPreferredInstalledAgent(t *testing.T) {
 	info, err := (&chat{}).call(t.Context(), "chat.info", params{})
 	if err != nil || info.(map[string]any)["preferred"] != "Local" {
 		t.Fatalf("preferred agent: %v, %v", info, err)
+	}
+}
+
+func TestAgentProgramChecks(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	program := filepath.Join(dir, "local agent.exe")
+	p := params{Agent: profile{Name: "Local", Command: program}, Window: "missing-agent-window", Text: "hello"}
+	c := chat{workspace: t.TempDir()}
+	check := func(method, want string) {
+		t.Helper()
+		result, err := c.call(t.Context(), method, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(result)
+		var info struct {
+			Agents    []struct{ Name, Command, Problem string }
+			Preferred string
+		}
+		if err != nil || json.Unmarshal(data, &info) != nil || len(info.Agents) != 1 {
+			t.Fatalf("%s: %s %v", method, data, err)
+		}
+		a := info.Agents[0]
+		if a.Command != program || a.Name != "Local" || (want == "" && (a.Problem != "" || info.Preferred != "Local")) ||
+			(want != "" && (!strings.Contains(a.Problem, want) || info.Preferred != "")) {
+			t.Fatalf("%s: %+v", method, info)
+		}
+	}
+	if err := os.WriteFile(configFile, []byte(`[{"name":"Local","command":"previous"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("chat.save", "绝对路径")
+	if data, err := os.ReadFile(configFile); err != nil || bytes.Contains(data, []byte("problem")) {
+		t.Fatalf("unexpected saved profile: %s %v", data, err)
+	}
+	for _, method := range []string{"chat.connect", "chat.send"} {
+		if _, err := relay(c.workspace, method, p); err == nil || !strings.Contains(err.Error(), "未找到启动程序") {
+			t.Fatalf("%s missing worker preflight: %v", method, err)
+		}
+	}
+	if _, err := c.call(t.Context(), "chat.connect", params{Agent: profile{Name: "Removed"}}); err == nil || !strings.Contains(err.Error(), "新建配置") {
+		t.Fatalf("missing profile: %v", err)
+	}
+	if _, err := agentPath(dir); err == nil {
+		t.Fatal("directory accepted as a program")
+	}
+	if runtime.GOOS == "windows" {
+		return // Unix executable bits and shebangs below.
+	}
+	if err := os.WriteFile(program, []byte("#!/bin/sh\n: > started\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("chat.info", "执行权限")
+	if err := os.Chmod(program, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check("chat.info", "")
+	if _, err := os.Stat("started"); !os.IsNotExist(err) {
+		t.Fatal("inspecting profiles ran the Agent")
+	}
+	t.Setenv("PATH", dir)
+	for _, name := range []string{filepath.Base(program), "./local agent.exe", ".."} {
+		if path, err := agentPath(name); err == nil {
+			t.Fatalf("accepted untrusted or invalid program %q as %q", name, path)
+		}
+	}
+	if err := os.Chmod(program, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"chat.connect", "chat.send"} {
+		if _, err := c.call(t.Context(), method, p); err == nil || !strings.Contains(err.Error(), "执行权限") || c.running != nil {
+			t.Fatalf("%s did not recheck permissions: %v", method, err)
+		}
 	}
 }
 

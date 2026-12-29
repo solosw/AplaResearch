@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"aplaresearch/internal/vuepage"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 // Drive the same component that ships with the plugin. Test text is handled by
@@ -104,6 +104,13 @@ func TestHistoryActionsBrowser(t *testing.T) {
 	}
 	t.Chdir(t.TempDir())
 	c := &chat{workspace: t.TempDir()}
+	data, err := json.Marshal([]profile{{Name: "Demo", Command: c.workspace + "/missing-agent"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(configFile, data, 0600); err != nil {
+		t.Fatal(err)
+	}
 	id, err := reservePage(c.workspace, "right", false)
 	if err != nil {
 		t.Fatal(err)
@@ -125,9 +132,11 @@ const until = async condition => {
 }
 ;(async()=>{
  await until(()=>el('.selector') && !el('[title="对话历史"]').disabled)
+ await until(()=>el('.alert')?.textContent.includes('未找到启动程序'))
  el('[title="Agent 设置"]').click();await until(()=>el('.dialog input'))
  const name=el('.dialog input');name.value='测试名称';name.dispatchEvent(new Event('input'))
  el('.dialog .primary').click();await until(()=>el('.selector').textContent.includes('测试名称')&&!el('[title="对话历史"]').disabled)
+ await until(()=>el('.alert')?.textContent.includes('配置已保存。未找到启动程序'))
  const draft=el('.composer textarea');draft.value='保留草稿';draft.dispatchEvent(new Event('input'))
  const more=async label=>{
    await until(()=>el('.record-more') && !el('.record-more').disabled && !el('.record-menu'))

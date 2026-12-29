@@ -20,7 +20,7 @@ func registerHandler[T any](iid string) {
 	})
 }
 
-func init() {
+func registerEdgeHandlers() {
 	registerHandler[wv.ICoreWebView2Controller]("{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}")
 	registerHandler[wv.ICoreWebView2NavigationStartingEventArgs]("{9ADBE429-F36D-432B-9DDC-F8881FBD76E3}")
 	registerHandler[wv.ICoreWebView2NavigationCompletedEventArgs]("{D33A35BF-1C49-4F98-93AB-006E0533FE1C}")

@@ -117,6 +117,39 @@ func TestBrowseAndSidebarSnapshot(t *testing.T) {
 			t.Fatal("disabled sidebar still present")
 		}
 	}
+	fixture(t, s.Root, "helper", "jsonrpc", "helper")
+	manifest = manifest[:len(manifest)-1] + `,"dependencies":["helper"]}`
+	if err := os.WriteFile(filepath.Join(s.Root, "Plugins", "demo", "plugin.json"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := link.ActivationPlan(snap.Plugins, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []link.Request{
+		{Op: "enable", ID: "demo", Enabled: true},
+		{Op: "enable.confirmed", ID: "demo", Enabled: true},
+		{Op: "enable.confirmed", ID: "demo", Enabled: true, Activation: old},
+	} {
+		if _, err := c.Update(ctx, req); err == nil || s.Enabled("demo") || s.Enabled("helper") {
+			t.Fatal("enabled an unconfirmed dependency")
+		}
+	}
+	snap, err = c.Update(ctx, link.Request{Op: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := link.ActivationPlan(snap.Plugins, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err = c.Update(ctx, link.Request{Op: "enable.confirmed", ID: "demo", Enabled: true, Activation: plan})
+	if err != nil || !snap.PluginDependencies || len(snap.Plugins) != 2 || !slices.Equal(snap.Plugins[0].Dependencies, []string{"helper"}) || !snap.Plugins[0].Enabled || !snap.Plugins[1].Enabled {
+		t.Fatalf("missing plugin dependencies: %+v %v", snap, err)
+	}
+	if _, err := c.Update(ctx, link.Request{Op: "enable", ID: "helper"}); err == nil {
+		t.Fatal("disabled a required plugin")
+	}
 	if _, err := os.Stat(filepath.Join(s.Root, "Data", "demo", "ran")); !os.IsNotExist(err) {
 		t.Fatal("listing or enabling ran plugin")
 	}
@@ -221,13 +254,12 @@ func TestExternalLifecycle(t *testing.T) {
 		t.Fatalf("active stream did not block update: %v", err)
 	}
 	update(link.Request{Op: "enable", ID: "demo"})
-	reject(link.Request{Op: "uninstall", ID: "demo"})
-	// Wait for the server's FIN after it has reaped the process.
-	if _, err := io.WriteString(ch, "done\n"); err != nil {
-		t.Fatal(err)
+	ch.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := ch.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("disabled stream did not finish: %d, %v", n, err)
 	}
-	if _, err := io.ReadAll(ch); err != nil {
-		t.Fatal(err)
+	if err := s.CheckUpdate("demo"); err != nil {
+		t.Fatalf("disable returned before releasing installation: %v", err)
 	}
 	ch.Close()
 	if _, err := client.OpenStream(ctx, "demo"); err == nil {

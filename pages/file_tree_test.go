@@ -72,7 +72,7 @@ func TestFileTreeSyncExpanded(t *testing.T) {
 	src.children[0].expanded = true
 	var pending func(string, string)
 	request := func(method string, params, result any, done func()) bool {
-		if method != "files.list" || pending != nil {
+		if method != "list" || pending != nil {
 			t.Fatalf("unexpected or concurrent request %s", method)
 		}
 		pending = func(want, response string) {

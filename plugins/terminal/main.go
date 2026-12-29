@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,9 @@ import (
 
 //go:embed page.js
 var pageJS string
+
+//go:embed build.json
+var buildJSON []byte
 
 var methods = []string{"terminal.start", "terminal.poll", "terminal.input", "terminal.resize", "terminal.ping", "terminal.close"}
 
@@ -47,12 +51,27 @@ func module() (string, error) {
 		return "", err
 	}
 	// The packager places the executable in bin/<platform>/.
-	dir := filepath.Join(filepath.Dir(exe), "..", "..")
+	return loadModule(filepath.Join(filepath.Dir(exe), "..", ".."))
+}
+
+func loadModule(dir string) (string, error) {
+	var build struct{ AssetsSHA256 map[string]string }
+	if err := json.Unmarshal(buildJSON, &build); err != nil {
+		return "", errors.New("终端资源校验清单无效，请重新安装完整的终端插件包")
+	}
 	var source string
 	for _, asset := range []string{"xterm.js", "addon-fit.js", "xterm.css"} {
-		data, err := os.ReadFile(filepath.Join(dir, asset))
+		path := filepath.Join(dir, asset)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return "", fmt.Errorf("终端资源 %s 缺失或无效，请重新安装完整的终端插件包", asset)
+		}
+		data, err := os.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("请安装完整的终端插件包: %w", err)
+			return "", fmt.Errorf("无法读取终端资源 %s，请检查文件权限或重新安装终端插件", asset)
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(data)) != build.AssetsSHA256[asset] {
+			return "", fmt.Errorf("终端资源 %s 的 SHA-256 校验失败，请重新安装完整的终端插件包", asset)
 		}
 		if asset == "xterm.css" {
 			css, _ := json.Marshal(string(data))
@@ -72,7 +91,7 @@ func register(in *bufio.Scanner, out *json.Encoder, load func() (string, error))
 	}
 	page := map[string]any{
 		"id": "shell-" + rand.Text(), "title": filepath.Base(shellExecutable()), "region": "tab", "open": true,
-		"entry": "page.js", "source": source, "methods": methods,
+		"entry": "page.js", "source": source, "methods": append(slices.Clone(methods), "terminal.badge"), "background": true,
 	}
 	if err := out.Encode(map[string]any{"jsonrpc": "2.0", "id": "tab", "method": "apla.layout.registerPage", "params": page}); err != nil {
 		return err

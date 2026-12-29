@@ -12,24 +12,24 @@ import (
 )
 
 type sidebarItem struct {
-	Plugin, ID, Title, Folder string
-	Active, Disabled          bool
-	registered                *folderEntry
-	menu                      *itemMenu
+	Plugin, ID, Title, TitleEn, Folder, Icon string
+	UpdatedAt                                int64
+	Pinned, workspaceMenu, customMenu        bool
+	doubleClick                              *itemAction
+	Active, Disabled                         bool
+	registered                               *folderEntry
+	menu                                     *itemMenu
+}
+
+func (d *Desktop) sidebarText(title, titleEn string) string {
+	if titleEn != "" {
+		return d.tr(title, titleEn)
+	}
+	return title
 }
 
 func (d *Desktop) sidebarItemTitle(item sidebarItem) string {
-	if item.Plugin == "acp" && item.registered == nil {
-		switch {
-		case item.ID == "chat" && item.Title == "AI 对话":
-			return d.tr("AI 对话", "AI chat")
-		case item.ID == "new" && item.Title == "新建对话":
-			return d.tr("新建对话", "New chat")
-		case item.ID == "history" && item.Title == "查看更多对话…":
-			return d.tr("查看更多对话…", "More chats…")
-		}
-	}
-	return item.Title
+	return d.sidebarText(item.Title, item.TitleEn)
 }
 
 // A sidebar action may open a page instead of returning text. Preserve the active
@@ -43,8 +43,43 @@ type sidebarTarget struct {
 }
 
 type sidebarListItem struct {
-	ID, Title string
-	Actions   json.RawMessage
+	ID, Title, TitleEn, Icon     string
+	UpdatedAt                    int64
+	Pinned                       bool
+	Placement, Menu, DoubleClick string
+	Actions                      json.RawMessage
+}
+
+// Keep legacy rows readable when their optional commands are malformed.
+func (i sidebarListItem) item(plugin, folder string) (sidebarItem, error) {
+	item := sidebarItem{Plugin: plugin, ID: i.ID, Title: i.Title, Folder: folder}
+	menu, err := parseItemMenu(i.Actions)
+	if err != nil {
+		return item, err
+	}
+	invalid := errors.New("无效的工作区子项信息")
+	if i.TitleEn != "" && !validUITitle(i.TitleEn) || i.Icon != "" && !validUIID(i.Icon) || i.UpdatedAt < 0 {
+		return item, invalid
+	}
+	if i.Placement != "" && (i.Placement != "workspaceMenu" || menu != nil || !validUITitle(i.Title) || !validUIID(i.ID)) {
+		return item, invalid
+	}
+	if menu != nil && (!validSettingText(i.ID) || !validSettingText(i.Title)) || i.Menu != "" && (i.Menu != "custom" || menu == nil) {
+		return item, invalid
+	}
+	if i.DoubleClick != "" {
+		if menu == nil {
+			return item, invalid
+		}
+		n := slices.IndexFunc(menu.actions, func(a itemAction) bool { return a.id == i.DoubleClick })
+		if n < 0 {
+			return item, invalid
+		}
+		item.doubleClick = &menu.actions[n]
+	}
+	item.TitleEn, item.Icon, item.Pinned, item.UpdatedAt = i.TitleEn, i.Icon, i.Pinned, i.UpdatedAt
+	item.menu, item.customMenu, item.workspaceMenu = menu, i.Menu == "custom", i.Placement == "workspaceMenu"
+	return item, nil
 }
 
 type sidebarActionCall struct {
@@ -76,6 +111,7 @@ type sidebarSource struct {
 type sidebarState struct {
 	client         *link.Client
 	buttons        []sidebarItem
+	tabs           []*uiEntry
 	providers      []string
 	sources        map[string]*sidebarSource
 	ctx            context.Context
@@ -155,14 +191,14 @@ func (d *Desktop) syncSessionSidebar(w *workspaceSession, s *link.Snapshot) {
 	// Keep outstanding requests and cached results for unchanged plugins.
 	previous := e.sources
 	e.sources = make(map[string]*sidebarSource)
-	e.buttons, e.providers = nil, nil
+	e.buttons, e.providers, e.tabs = nil, nil, nil
 	for _, entry := range s.Sidebars {
 		i := slices.IndexFunc(s.Plugins, func(p link.Plugin) bool { return p.ID == entry.Plugin && p.Enabled && p.Protocol == "jsonrpc" })
 		if i < 0 {
 			continue
 		}
 		source := previous[entry.Plugin]
-		if source == nil || source.plugin != s.Plugins[i] || source.entry.Folders != entry.Folders || !slices.Equal(source.entry.Buttons, entry.Buttons) || (w != nil && !w.currentUISource(source.ctx, entry.Plugin)) {
+		if source == nil || !source.plugin.Equal(s.Plugins[i]) || source.entry.Folders != entry.Folders || !slices.Equal(source.entry.Buttons, entry.Buttons) || (w != nil && !w.currentUISource(source.ctx, entry.Plugin)) {
 			entry.Buttons = slices.Clone(entry.Buttons)
 			source = &sidebarSource{plugin: s.Plugins[i], entry: entry, loading: make(map[string]bool)}
 			ctx := e.ctx
@@ -173,11 +209,13 @@ func (d *Desktop) syncSessionSidebar(w *workspaceSession, s *link.Snapshot) {
 		}
 		e.sources[entry.Plugin] = source
 		for _, b := range entry.Buttons {
-			// Older packages also declared these center tools in the sidebar.
-			if entry.Plugin == b.ID && (b.ID == "files" || b.ID == "terminal") {
+			if b.Region == "tab" {
+				if w != nil && w.path != "" {
+					e.tabs = append(e.tabs, &uiEntry{UIItem: UIItem{ID: b.ID, Title: b.Title}, titleEn: b.TitleEn, owner: entry.Plugin, key: uiKey(w, entry.Plugin, b.ID), region: UITab})
+				}
 				continue
 			}
-			e.buttons = append(e.buttons, sidebarItem{Plugin: entry.Plugin, ID: b.ID, Title: b.Title})
+			e.buttons = append(e.buttons, sidebarItem{Plugin: entry.Plugin, ID: b.ID, Title: b.Title, TitleEn: b.TitleEn, Icon: b.Icon})
 		}
 		if entry.Folders {
 			e.providers = append(e.providers, entry.Plugin)
@@ -404,7 +442,7 @@ func (e *sidebarState) stopAction() {
 // visible or hidden sidebar result. Only the current menu can dispatch them.
 func (d *Desktop) runItemAction(w *workspaceSession, item sidebarItem, action *itemAction, value string) {
 	e := d.eventsFor(w)
-	if item.menu == nil || item.Disabled || item.Folder == "" || e.ctx == nil || e.ctx.Err() != nil || e.client == nil || d.sessionChanging(w) {
+	if action.copyField != "" || item.menu == nil || item.Disabled || item.Folder == "" || e.ctx == nil || e.ctx.Err() != nil || e.client == nil || d.sessionChanging(w) {
 		return
 	}
 	if w != nil {
@@ -457,9 +495,15 @@ func (d *Desktop) runItemAction(w *workspaceSession, item sidebarItem, action *i
 
 func (d *Desktop) callSidebar(e *sidebarState, ctx context.Context, method string, params map[string]string, reply sidebarReply) {
 	client, replies, invalidate := e.client, e.replies, d.invalidate
+	var version string
+	if w := sessionFromContext(ctx); w != nil && w.currentUISource(ctx, reply.plugin) {
+		// The caller may have outlived changes to other plugins' installations.
+		ctx = w.bind(ctx)
+		version = (*w.uiSources.Load())[reply.plugin].Version
+	}
 	go func() {
 		var result struct{ Title, Text string }
-		reply.err = client.Call(ctx, reply.plugin, method, params, &result)
+		reply.err = client.CallVersion(ctx, reply.plugin, version, method, params, &result)
 		reply.title, reply.text = result.Title, result.Text
 		select {
 		case replies <- reply:
@@ -545,21 +589,19 @@ func (d *Desktop) drainSidebar(e *sidebarState) {
 							continue
 						}
 						if index, dup := seen[i.ID]; dup {
-							if items[index].menu != nil || i.Actions != nil {
-								items[index].menu = nil
+							if items[index].menu != nil || i.Actions != nil || items[index].workspaceMenu || i.Placement != "" {
+								items[index].workspaceMenu = false
+								items[index].menu, items[index].doubleClick, items[index].customMenu = nil, nil, false
 								r.err = errors.New(d.tr("重复的子项标识，已禁用该项操作", "Duplicate item ID. Actions disabled."))
 							}
 							continue
 						}
-						menu, err := parseItemMenu(i.Actions)
-						if menu != nil && (!validSettingText(i.ID) || !validSettingText(i.Title)) {
-							menu, err = nil, errors.New(d.tr("无效的子项标识或标题", "Invalid item ID or title"))
-						}
+						item, err := i.item(r.plugin, r.folder)
 						if err != nil {
 							r.err = err
 						}
 						seen[i.ID] = len(items)
-						items = append(items, sidebarItem{Plugin: r.plugin, ID: i.ID, Title: i.Title, Folder: r.folder, menu: menu})
+						items = append(items, item)
 					}
 				}
 				e.folders[r.folder][r.plugin] = items

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"aplaresearch/internal/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
 )
 
 var errSessionGone = errors.New("终端已关闭")

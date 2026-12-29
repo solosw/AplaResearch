@@ -9,23 +9,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/solosw/AplaResearch/sdk"
 
 	"golang.org/x/mod/semver"
 )
 
 // Platform identifies the core that selects and launches plugin executables.
 const Platform = runtime.GOOS + "-" + runtime.GOARCH
-
-// Windows device names are reserved even with an extension or a space before it.
-var windowsDevice = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[1-9¹²³]) *(\.|$)`)
-
-func validWindowsName(name string) bool {
-	return !windowsDevice.MatchString(name) && !strings.HasSuffix(name, ".") && !strings.HasSuffix(name, " ") &&
-		!strings.ContainsAny(name, `<>:"/\|?*`) && strings.IndexFunc(name, func(r rune) bool { return r < 32 }) < 0
-}
 
 // Check every declared path, but only open the executable for the running core.
 func selectEntry(target string, entry, platform, entries json.RawMessage) (string, error) {
@@ -60,7 +53,7 @@ func selectEntry(target string, entry, platform, entries json.RawMessage) (strin
 		}
 		if strings.HasPrefix(key, "windows-") {
 			for part := range strings.SplitSeq(name, "/") {
-				if !validWindowsName(part) {
+				if !sdk.ValidWindowsName(part) {
 					return "", fmt.Errorf("Windows 入口包含无效或保留的文件名 %q", part)
 				}
 			}
@@ -120,7 +113,7 @@ func copyPackage(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		if runtime.GOOS == "windows" && name != "." && !validWindowsName(d.Name()) {
+		if runtime.GOOS == "windows" && name != "." && !sdk.ValidWindowsName(d.Name()) {
 			return fmt.Errorf("Windows 插件包包含无效或保留的文件名 %q", name)
 		}
 		local, err := filepath.Localize(name)
@@ -216,9 +209,10 @@ func (s *Store) putPackage(id, path string, lock func(string) (func(), error)) e
 }
 
 type packageChange struct {
-	update bool // Require an existing installation.
-	sync   bool // Only a first-time sync can opt in during installation.
-	enable bool // Initial preference for a new synced installation only.
+	dependency bool // Never replace an installation made concurrently.
+	update     bool // Require an existing installation.
+	sync       bool // Only a first-time sync can opt in during installation.
+	enable     bool // Initial preference for a new synced installation only.
 }
 
 func (s *Store) stagePackage(ctx context.Context, base string, change packageChange, lock func(string) (func(), error), prepare func(string) (Plugin, error)) error {
@@ -261,7 +255,21 @@ func (s *Store) stagePackage(ctx context.Context, base string, change packageCha
 	}
 	dest := filepath.Join(base, p.ID)
 	_, err = os.Lstat(dest)
-	if !change.update && errors.Is(err, fs.ErrNotExist) {
+	install := !change.update && errors.Is(err, fs.ErrNotExist)
+	if err != nil && !install {
+		return err
+	}
+	if change.dependency && !install {
+		return fmt.Errorf("依赖 %s 已安装，请刷新后重试", p.ID)
+	}
+	var required map[string]bool
+	if install && change.sync && change.enable || !install && enabled[p.ID] {
+		required = enabled
+	}
+	if _, err := resolveDependencies(base, p, inspectPackage, required); err != nil {
+		return err
+	}
+	if install {
 		// A previously hand-removed package may have left an opt-in behind.
 		pin, err := s.lock(".run-"+p.ID, true, true)
 		if err != nil {
@@ -284,9 +292,6 @@ func (s *Store) stagePackage(ctx context.Context, base string, change packageCha
 			}
 		}
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 	current, err := readPackage(dest, p.ID)
 	if err != nil {
@@ -377,6 +382,9 @@ func (s *Store) Uninstall(id string) error {
 	}
 	if enabled[id] {
 		return errors.New("请先停用插件")
+	}
+	if err := checkDependents(base, id, nil); err != nil {
+		return err
 	}
 	pin, err := s.lockInactive(filepath.Join(base, id), id)
 	if err != nil {

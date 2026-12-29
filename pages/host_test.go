@@ -91,6 +91,10 @@ func TestHostPluginCalls(t *testing.T) {
 	for _, p := range d.pages {
 		public := []any{p.ID + "." + methods[p.ID]}
 		switch p.ID {
+		case "apla.connection":
+			public = append(public, "apla.connection.sshInfo")
+		case "apla.plugins":
+			public = append(public, "apla.plugins.registerTab")
 		case "apla.workspace":
 			public = append(public, "apla.workspace.registerAction", "apla.workspace.registerItem", "apla.workspace.unregister", "apla.workspace.clear", "apla.workspace.refreshItems")
 		case "apla.layout":
@@ -120,6 +124,186 @@ func TestHostPluginCalls(t *testing.T) {
 	if n := d.notices.history; len(n) != 2 || !strings.Contains(n[0].message, "demo") || !strings.Contains(n[0].message, "hello") || n[0].failed {
 		t.Fatal("missing plugin attribution or unexpected notification")
 	}
+}
+
+func TestManifestTabAndRegistration(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	client := desktopCore(t)
+	for _, id := range []string{"caller", "tool"} {
+		dir := filepath.Join(home, "AplaResearch", "Plugins", id)
+		testplugin.Write(t, filepath.Join(dir, "tabs.exe"))
+		manifest := `{"id":"` + id + `","name":"Demo","version":"1.0.0","entry":"tabs.exe","sidebar":{"buttons":[{"id":"` + id + `","title":"` + id + `","region":"tab"},{"id":"more","title":"More"}]}}`
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Update(t.Context(), link.Request{Op: "enable", ID: id, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := client.Update(t.Context(), link.Request{Op: "workspace.open", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wake := make(chan struct{}, 1)
+	d := newDesktop(t.Context(), func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})
+	defer d.Close()
+	d.attach("本机", client, snap)
+	w := d.active
+	key := uiKey(w, "tool", "tool")
+	fixed := func() {
+		t.Helper()
+		tools, shells := d.centerTabs(d.openTabs())
+		if len(tools) != 2 || len(shells) != 0 || findUI(tools, key) == nil {
+			t.Fatalf("missing or duplicate tabs: %v %v", tools, shells)
+		}
+	}
+	if buttons := d.sidebarButtons(); len(buttons) != 2 || buttons[0].ID != "more" || buttons[1].ID != "more" || len(w.ui) != 0 {
+		t.Fatal("manifest tabs should be lazy and separate from sidebar buttons", buttons)
+	}
+	frame := func() {
+		d.Layout(C{Ops: new(op.Ops), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(1040, 620))})
+	}
+	await := func(done func() bool) {
+		t.Helper()
+		deadline := time.After(8 * time.Second)
+		for !done() {
+			select {
+			case <-wake:
+				frame()
+			case <-deadline:
+				t.Fatalf("stalled: %s, %s", w.output, d.events.text)
+			}
+		}
+	}
+	frame()
+	if d.buttons["layout:ui:"+key] == nil || d.buttons["layout:ui-close:"+key] != nil {
+		t.Fatal("expected fixed tab")
+	}
+	d.buttons["layout:ui:"+key].Click()
+	frame()
+	await(func() bool { return !d.events.activating() })
+	opened := d.uiEntry(key)
+	if opened == nil || opened.page == nil || d.tool != key || len(d.openTabs()) != 1 {
+		t.Fatalf("activation failed: %s %s", d.tool, d.events.text)
+	}
+	fixed()
+	d.activateUI(findUI(d.events.tabs, key))
+	if d.events.activating() || d.uiEntry(key) != opened {
+		t.Fatal("restarted on second click")
+	}
+	d.unregisterUI(w, "tool", "tool")
+	fixed()
+	if err := d.registerUI(w, "tool", UIBottom, UIItem{ID: "tool", Title: "Tool", Text: "wrong region"}, nil); err == nil {
+		t.Fatal("fixed tab ID was reused in another region")
+	}
+	w.selected = "caller"
+	invoke := func(action string) string {
+		t.Helper()
+		w.params.SetText(`{"plugin":"tool","id":"tool","params":{"action":"` + action + `","value":9007199254740993}}`)
+		d.request("requestTab")
+		await(func() bool { return !d.rpcBusy() })
+		return w.output
+	}
+	var reply struct {
+		Result struct {
+			Workspace string
+			Request   struct {
+				Caller string
+				Params struct{ Value int64 }
+			}
+			Page struct{ Result struct{ OK bool } }
+		}
+	}
+	if output := invoke("open"); json.Unmarshal([]byte(output), &reply) != nil || reply.Result.Workspace != w.path || reply.Result.Request.Caller != "caller" || reply.Result.Request.Params.Value != 9007199254740993 || !reply.Result.Page.Result.OK || d.tool != key {
+		t.Fatal(output)
+	}
+	fixed()
+	if output := invoke("fail"); !strings.Contains(output, "target refused") {
+		t.Fatal(output)
+	}
+	if output := invoke("again"); !strings.Contains(output, "递归") {
+		t.Fatal(output)
+	}
+	snap, err = client.Update(t.Context(), link.Request{Op: "enable", ID: "tool", Enabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.apply(snap)
+	if tools, _ := d.centerTabs(d.openTabs()); len(tools) != 1 || d.uiEntry(key) != nil || tools[0].owner != "caller" {
+		t.Fatal("disabled tab still active")
+	}
+}
+
+func TestTabRegistrationScope(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	d := newDesktop(t.Context(), func() {})
+	defer d.Close()
+	client := desktopCore(t)
+	path := t.TempDir()
+	snap := link.Snapshot{Workspace: path, OpenWorkspaces: []string{path}, Plugins: []link.Plugin{
+		{ID: "caller", Protocol: "jsonrpc", Enabled: true, Version: "1"},
+		{ID: "target", Protocol: "jsonrpc", Enabled: true, Version: "1"},
+		{ID: "other", Protocol: "jsonrpc", Enabled: true},
+	}, Sidebars: []link.Sidebar{
+		{Plugin: "target", Buttons: []link.SidebarButton{{ID: "target", Title: "Target", Region: "tab"}}},
+		{Plugin: "other", Buttons: []link.SidebarButton{{ID: "other", Title: "Other"}, {ID: "nonmatching", Title: "Not public", Region: "tab"}}},
+	}}
+	d.attach("本机", client, &snap)
+	w := d.active
+	call := hostCall{ctx: w.bind(t.Context()), client: client, pluginID: "caller", method: "apla.plugins.registerTab", tab: &tabRequest{Plugin: "target", ID: "target", Params: json.RawMessage("{}")}}
+	if _, err := d.dispatchHost(call); err != nil {
+		t.Fatal(err)
+	}
+	deny := func(c hostCall) {
+		t.Helper()
+		if _, err := d.dispatchHost(c); err == nil {
+			t.Fatalf("authorized %+v", c)
+		}
+	}
+	bad := call
+	bad.pluginID = "target"
+	deny(bad)
+	bad = call
+	bad.tab = &tabRequest{Plugin: "other", ID: "other"}
+	deny(bad)
+	bad = call
+	bad.ctx = link.WithWorkspace(call.ctx, "other")
+	deny(bad)
+	bad = call
+	bad.ctx = t.Context()
+	deny(bad)
+	bad = call
+	bad.client = desktopCore(t)
+	deny(bad)
+	for _, params := range []string{
+		`{"plugin":"target","id":"target","params":{},"caller":"fake"}`,
+		`{"plugin":"target","id":"target","params":{},"method":"exec"}`,
+		`{"plugin":"other","id":"nonmatching","params":{}}`,
+		`{"plugin":"target","id":"target","params":null}`,
+	} {
+		ctx, cancel := context.WithTimeout(call.ctx, time.Second)
+		_, err := d.callHost(ctx, client, "caller", call.method, json.RawMessage(params))
+		cancel()
+		if err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("bad request reached event queue", params)
+		}
+	}
+	for i := range 2 {
+		snap.Plugins = append([]link.Plugin(nil), snap.Plugins...)
+		snap.Plugins[i].Version = "2"
+		d.apply(&snap)
+		deny(call)
+		call.ctx = w.bind(t.Context())
+	}
+	d.removeSession(w)
+	d.addSession(d.connectionFor(client), path)
+	deny(call)
 }
 
 func TestHostSessionIdentity(t *testing.T) {

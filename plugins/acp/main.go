@@ -17,8 +17,9 @@ import (
 	"slices"
 	"strings"
 
-	"aplaresearch/internal/pluginworker"
-	"aplaresearch/internal/vuepage"
+	"github.com/solosw/AplaResearch/sdk/pluginworker"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
+	"github.com/solosw/AplaResearch/sdk/workdocument"
 )
 
 //go:embed markdown/markdown.min.js
@@ -33,6 +34,12 @@ var style string
 //go:embed attachments.js
 var attachmentJS string
 
+//go:embed transcript.js
+var transcriptJS string
+
+//go:embed transcript.css
+var transcriptCSS string
+
 //go:embed attachments.css
 var attachmentCSS string
 
@@ -42,11 +49,13 @@ var settingsJS string
 //go:embed settings.css
 var settingsCSS string
 
-var methods = []string{"chat.info", "chat.save", "chat.history", "chat.read", "chat.state", "chat.action", "chat.open", "chat.connect", "chat.configure", "chat.extensions", "chat.saveExtensions", "chat.changes", "chat.reviewChange", "chat.references", "chat.send", "chat.poll", "chat.ping", "chat.cancel", "chat.permission", "chat.reset"}
+var rpcMethods = []string{"chat.info", "chat.save", "chat.history", "chat.read", "chat.state", "chat.action", "chat.open", "chat.connect", "chat.configure", "chat.extensions", "chat.saveExtensions", "chat.changes", "chat.reviewChange", "chat.references", "chat.media", "chat.path", "chat.send", "chat.poll", "chat.ping", "chat.cancel", "chat.permission", "chat.reset"}
+
+var methods = append(slices.Clone(rpcMethods), "workspace.openDocument")
 
 func source(id, region string) string {
-	css, _ := json.Marshal(style + "\n" + attachmentCSS)
-	return fmt.Sprintf("const windowID = %q, region = %q, css = %s\n", id, region, css) + markdownJS + "\n" + attachmentJS + "\n" + pageJS
+	css, _ := json.Marshal(style + "\n" + attachmentCSS + "\n" + transcriptCSS)
+	return fmt.Sprintf("const windowID = %q, region = %q, css = %s\n", id, region, css) + markdownJS + "\n" + attachmentJS + "\n" + transcriptJS + "\n" + pageJS
 }
 
 func settingsPage(language string) map[string]any {
@@ -116,9 +125,19 @@ func (c *chat) show(w *pluginworker.Worker) error {
 		}
 		var result any
 		var err error
-		if method == "chat.open" {
+		switch method {
+		case "chat.open":
 			err = startChild(p.Theme, "--window")
-		} else {
+		case "workspace.openDocument":
+			var document struct{ Path string }
+			if err := json.Unmarshal(raw, &document); err != nil {
+				return nil, err
+			}
+			err = workdocument.OpenLocal(ctx, "acp", c.workspace, document.Path)
+			result = map[string]bool{"ok": err == nil}
+		case "chat.path":
+			result, err = readPath(c.workspace, p.Value, p.Action)
+		default:
 			result, err = c.call(ctx, method, p)
 		}
 		if err != nil {
@@ -210,6 +229,10 @@ func registerChat(in *bufio.Scanner, out *json.Encoder, id, title, region string
 		"id": id, "title": title, "entry": "page.js", "source": module, "methods": methods, "open": true,
 	}
 	if region != "" {
+		page["background"] = true
+		if id == "chat-right" {
+			page["titleEn"] = "AI chat"
+		}
 		page["region"] = region
 	}
 	err := out.Encode(map[string]any{"jsonrpc": "2.0", "id": callback, "method": "apla.layout.registerPage", "params": page})
@@ -287,7 +310,7 @@ func serve(r io.Reader, w io.Writer) error {
 		case req.ID == nil:
 			continue
 		case req.Method == "plugin.initialize":
-			result = map[string]any{"methods": append([]string{"sidebar.activate", "sidebar.items", "settings.page"}, methods...)}
+			result = map[string]any{"methods": append([]string{"sidebar.activate", "sidebar.items", "settings.page"}, rpcMethods...)}
 		case req.Params != nil && json.Unmarshal(req.Params, &p) != nil:
 			code = -32602
 			err = errors.New("请求参数无效")
@@ -331,6 +354,8 @@ func serve(r io.Reader, w io.Writer) error {
 				code, err = -32602, errors.New("无效的对话入口")
 			}
 			result = map[string]string{"title": "工作区对话", "text": "已打开对话。"}
+		case req.Method == "chat.path":
+			result, err = readPath(workspace, p.Value, p.Action)
 		case req.Method == "chat.open":
 			switch p.Region {
 			case "", "right", "bottom", "tab":
@@ -339,7 +364,7 @@ func serve(r io.Reader, w io.Writer) error {
 			default:
 				code, err = -32602, errors.New("对话位置须为 right、bottom 或 tab")
 			}
-		case !slices.Contains(methods, req.Method):
+		case !slices.Contains(rpcMethods, req.Method):
 			code = -32601
 			err = errors.New("未知方法")
 		case req.Method == "chat.connect" || req.Method == "chat.configure" || req.Method == "chat.send" || req.Method == "chat.poll" || req.Method == "chat.ping" || req.Method == "chat.permission" || req.Method == "chat.reset" || req.Method == "chat.cancel":

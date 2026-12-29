@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"aplaresearch/internal/vuepage"
+	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 func TestPanelRegistration(t *testing.T) {
@@ -39,9 +39,9 @@ func TestPanelRegistration(t *testing.T) {
 		var req struct {
 			Method string
 			Params struct {
-				ID, Region, Source string
-				Open               bool
-				Methods            []string
+				ID, Region, Source, TitleEn string
+				Open, Background            bool
+				Methods                     []string
 			}
 		}
 		lines := strings.Split(strings.TrimSpace(out), "\n")
@@ -55,6 +55,9 @@ func TestPanelRegistration(t *testing.T) {
 		window := "acp-workbench-" + page.ID
 		if len(page.ID) > 64 || len(window) < 16 || len(window) > 64 || !page.Open || page.Region != region || page.Source != source(window, region) {
 			t.Fatal("wrong panel", region)
+		}
+		if !page.Background || (method == "sidebar.activate") != (page.TitleEn == "AI chat") {
+			t.Fatal("missing page capabilities", page.ID)
 		}
 		if err := vuepage.Validate(page.Source, page.Methods); err != nil {
 			t.Fatal(err)

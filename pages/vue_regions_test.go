@@ -79,6 +79,44 @@ func TestVuePageRegions(t *testing.T) {
 	}
 }
 
+func TestVueCapabilityScope(t *testing.T) {
+	const base = `{"id":"test","title":"Test","entry":"app.js","source":"export default {}",`
+	for _, fields := range []string{
+		`"region":"left","background":true`, `"region":"settings","background":true`,
+		`"region":"right","sshMethod":"demo.open","methods":["demo.open"]`,
+		`"sshMethod":"demo.open","methods":["demo.close"]`,
+	} {
+		if _, err := decodeUIRequest(registerPage, json.RawMessage(base+fields+"}")); err == nil {
+			t.Errorf("accepted invalid page capabilities %s", fields)
+		}
+	}
+	d, w := &Desktop{}, &workspaceSession{}
+	for _, method := range []string{"other.open", "demo.badge", "demo.take", "demo.open"} {
+		raw := fmt.Sprintf(base+`"background":true,"sshMethod":%q,"methods":[%q]}`, method, method)
+		req, err := decodeUIRequest(registerPage, json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if method != "demo.open" {
+			if _, err := d.handleUI(w, "demo", registerPage, req); err == nil || len(w.ui) != 0 {
+				t.Errorf("accepted unauthorized method %s", method)
+			}
+			continue
+		}
+		page := &pluginPage{registration: req.page}
+		next := *req.page
+		next.SSHMethod = ""
+		if page.matches(&next) {
+			t.Fatal("reused page after revoking SSH method")
+		}
+		next = *req.page
+		next.Background = false
+		if page.matches(&next) {
+			t.Fatal("reused page after revoking background permission")
+		}
+	}
+}
+
 func TestVueSettingsValidation(t *testing.T) {
 	const base = `{"region":"settings","id":"options","title":"Options","entry":"options.js","source":"export default {}",`
 	for _, extra := range []string{
@@ -580,7 +618,7 @@ func TestEmbeddedACP(t *testing.T) {
 		t.Fatal("missing action", id)
 	}
 	change("pin", "")
-	if !strings.Contains(items()[1].Title, "置顶") {
+	if !items()[1].Pinned {
 		t.Fatal(items())
 	}
 	change("rename", "新会话标题")
@@ -588,7 +626,7 @@ func TestEmbeddedACP(t *testing.T) {
 		t.Fatal("rename replaced the conversation", items())
 	}
 	change("unpin", "")
-	if strings.Contains(items()[1].Title, "置顶") {
+	if items()[1].Pinned {
 		t.Fatal(items())
 	}
 	key := d.rightPanel

@@ -56,6 +56,52 @@ func TestCopyTree(t *testing.T) {
 	}
 }
 
+func TestPaste(t *testing.T) {
+	root := workspace(t)
+	if err := root.Mkdir("src.dir", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".env", "src.dir/demo.go", "src.dir/demo copy.go"} {
+		if err := root.WriteFile(name, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paste := func(from, destination string, cut bool, want string) {
+		t.Helper()
+		result, err := execute(root, "files.paste", params{Path: from, Destination: &destination, Cut: &cut})
+		if want == "" {
+			if err == nil {
+				t.Fatalf("unexpected paste %s into %s: %v", from, destination, result)
+			}
+			return
+		}
+		if err != nil || result.(map[string]string)["path"] != want {
+			t.Fatalf("paste %s into %s: %v %v", from, destination, result, err)
+		}
+		if _, err := root.Stat(want); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paste(".env", "", false, ".env copy")
+	paste("src.dir/demo.go", "src.dir", false, "src.dir/demo copy 2.go")
+	paste("src.dir", "", false, "src.dir copy")
+	paste("src.dir", "src.dir", false, "")
+	paste(".env", "src.dir/..", false, "")
+	paste(".env", "src.dir", false, "src.dir/.env")
+	paste(".env", "src.dir", true, "")
+	paste(".env", "src.dir", false, "")
+	paste(".env", "", true, "")
+	paste("src.dir/demo.go", "", true, "demo.go")
+	if _, err := root.Lstat("src.dir/demo.go"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("cut kept source", err)
+	}
+	for _, name := range []string{".env", "src.dir/demo copy.go"} {
+		if data, err := root.ReadFile(name); err != nil || string(data) != name {
+			t.Fatalf("%s unexpectedly changed: %q %v", name, data, err)
+		}
+	}
+}
+
 func TestCopyRejected(t *testing.T) {
 	root := workspace(t)
 	if err := root.MkdirAll("src/sub", 0700); err != nil {

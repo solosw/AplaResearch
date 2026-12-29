@@ -12,7 +12,7 @@ import (
 )
 
 type uiBars struct {
-	tabs, shells, left, right, bottom, status, toolbar uiBar
+	tabs, children, left, right, bottom, status, toolbar uiBar
 }
 
 type uiBar struct {
@@ -43,7 +43,7 @@ func (d *Desktop) uiStrip(bar *uiBar, entries []*uiEntry, selected string) W {
 			list.ScrollTo(index)
 		}
 		view := d.themedList(list)
-		if bar == &d.uiBars.tabs || bar == &d.uiBars.shells {
+		if bar == &d.uiBars.tabs || bar == &d.uiBars.children {
 			view.AnchorStrategy = material.Overlay
 		}
 		view.Track.MinorPadding, view.Indicator.MinorWidth = 1, 3
@@ -79,8 +79,8 @@ func (d *Desktop) panelStrip(bar *uiBar, entries []*uiEntry, selected string) W 
 			return strip(g)
 		}
 		region := entries[0].region
-		if bar == &d.uiBars.shells {
-			region = "shell"
+		if bar == &d.uiBars.children {
+			region = "child"
 		}
 		step := func(delta int, id, title string, icon *widget.Icon) W {
 			return d.navButton(string(region)+id, title, false, inset(3, 5, glyph(icon, 16, d.colors.Muted)), func() {
@@ -115,19 +115,27 @@ func (d *Desktop) tabColors(region UIRegion, selected bool, fg color.NRGBA) (col
 	return d.color("panelTitle.inactiveForeground", fg), color.NRGBA{}
 }
 
-func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
-	caption := e.Title
-	switch {
-	case e.key == terminalTabKey:
-		caption = d.tr("终端", "Terminal")
-	case e.pinnedFiles() && e.Title == "文件":
-		caption = d.tr("文件", "Files")
-	case e.owner == "acp" && e.ID == "chat-right" && e.Title == "AI 对话":
-		caption = d.tr("AI 对话", "AI chat")
+func (d *Desktop) tabCaption(e *uiEntry) string {
+	if e.page != nil {
+		return d.sidebarText(e.Title, e.page.registration.TitleEn)
 	}
+	return d.sidebarText(e.Title, e.titleEn)
+}
+
+func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
+	caption := d.tabCaption(e)
+	fixedTab := findUI(d.events.tabs, e.key) == e
+	if d.active != nil {
+		if group := d.active.groups[e.owner]; group != nil && group.tab == e {
+			fixedTab = true
+		}
+	}
+	child := d.groupFor(e) != nil
 	title := caption
 	var custom string
-	if e.scope != "" {
+	if fixedTab {
+		custom = d.pluginIcon(d.active, e.owner)
+	} else if e.scope != "" {
 		title = e.owner + " · " + caption
 		custom = d.pluginIcon(d.active, e.owner)
 	}
@@ -159,19 +167,20 @@ func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
 	fg, bg := d.tabColors(e.region, selected, fg)
 
 	label := d.singleLine(title, fg)
-	if e.owner == "acp" {
+	if e.page != nil {
 		label = d.singleLine(caption, fg)
 	}
 	switch e.region {
 	case UITab, UILeft, UIRight:
 		switch {
-		case e.shellTab():
-			label = d.shellLabel(e, selected, fg)
-		case e.pinnedFiles(), e.key == terminalTabKey:
-			icon := shellGlyph(fg)
-			if e.pinnedFiles() {
-				icon = d.pluginIcons.widget(custom, 16, glyph(treeFileIcon, 16, fg))
+		case child:
+			label = d.groupPageLabel(e, selected, fg)
+		case e.pinnedEditor(), fixedTab:
+			fallback := toolIcons["apla.plugins"]
+			if e.pinnedEditor() {
+				fallback = treeFileIcon
 			}
+			icon := d.pluginIcons.widget(custom, 16, glyph(fallback, 16, fg))
 			text := d.label(caption, 14, fg, false)
 			label = row(6, fixed(icon), fixed(func(g C) D { return layout.Inset{Top: 4}.Layout(g, text) }))
 		default:
@@ -200,8 +209,8 @@ func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
 		label = inset(9, 5, label)
 	}
 	button := d.navButton(id, title, selected, label, activate)
-	pinned := e.pinnedFiles() || e.key == terminalTabKey
-	if !pinned && (!e.shellTab() || selected) {
+	pinned := fixedTab || e.pinnedEditor()
+	if !pinned && (!child || selected) {
 		selectTab := button
 		action := d.tr("关闭 ", "Close ")
 		if e.canBackground() {
@@ -213,7 +222,7 @@ func (d *Desktop) uiButton(e *uiEntry, selected bool) W {
 			return selectTab(g)
 		}), fixed(closeTab))
 	}
-	if selected && !pinned && !e.shellTab() {
+	if selected && !pinned && !child {
 		tab := button
 		button = func(g C) D {
 			dim := tab(g)
@@ -250,11 +259,12 @@ func (d *Desktop) uiPane(region UIRegion, entries []*uiEntry) W {
 		selected = active.key
 		d.rightPanel = selected
 	}
-	var shells []*uiEntry
+	var children []*uiEntry
+	group := d.groupFor(active)
 	if region == UITab {
-		entries, shells = d.centerTabs(entries)
-		if active.shellTab() && len(shells) > 0 {
-			selected = terminalTabKey
+		entries, children = d.centerTabs(entries)
+		if group != nil {
+			selected = group.tab.key
 		}
 	}
 	strip := d.panelStrip(bar, entries, selected)
@@ -279,8 +289,8 @@ func (d *Desktop) uiPane(region UIRegion, entries []*uiEntry) W {
 			g.Constraints.Min.Y, g.Constraints.Max.Y = h, h
 			return d.workspaceHeader(g, tabs, active)
 		})
-		if selected == terminalTabKey {
-			return col(0, fixed(strip), fixed(d.rule), grow(d.terminalPane(shells, active, body)))
+		if group != nil {
+			return col(0, fixed(strip), fixed(d.rule), grow(d.groupPane(group, children, active, body)))
 		}
 		return col(0, fixed(strip), fixed(d.rule), grow(body))
 	}

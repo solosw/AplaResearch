@@ -94,9 +94,12 @@ func TestMarkdownPreview(t *testing.T) {
 		frame()
 	}
 	frame()
+	if p.page.server != nil || p.page.view != nil {
+		t.Fatal("native editor initialized a WebView before preview")
+	}
 	original, saveAt := doc.ed, doc.saveAt
 	click()
-	if !doc.preview || p.page.server == nil {
+	if !doc.preview || p.page.server == nil || p.page.view == nil {
 		t.Fatal("preview failed", p.page.err)
 	}
 	url := p.page.server.URL()
@@ -122,11 +125,11 @@ func TestMarkdownPreview(t *testing.T) {
 	if code, body := call("markdown.preview"); code != http.StatusOK || !strings.Contains(body, "<h1>草稿</h1>") {
 		t.Fatalf("missing unsaved draft: %d %q", code, body)
 	}
-	if code, _ := call("files.read"); code != http.StatusForbidden {
-		t.Fatal("preview exposed files.read", code)
+	if code, _ := call("reader.read"); code != http.StatusForbidden {
+		t.Fatal("preview exposed reader.read", code)
 	}
 	click()
-	if doc.preview || p.page.server != nil || doc.ed != original || !doc.dirty || !doc.saveAt.Equal(saveAt) || doc.ed.Text() != "# 草稿" {
+	if doc.preview || p.page.server != nil || p.page.view != nil || doc.ed != original || !doc.dirty || !doc.saveAt.Equal(saveAt) || doc.ed.Text() != "# 草稿" {
 		t.Fatal("preview changed editor state or failed to close")
 	}
 	click()

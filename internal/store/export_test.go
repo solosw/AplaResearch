@@ -31,14 +31,21 @@ func TestExportPluginLinux(t *testing.T) {
 	mapping, _ := json.Marshal(entries)
 	manifest := fmt.Sprintf(`{"id":"demo","name":"Demo","version":"1.2.3","entries":%s}`, mapping)
 	write(t, filepath.Join(src, "plugin.json"), manifest)
-	assets := []string{"page.js", "chat.css", "settings.js", "settings.css", "assets/icons/icon.svg", "static/data.json", "assets/i18n/zh.json", "static/fonts/demo.woff2"}
+	assets := []string{
+		"page.js", "chat.css", "settings.js", "settings.css", "app.config.js", "assets/icons/icon.svg", "static/data.json", "assets/i18n/zh.json", "static/fonts/demo.woff2",
+		"static/chat/index.html", "static/chat/assets/app.js", "dist/index.html", "dist/assets/index-12ab.js",
+		"dist/assets/chunk.mjs", "dist/assets/chat.css", "dist/fonts/main.woff2", "dist/images/user.avif",
+	}
 	for _, name := range assets {
 		write(t, filepath.Join(src, name), name)
 	}
 	for _, name := range []string{
 		".hidden.js", "README.md", "main.go", "agents.json", "history/test.js", "config/key.js", "history.db",
 		"assets/.hidden/a.svg", "assets/.hidden.js", "assets/agents.json", "static/config.json", "static/logs/debug.js",
-		"assets/key.pem", "static/main.go", "static/secret.json", "bin/linux-amd64/other.js",
+		"assets/key.pem", "static/main.go", "static/secret.json", "bin/linux-amd64/other.js", "vite.config.js",
+		"dist/vite.config.js", "dist/webpack.config.mjs", "dist/node_modules/demo/index.js",
+		"dist/data.json", "dist/i18n/zh.json", "dist/.hidden.js", "dist/.cache/app.js", "dist/main.go",
+		"dist/assets/index.js.map", "dist/src/chat.js", "dist/assets/Config/secret.js", "dist/secret.pem",
 	} {
 		write(t, filepath.Join(src, name), "private")
 	}
@@ -182,7 +189,13 @@ func TestExportPluginLinks(t *testing.T) {
 	}
 	write(t, manifest, strings.Replace(data, "bin/run", "run", 1))
 	write(t, filepath.Join(dir, "run"), string(testplugin.Binary(t, "linux", "amd64", "")))
-	for name, src := range map[string]string{"assets": outside, "page.js": filepath.Join(outside, "leak.js")} {
+	if err := os.Mkdir(filepath.Join(dir, "dist"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range map[string]string{
+		"assets": outside, "page.js": filepath.Join(outside, "leak.js"),
+		"dist/assets": outside, "dist/app.js": filepath.Join(outside, "leak.js"),
+	} {
 		if err := os.Symlink(src, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}

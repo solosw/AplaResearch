@@ -5,6 +5,15 @@ const style = document.createElement('style')
 style.textContent = css
 document.head.append(style)
 
+function syncPalette() {
+  const colors = apla.theme?.()?.colors
+  document.documentElement.toggleAttribute('data-default-palette',
+    colors?.['sideBar-background'] === '#f0efed' && colors?.['editor-background'] === '#ffffff' &&
+    !Object.keys(colors).some(key => key.startsWith('chat-')))
+}
+syncPalette()
+window.addEventListener('apla-theme-change', syncPalette)
+
 let releaseWorker
 async function stopHeartbeat() {
   const release = releaseWorker
@@ -59,10 +68,37 @@ const { h, ref, shallowRef, watch } = Vue
 const { MarkdownIt, hljs } = markdownLib
 const markdown = new MarkdownIt({ html: false, linkify: false, maxNesting: 24 })
 
+// Only literal, line-delimited disclosures become elements. All other HTML stays text.
+const validateLink = markdown.validateLink
+markdown.validateLink = url => /^file:\/\/(?:localhost)?\//i.test(url) || validateLink(url)
+markdown.block.ruler.before('paragraph','disclosure',(state,start,end,silent) => {
+  const line = i => state.src.slice(state.bMarks[i]+state.tShift[i],state.eMarks[i]).trim()
+  if (state.level || !line(start).startsWith('<details>')) return false
+  const first = line(start).slice(9).trim()
+  const summary = /^<summary>(.*?)<\/summary>$/.exec(first || (start+1<end ? line(start+1) : ''))
+  if (!summary) return false
+  const body = start + (first ? 1 : 2)
+  let last = body
+  while (last < end && line(last) !== '</details>') last++
+  if (last === end) {
+    // Later chunks may close this disclosure. Keep its opening line in the
+    // parser's tail, even if the body currently ends in a table or a fence.
+    state.env.unclosedDetails ??= start
+    return false
+  }
+  if (!silent) {
+    const token = state.push('disclosure','details',0)
+    token.info = summary[1]; token.map = [start,last+1]
+    token.content = state.getLines(body,last,state.blkIndent,false)
+    state.line = last+1
+  }
+  return true
+})
+
 // A pipe inside inline code is common in commands and type signatures. GFM
 // expects it escaped. Only repair rows identified by the parser, never fences.
-function answerTokens(lines) {
-  const parse = () => markdown.parse(lines.join('\n'), { tableCellBudget: 1024 })
+function answerTokens(lines, env) {
+  const parse = () => markdown.parse(lines.join('\n'), Object.assign(env,{tableCellBudget:1024}))
   const tokens = parse()
   let repaired = false
   for (const token of tokens) {
@@ -112,11 +148,13 @@ function mdBlocks(text, previous = {}) {
   if (previous.references || text.indexOf(']:',offset) >= 0) { offset = 0; keep = 0; previous = {} }
   const table = previous.table
   const tail = (table?.header || '') + text.slice(offset)
-  const raw = tail.split(/\r\n?|\n/), lines = raw.slice(), tokens = answerTokens(lines)
+  const raw = tail.split(/\r\n?|\n/), lines = raw.slice(), env = {}, tokens = answerTokens(lines,env)
+  const lastStable = env.unclosedDetails ?? Infinity
   const blocks = [], stack = []
   const cursor = { offset, keep, references: tail.includes(']:') }
   let children = blocks, line = table ? 2 : 0, at = offset
   function checkpoint(nextLine) {
+    if (nextLine > lastStable) return
     while (line < nextLine) {
       at += raw[line++].length
       at += text.startsWith('\r\n', at) ? 2 : 1
@@ -131,7 +169,9 @@ function mdBlocks(text, previous = {}) {
     // the preceding paragraph, e.g. when it starts with a single '#'.
     if (t.level === 0 && t.map && t.map[0] < lines.length-1) checkpoint(t.map[0])
     if (t.hidden) continue
-    if (t.type === 'fence' || t.type === 'code_block') {
+    if (t.type === 'disclosure') {
+      children.push(h('details',{class:'md-details'},[h('summary',t.info || '查看详情'),...mdBlocks(t.content).blocks]))
+    } else if (t.type === 'fence' || t.type === 'code_block') {
       children.push(codeBlock(t, lines, cursor))
       if (cursor.closed) { checkpoint(cursor.closed); cursor.closed = 0 }
     } else if (t.type === 'inline') {
@@ -144,15 +184,25 @@ function mdBlocks(text, previous = {}) {
         children.push(h('input', { type:'checkbox', disabled:true, checked:item[1] !== ' ' }))
         t.children[0].content = t.children[0].content.slice(item[0].length)
       }
+      let link = false
       for (const part of t.children) {
-        if (part.type === 'code_inline') children.push(h('code', part.content))
-        else if (part.type === 'hardbreak' || part.type === 'softbreak') children.push(h('br'))
-        else if (part.type === 'image') children.push(h('span', { class:'md-image' }, part.content))
-        else if (part.nesting) format(part)
-        else children.push(part.content)
+        if (part.type === 'link_open') link = true
+        if (part.type === 'link_close') link = false
+        if (part.type === 'code_inline') {
+          const path = !link && chatPath(part.content)
+          children.push(h('code',path ? [h(PathLink,{path},() => part.content)] : part.content))
+        } else if (part.type === 'hardbreak' || part.type === 'softbreak') children.push(h('br'))
+        else if (part.type === 'image') {
+          const uri = !link && chatPath(part.attrGet('src'),true)
+          children.push(uri ? h(Resource,{item:{uri,name:part.content}}) : h('span',{class:'md-image'},part.content))
+        } else if (part.nesting) format(part)
+        else children.push(link ? part.content : linkedText(part.content))
       }
     } else if (t.type === 'hr') children.push(h('hr'))
     else format(t)
+  }
+  if (lastStable !== Infinity) {
+    cursor.close = cursor.table = undefined
   }
   return { blocks, cursor, keep }
 
@@ -160,7 +210,11 @@ function mdBlocks(text, previous = {}) {
     if (t.nesting === 1) {
       const props = {}
       let tag = t.tag
-      if (tag === 'a') { tag = 'span'; props.class = 'md-link' }
+      if (tag === 'a') {
+        const path = chatPath(t.attrGet('href'),true)
+        if (path) { tag = PathLink; props.path = path }
+        else { tag = 'span'; props.class = 'md-link' }
+      }
       if (tag === 's') tag = 'del'
       if (tag === 'ol' && t.attrGet('start')) props.start = Number(t.attrGet('start'))
       if (tag === 'td' || tag === 'th') props.style = { textAlign:t.attrGet('style')?.split(':')[1] }
@@ -176,12 +230,13 @@ function mdBlocks(text, previous = {}) {
         const rows = prefix.concat(children[1]?.children || [])
         if (prefix.length) children[1] = h('tbody', rows)
         const until = Math.min(end,lines.length-1)
-        if (until > start+2 || prefix.length) {
+        if (until <= lastStable && (until > start+2 || prefix.length)) {
           checkpoint(until)
           cursor.table = { header:raw[start]+'\n'+raw[start+1]+'\n', rows:rows.slice(0,rows.length-(end-until)) }
         }
       }
-      const node = h(tag,props,children)
+      const content = children
+      const node = h(tag,props,tag === PathLink ? () => content : content)
       parent.push(tag === 'table' ? h('div',{ class:'md-table' },[node]) : node)
       children = parent
     }
@@ -605,7 +660,24 @@ const Permission = {
 
 // Keep typing, elapsed time and streaming text updates out of the full message loop.
 const Transcript = {
-  components: { Icon, Answer, Todo },
+  components: { Icon, Answer, Todo, PathLink, Resource, Picture, Gallery, Bubble, LinkedText },
+  data: () => ({ enlarged:null, expanded:new Set() }),
+  provide() { return {gallery: image => this.enlarged=image} },
+  computed: {
+    groups() {
+      const groups = []
+      for (let i=0;i<this.messages.length;) {
+        const start = i
+        while (this.messages[i]?.kind==='tool' && this.messages[i].status==='completed') i++
+        if (i-start > 1) {
+          const group = {start, count:i-start, key:this.base+start}
+          for (let j=start;j<i;j++) groups[j]=group
+        }
+        if (start===i) i++
+      }
+      return groups
+    },
+  },
   props: ['messages','base','copied'],
   emits: ['copy','error'],
   methods: {
@@ -627,16 +699,22 @@ const Transcript = {
     },
   },
   template: `
-  <article v-for="(m,i) in messages" :key="base + i" :class="m.kind">
+  <template v-for="(m,i) in messages" :key="base + i">
+  <button v-if="groups[i]?.start===i" class="step-group" :aria-expanded="expanded.has(base+i)" @click="expanded.has(base+i) ? expanded.delete(base+i) : expanded.add(base+i)"><Icon name="tool"/>已完成 {{groups[i].count}} 个工具步骤<Icon name="down"/></button>
+  <article :class="m.kind" v-show="!groups[i] || expanded.has(groups[i].key)">
     <template v-if="m.kind === 'user' || m.kind === 'text'">
-      <Answer v-if="m.kind === 'text'" :message="m" @error="$emit('error',$event)"/><div v-else>{{ m.text }}</div>
-      <small v-if="m.references?.length || m.imageCount" class="sent-attachments">{{ m.references?.map(path => '@'+path).join(' · ') }} {{ m.imageCount ? m.imageCount + ' 张图片' : '' }}</small>
+      <Answer v-if="m.kind === 'text'" :message="m" @error="$emit('error',$event)"/><Bubble v-else :text="m.text"/>
+      <small v-if="m.references?.length || m.images?.length" class="sent-attachments">
+        <PathLink v-for="path in m.references" :key="path" :path="path">@{{ path }}</PathLink>
+        <Picture v-for="pic in m.images" :key="pic.id" :item="pic"/>
+      </small>
       <button class="icon-btn copy" title="复制" @click="$emit('copy',m)"><Icon :name="copied === m ? 'check' : 'copy'"/></button>
     </template>
-    <details v-else-if="m.kind === 'thought'"><summary>思考过程</summary>{{ m.text }}</details>
+    <Resource v-else-if="m.kind === 'media' && m.media" :item="m.media"/>
+    <details v-else-if="m.kind === 'thought'"><summary>思考过程</summary><LinkedText :text="m.text"/></details>
     <details v-else-if="m.kind === 'tool'">
       <summary :class="{plain:!m.detail}"><Icon name="tool"/><span :title="m.text">{{ m.text || m.id }}</span><small :class="m.status">{{ ({pending:'等待中',in_progress:'运行中',completed:'已完成',failed:'失败'})[m.status] || m.status }}</small><Icon v-if="m.detail" name="down"/></summary>
-      <pre v-if="m.detail">{{ m.detail }}</pre>
+      <pre v-if="m.detail"><LinkedText :text="m.detail"/></pre>
     </details>
     <details v-else-if="m.kind === 'subagent'" :class="{child:m.parentId}" :data-agent-index="i">
       <summary><Icon name="team"/><small v-if="m.parentId" class="lineage">{{ lineage(i) }} ›</small><span :title="m.text || m.id">{{ m.text || '子代理' }}</span><small :class="m.status">{{ ({pending:'等待中',in_progress:'运行中',running:'运行中',completed:'已完成',failed:'失败',cancelled:'已停止'})[m.status] || '子代理' }}<template v-if="m.duration>=0 && m.duration!=null"> · {{ m.duration }}秒</template></small><Icon name="down"/></summary>
@@ -644,7 +722,9 @@ const Transcript = {
     </details>
     <Todo v-else-if="m.kind === 'plan'" :entries="m.entries"/>
     <template v-else>{{ m.text }}</template>
-  </article>`,
+  </article>
+  </template>
+  <Gallery v-if="enlarged" :current="enlarged" @change="enlarged=$event" @dismiss="enlarged=null"/>`,
 }
 
 export default {
@@ -654,7 +734,7 @@ export default {
     agents: [], selected: '', workspace: '', draft: '', messages: [], permissions: [], queue: [], autoSend: false,
     thread: '', revision: 0, before: 0, messageBase: 0, savedTitle: '', reading: false,
     history: null, archived: false, action: null, offset: 0, more: false, watching: false, watcher: null, drafts: new Map(),
-    editor: null, menu: false, error: '', connected: '', busy: false, stopping: false, pollError: '',
+    editor: null, menu: false, error: '', connected: '', busy: false, stopping: false, pollError: '', installStatus: '',
     operation: '', autoApprove: true, selection: null, retired: false, retried: false, reconnectTimer: null, config: [], configId: '', commands: [], commandIndex: 0, usage: null, usageSaved: false, optionTimer: null, picker: '', recordMenu: null,
     extensions: null, extensionError: '', editingExtensions: false, skillIds: [], showChanges: false,
     dead: false, after: 0, epoch: 0, copied: null, pending: false, confirmReset: false,
@@ -747,6 +827,7 @@ export default {
       this.$refs.input?.focus()
     } catch (e) { this.error = e.message; this.dead = !!record } finally { this.pending = false }
     if (this.thread || data?.preferred) this.autoConnect()
+    else if (!this.error && !this.history && this.profile?.problem) this.error = this.profile.problem
   },
   beforeUnmount() {
     window.removeEventListener('pagehide', this.retire)
@@ -756,6 +837,7 @@ export default {
     this.retire()
   },
   methods: {
+    openDocument(path) { return apla.call('workspace.openDocument', {path}) },
     async call(name, data = {}) {
       const epoch = this.epoch
       const owner = { window: windowID, instance, folder: this.workspace }
@@ -955,6 +1037,7 @@ export default {
         }
         currentRecord(id)
         this.thread = id; this.revision = data.revision; this.selected = data.agent
+        if (!this.profile) this.error = '此对话缺少 Agent 配置。请在 Agent 设置中恢复同名配置，或新建对话。'
         this.savedTitle = data.title; this.before = data.before; this.messages = rows
         this.clearConnection(); this.elapsed = 0
         this.usage = data.usage || null; this.usageSaved = !!this.usage
@@ -1059,13 +1142,14 @@ export default {
         const agent = { name: a.name.trim(), command: a.command.trim(), args: a.args.split('\n').filter(Boolean) }
         const result = await this.call('save', { agent })
         this.agents = result.agents
-        if (!this.locked) {
+        const problem = this.agents.find(a => a.name === agent.name)?.problem
+        if (!this.locked && !(problem && this.connected)) {
           if (this.connected || this.dead) await this.disconnect()
           if (this.dead) return
           this.selected = agent.name
         }
         this.editor = null
-        this.error = ''
+        this.error = problem ? '配置已保存。' + problem : ''
       } catch (e) { this.error = e.message } finally { this.pending = false }
       this.autoConnect()
     },
@@ -1090,7 +1174,7 @@ export default {
     },
     finish() {
       clearInterval(this.timer)
-      this.busy = this.stopping = this.autoSend = false; this.operation = ''; this.pollError = ''
+      this.busy = this.stopping = this.autoSend = false; this.operation = ''; this.pollError = ''; this.installStatus = ''
       this.permissions = []
     },
     editQueued(index) {
@@ -1102,7 +1186,7 @@ export default {
       if (this.operation || this.editingExtensions || this.showChanges || this.watching || this.reading || this.pending || !this.profile) return
       const text = queued ? this.queue[0]?.text : this.draft.trim()
       if (!text) return
-      if (this.dead) {
+      if (this.dead || (this.profile.managed && !this.connected && !this.busy)) {
         await this.control('connect', {agent:{name:this.selected}})
         if (this.dead || !this.connected || this.busy || this.retired || text !== (queued ? this.queue[0]?.text : this.draft.trim())) return
       }
@@ -1132,7 +1216,7 @@ export default {
         this.busy = true; this.retried = false
         this.start = Date.now(); this.elapsed = 0
         this.timer = setInterval(() => { this.elapsed = Math.floor((Date.now()-this.start)/1000) }, 1000)
-        this.messages.push({ kind: 'user', text, references:files.references, imageCount:files.images.length })
+        this.messages.push({ kind: 'user', text, references:files.references, images:sent.images })
         this.follow = true; this.scroll(); this.resize()
         this.poll(epoch)
       } catch (e) {
@@ -1201,7 +1285,8 @@ export default {
       }
     },
     receive(e) {
-      if (e.kind === 'ready') { this.connected = e.text || this.selected; return }
+      if (e.kind === 'install') { this.installStatus = e.text; return }
+      if (e.kind === 'ready') { this.installStatus = ''; this.connected = e.text || this.selected; return }
       if (e.kind === 'config') {
         this.config = e.config || []; this.selection = null
         return
@@ -1329,7 +1414,8 @@ export default {
         <button v-if="!busy && (!connected || dead)" :disabled="pending" class="quiet" @click="edit(profile)">配置 Agent</button>
       </div>
       <Transcript :key="thread" :messages="messages" :base="messageBase" :copied="copied" @copy="copy" @error="error=$event"/>
-      <div v-if="busy && !operation" class="progress" role="status"><i></i>{{ stopping ? '取消中，等待 Agent 收尾' : permissions.length ? '等待确认' : connected ? '正在回复' : '正在连接' }} · {{ elapsed }}秒</div>
+      <div v-if="busy && installStatus" class="progress" role="status"><i></i>{{ installStatus }}</div>
+      <div v-else-if="busy && !operation" class="progress" role="status"><i></i>{{ stopping ? '取消中，等待 Agent 收尾' : permissions.length ? '等待确认' : connected ? '正在回复' : '正在连接' }} · {{ elapsed }}秒</div>
       <div v-else-if="watching" class="meta">其他页面正在回复，自动更新中…</div>
       <div v-else-if="messages.length" class="meta"><span v-if="tools">调用 {{ tools }} 个工具</span><span v-if="elapsed"><Icon name="history"/>{{ elapsed }}秒</span><button class="open-changes" v-if="thread" :class="{compact:changeSummary}" @click="showChanges=true"><Icon name="changes"/>文件变更</button></div>
     </section>
@@ -1481,7 +1567,7 @@ export default {
         <h2>Agent 设置<button type="button" class="icon-btn" title="关闭设置" @click="editor=null"><Icon name="close"/></button></h2>
         <label>名称<input required v-model="editor.name" placeholder="我的 Agent"></label>
         <label>ACP 程序<input required v-model="editor.command" placeholder="命令名或可执行文件的绝对路径"></label>
-        <label>启动参数 · 每行一个<textarea v-model="editor.args" rows="3" placeholder="--acp"></textarea></label>
+        <label>启动参数 · 每行一个<textarea v-model="editor.args" rows="3" placeholder="acp"></textarea></label>
         <small>仅运行可信程序。配置按名称保存并在窗口间共享，参数以明文保存，请勿填写密钥。已有连接保持不变。</small>
         <p v-if="error" role="alert">{{ error }}</p>
         <div class="actions"><button type="button" @click="editor=null">取消</button><button class="primary" :disabled="pending || !editor.name.trim() || !editor.command.trim()" @click="save">保存</button></div>

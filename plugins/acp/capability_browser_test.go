@@ -12,6 +12,43 @@ import (
 	"testing"
 )
 
+func TestOpenCodeInstallBrowser(t *testing.T) {
+	browser := os.Getenv("APLA_VUE_BROWSER")
+	if browser == "" {
+		t.Skip("set APLA_VUE_BROWSER to run")
+	}
+	const exercise = `
+let connections=0, resets=0, release
+const call=apla.call
+const until=async f=>{for(let i=0;i<300;i++){if(f())return;await new Promise(r=>setTimeout(r,15))}throw Error(String(f)+' '+document.body.innerText)}
+globalThis.apla={...apla,async call(method,p){
+ switch(method){
+ case 'chat.info':return {workspace:'/work',preferred:'OpenCode',agents:[{name:'OpenCode',command:'opencode',args:['acp'],managed:true}]}
+ case 'chat.extensions':case 'chat.state':case 'chat.changes':return {}
+ case 'chat.connect':if(p.agent.name!=='OpenCode')throw Error('wrong agent');connections++;return {after:0}
+ case 'chat.poll':
+   if(connections===2)return {after:1,events:[{kind:'ready',text:'OpenCode'}]}
+   if(!p.after)return {after:1,busy:true,events:[{kind:'install',text:'正在下载 OpenCode…'}]}
+   return new Promise(resolve=>release=resolve)
+ case 'chat.reset':resets++;release?.({after:1,events:[]});return true
+ default:return call(method,p)
+ }
+}}
+;(async()=>{
+ await until(()=>release && document.querySelector('.progress')?.textContent.includes('正在下载 OpenCode'))
+ document.querySelector('.connect').click()
+ await until(()=>resets===1&&!document.querySelector('.progress')&&!document.querySelector('.connect')?.disabled)
+ document.querySelector('.connect').click()
+ await until(()=>document.querySelector('.connected')?.textContent.includes('OpenCode'))
+ if(document.querySelector('.progress')||connections!==2)throw Error('incorrect retry state')
+ await apla.call('test.done',{ok:true})
+})().catch(e=>apla.call('test.done',{error:String(e)}))
+`
+	runChatBrowser(t, browser, "340,550", source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, m string, _ json.RawMessage) (json.RawMessage, error) {
+		return nil, errors.New("unexpected method: " + m)
+	})
+}
+
 func TestCancelChatBrowser(t *testing.T) {
 	browser := os.Getenv("APLA_VUE_BROWSER")
 	if browser == "" {
