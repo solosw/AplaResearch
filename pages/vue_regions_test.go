@@ -79,6 +79,16 @@ func TestVuePageRegions(t *testing.T) {
 	}
 }
 
+func TestPageDataLimit(t *testing.T) {
+	for _, n := range []int{16<<10 + 1, 128 << 10, 128<<10 + 1} {
+		data := `{"value":"` + strings.Repeat("a", n-len(`{"value":""}`)) + `"}`
+		raw := `{"id":"test","title":"Test","entry":"app.js","source":"export default {}","methods":["demo.take"],"data":` + data + "}"
+		if _, err := decodeUIRequest(registerPage, json.RawMessage(raw)); (err == nil) != (n <= 128<<10) {
+			t.Fatalf("data size %d: %v", n, err)
+		}
+	}
+}
+
 func TestVueCapabilityScope(t *testing.T) {
 	const base = `{"id":"test","title":"Test","entry":"app.js","source":"export default {}",`
 	for _, fields := range []string{
@@ -247,6 +257,9 @@ func TestWorkspaceChatPeer(t *testing.T) {
 		case "session/new":
 			result = `{"sessionId":"sample"}`
 		case "session/prompt":
+			if err := os.WriteFile("review.txt", []byte("<new>"+strings.Repeat("x", 20<<10)+"\n"), 0600); err != nil {
+				os.Exit(3)
+			}
 			fmt.Println(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sample","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"收到"}}}}`)
 			result = `{"stopReason":"end_turn"}`
 		default:
@@ -536,6 +549,39 @@ func TestEmbeddedACP(t *testing.T) {
 		}
 		params["after"] = poll.After
 	}
+	// A non-Git workspace still opens the exact conversation diff in a read-only
+	// editor-owned tab. The caller cannot replace its contents with arbitrary text.
+	preview := map[string]any{"thread": sent.Thread, "revision": sent.Revision, "window": params["window"], "instance": params["instance"], "kind": "conversation", "action": "preview", "value": "review.txt", "text": "forged"}
+	openPatch := func() *uiEntry {
+		t.Helper()
+		var view struct{ Detail struct{ Opened bool } }
+		result := invoke(recordURL, "chat.changes", preview)
+		if json.Unmarshal(result, &view) != nil || !view.Detail.Opened {
+			t.Fatalf("preview failed: %.280s", result)
+		}
+		e := d.uiEntry(d.tool)
+		if e == nil || e.owner != "files" || e.page == nil || strings.Join(e.page.registration.Methods, ",") != "files.take" || len(e.page.inbox) != 1 {
+			t.Fatal("unexpected snapshot tab", d.tool)
+		}
+		var data struct{ Caller, Path, Diff string }
+		if json.Unmarshal(<-e.page.inbox, &data) != nil || data.Caller != "acp" || data.Path != "review.txt" || !strings.Contains(data.Diff, "+<new>"+strings.Repeat("x", 20<<10)) || strings.Contains(data.Diff, "forged") {
+			t.Fatal("unexpected snapshot payload")
+		}
+		return e
+	}
+	patch := openPatch()
+	if openPatch() != patch {
+		t.Fatal("replaced snapshot tab")
+	}
+	preview["instance"] = strings.Repeat("b", 32)
+	other := openPatch()
+	if other == patch {
+		t.Fatal("snapshot crossed windows")
+	}
+	d.closeUI(other)
+	d.closeUI(patch)
+	d.openUI(d.uiEntry(editor))
+	frame()
 	invoke(recordURL, "chat.ping", map[string]any{"window": params["window"], "instance": params["instance"]})
 	if !d.sessionRunning(d.active) {
 		t.Fatal("idle page lost the live ACP worker")

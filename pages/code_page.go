@@ -6,17 +6,21 @@ import (
 	"fmt"
 	"go/format"
 	"image"
+	"math"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"gioui.org/io/event"
 	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/widget"
+	"gioui.org/widget/material"
 	"github.com/oligo/gvcode"
 	"github.com/oligo/gvcode/textstyle/syntax"
 )
@@ -36,11 +40,13 @@ type codePage struct {
 	active, discard        *codeDocument
 	busy, mutating, hidden bool
 	completed              chan func()
+	markdownJump           chan func()
 	dropped                []string
 }
 
 type codeDocument struct {
 	name, language, saved, revision string
+	previewAnchor                   string
 	ed                              *gvcode.Editor
 	dirty, focus, wrap, preview     bool
 	edited                          bool
@@ -52,6 +58,9 @@ type codeDocument struct {
 	defaultWrap                     bool
 	line, column                    int
 	find                            codeFind
+	horizontal                      widget.Scrollbar
+	showHorizontal                  bool
+	scrollRemainder                 float32
 	theme                           themeChoice
 	overrides                       string
 	highlight                       chan []syntax.Token
@@ -102,6 +111,13 @@ func (d *Desktop) pollCodePages(g C) {
 		case complete := <-p.completed:
 			complete()
 		default:
+		}
+		if !p.busy {
+			select {
+			case jump := <-p.markdownJump:
+				jump()
+			default:
+			}
 		}
 		for !p.busy && len(p.dropped) > 0 {
 			p.openFile(p.dropped[0], 0, 0)
@@ -219,12 +235,18 @@ func (p *codePage) selectDoc(doc *codeDocument, line, column int) {
 }
 
 func (p *codePage) openFile(name string, line, column int) {
+	p.openFileAt(name, line, column, nil)
+}
+
+func (p *codePage) openFileAt(name string, line, column int, prepare func(*codeDocument) bool) {
 	if !treePath(name) || p.busy {
 		return
 	}
 	for _, doc := range p.docs {
 		if doc.name == name {
-			p.selectDoc(doc, line, column)
+			if prepare == nil || prepare(doc) {
+				p.selectDoc(doc, line, column)
+			}
 			return
 		}
 	}
@@ -238,6 +260,9 @@ func (p *codePage) openFile(name string, line, column int) {
 		doc := &codeDocument{
 			name: name, language: codeLanguage(name), ed: ed, saved: ed.Text(), revision: file.Revision,
 			pending: true, wrap: ed.TextView().WrapLine, theme: p.d.appearance.active, overrides: p.d.appearance.activeOverrides,
+		}
+		if prepare != nil && !prepare(doc) {
+			return
 		}
 		p.applyFilePreferences(doc)
 		p.docs = append(p.docs, doc)
@@ -290,6 +315,7 @@ func (p *codePage) saveDocument(doc *codeDocument) {
 		}
 		if problem == "" {
 			doc.saved, doc.revision = text, result.Revision
+			p.tree.changedAt = time.Now()
 		}
 		doc.dirty = doc.ed.Text() != doc.saved
 		if !doc.dirty {
@@ -406,11 +432,11 @@ func (p *codePage) renamed(from, to string) {
 	for _, doc := range p.docs {
 		if underFile(doc.name, from) {
 			doc.name = to + strings.TrimPrefix(doc.name, from)
-			if doc.preview && !markdownFile(doc.name) {
+			if doc.preview {
 				if p.active == doc {
 					p.closePreview()
 				}
-				doc.preview = false
+				doc.preview = markdownFile(doc.name)
 			}
 			if lang := codeLanguage(doc.name); lang != doc.language {
 				doc.language = lang
@@ -681,6 +707,17 @@ func (p *codePage) editor(g C) D {
 	if caret {
 		ed.WithOptions(gvcode.ReadOnlyMode(true))
 	}
+	bar := material.Scrollbar(d.Theme, &doc.horizontal)
+	bar.Track.MajorPadding = 0
+	bar.Indicator.MajorMinLen = 0 // Account for the minimum thumb length in both drawing and dragging.
+	bar.Indicator.Color = d.color("scrollbarSlider.background", d.colors.Muted)
+	bar.Indicator.HoverColor = d.color("scrollbarSlider.hoverBackground", d.colors.Text)
+	height := g.Dp(bar.Width())
+	reserved := doc.showHorizontal
+	if reserved {
+		g.Constraints.Max.Y -= height
+		g.Constraints.Min.Y = min(g.Constraints.Min.Y, g.Constraints.Max.Y)
+	}
 	dims := ed.Layout(g, d.Theme.Shaper)
 	// SetText scrolls to the caret on its first frame. Restore a viewport
 	// scrolled away from the selection only after that initial adjustment.
@@ -704,7 +741,11 @@ func (p *codePage) editor(g C) D {
 			}
 		}
 	}
+	doc.horizontalScroll(g, bar, dims.Size)
 	p.editorActions(g, doc)
+	if reserved {
+		dims.Size.Y += height
+	}
 	if p.discard == doc && (!doc.dirty || !doc.saveAt.IsZero()) {
 		p.discard = nil
 	}
@@ -712,6 +753,52 @@ func (p *codePage) editor(g C) D {
 		g.Execute(op.InvalidateCmd{At: doc.saveAt})
 	}
 	return dims
+}
+
+// Use the measured text viewport, excluding the gutter. Reserve room on the
+// next frame so the editor only has to lay out the text once.
+func (doc *codeDocument) horizontalScroll(g C, bar material.ScrollbarStyle, size image.Point) {
+	v := doc.ed.TextView()
+	width, limit := v.Viewport().Dx(), v.ScrollBounds().Max.X
+	show := !v.WrapLine && limit > 0 && width > g.Dp(8)
+	if doc.showHorizontal != show {
+		doc.showHorizontal = show
+		doc.scrollRemainder = 0
+		g.Execute(op.InvalidateCmd{})
+		return
+	}
+	if !show {
+		return
+	}
+	// gvcode 0.8.2 only handles horizontal wheel events with Shift. Consume
+	// just the X component so trackpads work and Y still reaches the editor.
+	area := clip.Rect{Max: size}.Push(g.Ops)
+	pass := pointer.PassOp{}.Push(g.Ops)
+	event.Op(g.Ops, &doc.horizontal)
+	pass.Pop()
+	area.Pop()
+	for {
+		x := v.ScrollOff().X
+		raw, ok := g.Event(pointer.Filter{Target: &doc.horizontal, Kinds: pointer.Scroll, ScrollX: pointer.ScrollRange{Min: -x, Max: limit - x}})
+		if !ok {
+			break
+		}
+		doc.scrollRemainder += raw.(pointer.Event).Scroll.X
+		dx := int(doc.scrollRemainder)
+		doc.scrollRemainder -= float32(dx)
+		v.ScrollRel(dx, 0)
+		g.Execute(op.InvalidateCmd{})
+	}
+	thumb := float32(width) / float32(width+limit)
+	thumb = max(thumb, min(.5, float32(g.Dp(24))/float32(width)))
+	start := (1 - thumb) * float32(v.ScrollOff().X) / float32(limit)
+	defer op.Offset(image.Pt(doc.ed.GutterWidth(), size.Y)).Push(g.Ops).Pop()
+	g.Constraints = layout.Exact(image.Pt(width, g.Dp(bar.Width())))
+	bar.Layout(g, layout.Horizontal, start, start+thumb)
+	if delta := doc.horizontal.ScrollDistance(); delta != 0 {
+		v.ScrollRel(int(math.Round(float64(delta/(1-thumb))*float64(limit))), 0)
+		g.Execute(op.InvalidateCmd{})
+	}
 }
 
 // Keep the tree and document tabs on the same baseline.

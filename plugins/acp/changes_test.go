@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -86,11 +85,12 @@ func TestChangesRoundTrip(t *testing.T) {
 	if summary["files"] != nil || summary["count"] != 5 || summary["added"] != 6 || summary["removed"] != 2 || summary["pending"] != false {
 		t.Fatal(summary)
 	}
-	want := []changeFile{{"app/a.txt", "modified", 2, 1, false, "", false}, {"app/b.txt", "deleted", 0, 1, false, "", false}, {"app/new file.txt", "added", 2, 0, false, "", false}, {"code.txt", "added", 2, 0, false, "", false}, {"image.bin", "modified", 0, 0, true, "", false}}
-	if runtime.GOOS != "windows" {
-		for i := range 3 {
-			want[i].CanUndo = true
-		}
+	want := []changeFile{
+		{Path: "app/a.txt", Status: "modified", Added: 2, Removed: 1, CanUndo: true},
+		{Path: "app/b.txt", Status: "deleted", Removed: 1, CanUndo: true},
+		{Path: "app/new file.txt", Status: "added", Added: 2, CanUndo: true},
+		{Path: "code.txt", Status: "added", Added: 2},
+		{Path: "image.bin", Status: "modified", Binary: true},
 	}
 	if status["revision"] != 1 || status["pending"] != false || status["skipped"].(int) < 8 || !slices.Equal(status["files"].([]changeFile), want) {
 		t.Fatal(status)

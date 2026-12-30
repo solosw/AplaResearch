@@ -3,9 +3,117 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"slices"
+	"sync"
 	"testing"
 )
+
+func TestMarkdownLinkMethods(t *testing.T) {
+	for _, method := range []string{"workspace.openEditor", "workspace.openURL"} {
+		if !slices.Contains(methods, method) || slices.Contains(rpcMethods, method) {
+			t.Fatalf("%s must be available only through the page bridge", method)
+		}
+	}
+}
+
+func TestMarkdownLinksBrowser(t *testing.T) {
+	browser := os.Getenv("APLA_VUE_BROWSER")
+	if browser == "" {
+		t.Skip("set APLA_VUE_BROWSER to run")
+	}
+	const exercise = `
+const mount = attachments.mounted
+let host
+attachments.mounted = function(){host=this;mount.call(this)}
+const check=(ok,msg)=>{if(!ok) throw Error(msg)}
+const until=async(fn,msg)=>{for(let i=0;i<120;i++){if(await fn())return;await new Promise(r=>setTimeout(r,20))}throw Error(msg)}
+async function run(){
+  await until(()=>host?.workspace,'mount')
+  const q='\x60', initial=location.href
+  host.follow=false
+  host.messages=[{kind:'text',text:'## 第一个 标题\n\n## 第一个 标题'},{kind:'user',text:'test'},{kind:'text',text:[
+    '[**网站**](https://example.invalid/docs?a=1&b=2#top) <http://example.invalid/a> 裸链接：https://example.invalid/page.md。',
+    '[重复标题](#第一个-标题-1) [缺失](#missing) [拒绝](https://example.invalid/deny) [文档](notes/read%20me.md#L2)',
+    '![远程图片](https://example.invalid/image.png) [脚本](javascript:alert(1)) [数据](data:text/html,hello) [未知](ftp://example.invalid/hello)',
+    '[空凭据](https://@example.invalid/bad) [编码](javascript%3Aalert) [换行](https://example.invalid/a&#10;b)',
+    '[凭据](https://user:pass@example.invalid/a) [控制符](https://example.invalid/%0d%0a) [歧义](https://example.invalid/%5cfoo) [无协议](//example.invalid/a)',
+    'https://user:pass@example.invalid/no https://user@example.invalid/never '+q+'https://example.invalid/code'+q,
+    '~~~\nhttps://example.invalid/fence\n~~~',
+    '## 第一个 **标题**', '段落\n'.repeat(30),
+    '<details>\n<summary>展开</summary>\n\n## 第一个 标题\n\n</details>', '段落\n'.repeat(25),
+  ].join('\n\n')}]
+  await host.$nextTick()
+  const answer=[...document.querySelectorAll('.answer')].at(-1)
+  const links=[...answer.querySelectorAll('.md-link')]
+  check(links.length===6,'unexpected links '+links.map(b=>b.title).join('|'))
+  check(links[0].title==='https://example.invalid/docs?a=1&b=2#top' && links[2].title==='https://example.invalid/page.md','wrong tooltip')
+  check(!answer.querySelector('a,[href],img,[src],iframe') && answer.querySelectorAll('.path-link').length===1,'unexpected navigation or file link')
+  const count=async()=>await apla.call('chat.action',{})
+  check(await count()===0,'automatic open')
+  links[3].click()
+  await host.$nextTick()
+  check(document.activeElement===answer.querySelector('details h2') && answer.querySelector('details').open && host.$refs.feed.scrollTop>0,'heading not scoped, focused or revealed')
+  links[4].click();await host.$nextTick()
+  check(host.error.includes('标题') && await count()===0,'missing heading')
+  host.error=''
+  links[0].querySelector('strong').click();links[1].click();links[2].click();answer.querySelector('.path-link').click()
+  links[5].click()
+  await until(()=>host.error.includes('模拟拒绝'),'opener error not surfaced '+host.error)
+  await until(async()=>await count()===5,'missing or duplicate opens')
+  check(location.href===initial && !window.injected,'webview navigation')
+}
+setTimeout(()=>run().then(()=>apla.call('test.done',{ok:true})).catch(e=>apla.call('test.done',{error:String(e)})))
+`
+	for _, region := range []string{"right", ""} {
+		t.Run("region="+region, func(t *testing.T) {
+			var mu sync.Mutex
+			var opened []string
+			runChatBrowser(t, browser, "335,600", source("acp-workbench-chat-right", region)+exercise, func(_ context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
+				switch method {
+				case "chat.info":
+					return json.RawMessage(`{"workspace":"/work","agents":[{"name":"Demo"}]}`), nil
+				case "chat.action":
+					mu.Lock()
+					defer mu.Unlock()
+					return json.Marshal(len(opened))
+				case "workspace.openEditor", "workspace.openURL":
+					var arg struct {
+						URL, Path    string
+						Line, Column int
+					}
+					if err := json.Unmarshal(raw, &arg); err != nil {
+						return nil, err
+					}
+					if method == "workspace.openEditor" && (arg.Line != 2 || arg.Column != 0) {
+						return nil, errors.New("wrong line or column")
+					}
+					mu.Lock()
+					opened = append(opened, method+" "+arg.URL+arg.Path)
+					mu.Unlock()
+					if arg.URL == "https://example.invalid/deny" {
+						return nil, errors.New("模拟拒绝")
+					}
+				}
+				return json.RawMessage(`{"ok":true}`), nil
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			slices.Sort(opened)
+			want := []string{
+				"workspace.openEditor notes/read me.md",
+				"workspace.openURL http://example.invalid/a",
+				"workspace.openURL https://example.invalid/deny",
+				"workspace.openURL https://example.invalid/docs?a=1&b=2#top",
+				"workspace.openURL https://example.invalid/page.md",
+			}
+			if !slices.Equal(opened, want) {
+				t.Fatalf("unexpected opens: %q", opened)
+			}
+		})
+	}
+}
 
 func TestMarkdownBrowser(t *testing.T) {
 	browser := os.Getenv("APLA_VUE_BROWSER")
@@ -91,7 +199,7 @@ const run = async () => {
   await push('[docs]: https://example.invalid/docs')
   check(answer.querySelector('h1')?.textContent==='标题' && answer.querySelector('em strong'),'setext or emphasis')
   check(answer.querySelector('input:checked:disabled') && answer.querySelector('input:not(:checked):disabled') && answer.querySelector('.md-task strong')?.textContent==='完成','task list')
-  check(answer.querySelector('.md-link')?.textContent==='文档' && answer.querySelector('.md-image')?.textContent==='预览' && !answer.querySelector('a,img,[src],[href]') && answer.textContent.includes(' & '),'passive links and entities')
+  check(answer.querySelector('.md-link')?.textContent==='文档' && answer.querySelector('.md-image')?.textContent==='预览' && !answer.querySelector('a,img,[src],[href]') && answer.textContent.includes(' & '),'link labels and entities')
   compareHistory()
   const script = 'const name = "<img onerror=alert(1)>";\nconsole.log(name, 23)'
   await change('~~~js\n')

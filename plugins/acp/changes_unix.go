@@ -22,7 +22,7 @@ func changeEntry(info os.FileInfo) bool {
 
 func changeOpened(_ *os.File, info os.FileInfo) bool { return changeEntry(info) }
 
-func changeIdentity(info os.FileInfo) string {
+func changeIdentity(_ *os.File, info os.FileInfo) string {
 	st := info.Sys().(*syscall.Stat_t)
 	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
 }
@@ -37,7 +37,7 @@ func changeFileStamp(f *os.File, info os.FileInfo, parent string) changeStamp {
 	if n, err := unix.Flistxattr(int(f.Fd()), attrs[:]); err != nil || n != 0 && string(attrs[:n]) != "com.apple.provenance\x00" {
 		return changeStamp{}
 	}
-	return changeStamp{Parent: parent, ID: changeIdentity(info), Mode: info.Mode(), Modified: info.ModTime().UnixNano()}
+	return changeStamp{Parent: parent, ID: changeIdentity(f, info), Mode: info.Mode(), Modified: info.ModTime().UnixNano()}
 }
 
 func openChangeParent(workspace, rel string, g changeGuard) (*os.File, string, error) {
@@ -50,7 +50,7 @@ func openChangeParent(workspace, rel string, g changeGuard) (*os.File, string, e
 	}
 	dir := os.NewFile(uintptr(fd), workspace)
 	info, err := dir.Stat()
-	if err != nil || changeIdentity(info) != g.Root {
+	if err != nil || changeIdentity(dir, info) != g.Root {
 		dir.Close()
 		return nil, "", errChangeConflict
 	}
@@ -58,7 +58,7 @@ func openChangeParent(workspace, rel string, g changeGuard) (*os.File, string, e
 		name, rest, more := strings.Cut(rel, "/")
 		if !more {
 			parent, err := dir.Stat()
-			if err != nil || changeIdentity(parent) != g.File.Parent || parent.Mode().Perm()&0322 != 0300 || int(parent.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+			if err != nil || changeIdentity(dir, parent) != g.File.Parent || parent.Mode().Perm()&0322 != 0300 || int(parent.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
 				dir.Close()
 				return nil, "", errChangeConflict
 			}

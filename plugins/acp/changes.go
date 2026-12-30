@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -41,6 +42,7 @@ type changeContent struct {
 }
 
 type changeTree struct {
+	rootID         string
 	Files          map[string]changeContent
 	Ignored        map[string]bool
 	Limited        bool
@@ -50,6 +52,7 @@ type changeTree struct {
 	hashes         map[string][sha256.Size]byte
 	previous       map[string][sha256.Size]byte
 	live           map[string]bool
+	serial         int64
 }
 
 func validChangePath(name string) bool {
@@ -129,8 +132,10 @@ func (tree *changeTree) capture(dir *os.Root, name, rel string, info os.FileInfo
 		sum = sha256.Sum256(data)
 	}
 	if tree.hashes != nil {
-		tree.hashes[rel] = sum
-		if old, ok := tree.previous[rel]; ok && old == sum {
+		// A replacement with identical text still invalidates a displayed review.
+		fingerprint := sha256.Sum256(fmt.Appendf(sum[:], "|%s|%s|%d|%d", parent, changeIdentity(f, current), current.Mode(), current.ModTime().UnixNano()))
+		tree.hashes[rel] = fingerprint
+		if old, ok := tree.previous[rel]; ok && old == fingerprint {
 			return true
 		}
 	}
@@ -156,7 +161,10 @@ func (tree *changeTree) walk(dir *os.Root, prefix string, depth int) bool {
 	if err != nil {
 		return false
 	}
-	parent := changeIdentity(info)
+	parent := changeIdentity(f, info)
+	if depth == 0 {
+		tree.rootID = parent
+	}
 	for !tree.Limited {
 		names, err := f.Readdirnames(128)
 		if err == io.EOF {
@@ -346,6 +354,7 @@ type changeFile struct {
 	Binary  bool   `json:"binary"`
 	Review  string `json:"review"`
 	CanUndo bool   `json:"canUndo"`
+	Token   string `json:"token,omitempty"`
 }
 
 func (s *changeSnapshot) readBaseline(db *sql.DB, after *changeTree) (*changeTree, error) {
@@ -384,20 +393,74 @@ func (s *changeSnapshot) readBaseline(db *sql.DB, after *changeTree) (*changeTre
 		}
 		before.Files[name] = content
 	}
+	// A decision made while this turn was running replaces just this path's
+	// baseline. An absent file is represented by SQL NULL, not an empty body.
+	rows, err := db.Query("SELECT path,content FROM change_rebase WHERE chat=? AND revision=?", s.thread, s.revision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var data []byte
+		if err := rows.Scan(&name, &data); err != nil {
+			return nil, err
+		}
+		if after.unchanged(name) {
+			continue
+		}
+		delete(before.Files, name)
+		if data != nil {
+			var content changeContent
+			if err := json.Unmarshal(data, &content); err != nil {
+				return nil, err
+			}
+			before.Files[name] = content
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// A case-only rename on Windows aliases the original name. Neither
+	// half of that rename can safely be undone as a separate file.
+	if runtime.GOOS == "windows" {
+		missing := make(map[string]string)
+		for name := range before.Files {
+			if _, exists := after.Files[name]; !exists {
+				missing[strings.ToUpper(name)] = name
+			}
+		}
+		for name, content := range after.Files {
+			if from, ok := missing[strings.ToUpper(name)]; ok {
+				old := before.Files[from]
+				old.Stamp, content.Stamp = changeStamp{}, changeStamp{}
+				before.Files[from], after.Files[name] = old, content
+			}
+		}
+	}
 	return &before, nil
 }
 
 func (s *changeSnapshot) finish() error {
-	// Always recapture full contents and undo stamps, independent of live samples.
-	after := &changeTree{}
-	if err := s.scan(after); err != nil {
-		return err
-	}
 	db, err := changeDB(s.workspace)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	for {
+		err := s.finishScan(db)
+		if !errors.Is(err, errReviewDuringScan) {
+			return err
+		}
+	}
+}
+
+func (s *changeSnapshot) finishScan(db *sql.DB) error {
+	// Always recapture full contents and undo stamps, independent of live samples.
+	after := &changeTree{hashes: make(map[string][sha256.Size]byte)}
+	if err := s.scanWithReviews(db, after); err != nil {
+		return err
+	}
 	before, err := s.readBaseline(db, after)
 	if err != nil {
 		return err
@@ -446,7 +509,7 @@ func (s *changeSnapshot) finish() error {
 			item.Added, item.Removed = result.added, result.removed
 			limited = limited || result.truncated
 			if !result.truncated && !before.Limited && !after.Limited {
-				item.guard = changeGuardFor(s.root, item.changeFile, a, b)
+				item.guard = changeGuardFor(after.rootID, item.changeFile, a, b)
 			}
 		}
 		records = append(records, item)
@@ -456,6 +519,24 @@ func (s *changeSnapshot) finish() error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = s.checkReviews(tx, after); err != nil {
+		return err
+	}
+	// A confirmation may outlive the turn. Preserve only the generation of
+	// matching samples before clearing the live rows and their fingerprints.
+	carry, err := tx.Prepare(`INSERT INTO change_final_token
+ SELECT chat,revision,path,token FROM change_live_info
+ WHERE chat=? AND revision=? AND path=? AND fingerprint=?`)
+	if err != nil {
+		return err
+	}
+	defer carry.Close()
+	for _, item := range records {
+		fingerprint := after.hashes[item.Path]
+		if _, err = carry.Exec(s.thread, s.revision, item.Path, fingerprint[:]); err != nil {
+			return err
+		}
+	}
 	updated, err := tx.Exec("UPDATE change_turns SET baseline=NULL,skipped=?,limited=? WHERE chat=? AND revision=? AND baseline IS NOT NULL", skipped, limited, s.thread, s.revision)
 	if err != nil {
 		return err

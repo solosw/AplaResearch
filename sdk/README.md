@@ -42,6 +42,6 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"plugin.initialize"}' '{"jsonrpc
 | `vuepage`、`theme` | `Open` 挂载 Vue 组件，`OpenHTML` 加载独立 HTML，均支持主题和页面桥接 |
 | `webasset` | [HTML 构建产物](../doc/internal-plugins.md#加载编译后的-html-页面)的公开路径、文件大小和 MIME 类型校验 |
 | `sshchannel` | 已登录会话中插件对等通道的端点、一次性票据和流确认格式 |
-| `workdocument`、`nativeprompt` | 文档路径校验、系统打开和原生确认 |
+| `workdocument`、`nativeprompt` | 文档路径校验、系统打开和原生确认。`workdocument.EditorPath` 仅规范化路径，编辑器提供方仍须在工作区内检查目标。`workdocument.OpenURL` 在本机确认并打开 HTTP(S) 网页，调用方提供检查当前页面绑定的回调 |
 
 在 SDK 目录运行 `go test ./...` 和 `go vet ./...` 即可独立检查。SDK 不导入宿主或具体插件，集成宿主能力时仍须按照公开协议声明权限。

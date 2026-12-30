@@ -3,19 +3,24 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/solosw/AplaResearch/sdk/pluginworker"
 	"github.com/solosw/AplaResearch/sdk/vuepage"
@@ -51,7 +56,7 @@ var settingsCSS string
 
 var rpcMethods = []string{"chat.info", "chat.save", "chat.history", "chat.read", "chat.state", "chat.action", "chat.open", "chat.connect", "chat.configure", "chat.extensions", "chat.saveExtensions", "chat.changes", "chat.reviewChange", "chat.references", "chat.media", "chat.path", "chat.send", "chat.poll", "chat.ping", "chat.cancel", "chat.permission", "chat.reset"}
 
-var methods = append(slices.Clone(rpcMethods), "workspace.openDocument")
+var methods = append(slices.Clone(rpcMethods), "workspace.openEditor", "workspace.editorBridge", "workspace.openURL")
 
 func source(id, region string) string {
 	css, _ := json.Marshal(style + "\n" + attachmentCSS + "\n" + transcriptCSS)
@@ -93,8 +98,71 @@ func main() {
 
 const maxWindowTheme = 128 << 10
 
-// An independent window has no desktop event stream. Only pass the current
-// palette and font to its private input pipe, never through the agent environment.
+// The child receives the theme and a single-purpose editor route over stdin.
+// Neither is inherited by the Agent or stored in conversation history.
+type windowInput struct {
+	Theme  json.RawMessage
+	Editor string
+}
+
+func startWindow(theme json.RawMessage, editor string) error {
+	if editor != "" && !editorRoute.MatchString(editor) {
+		return errors.New("无效的编辑器窗口地址")
+	}
+	if len(theme) > maxWindowTheme {
+		theme = nil
+	}
+	input, err := json.Marshal(windowInput{theme, editor})
+	if err != nil {
+		return err
+	}
+	var ready bool
+	return pluginworker.Start(agentEnv(""), input, &ready, "--window")
+}
+
+var editorRoute = regexp.MustCompile(`^http://127[.]0[.]0[.]1:[1-9][0-9]{3,4}/editor-[A-Z2-7]{26}$`)
+
+func windowEditor(ctx context.Context, addr string, raw json.RawMessage) (json.RawMessage, error) {
+	unavailable := errors.New("无法连接文件编辑器，请从原工作区重新打开对话窗口")
+	if !editorRoute.MatchString(addr) {
+		return nil, unavailable
+	}
+	body, err := json.Marshal(map[string]any{"method": "workspace.openEditor", "params": raw})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, addr, bytes.NewReader(body))
+	if err != nil {
+		return nil, unavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://"+req.URL.Host)
+	client := http.Client{
+		Timeout:       10 * time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, unavailable
+	}
+	defer resp.Body.Close()
+	var reply struct {
+		Result struct{ OK bool }
+		Error  string
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply) != nil {
+		return nil, unavailable
+	}
+	if reply.Error != "" {
+		return nil, errors.New(reply.Error)
+	}
+	if resp.StatusCode != http.StatusOK || !reply.Result.OK {
+		return nil, unavailable
+	}
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
 func windowTheme(r io.Reader) vuepage.Theme {
 	var snapshot struct {
 		Kind   string
@@ -115,6 +183,10 @@ func window() error {
 func (c *chat) show(w *pluginworker.Worker) error {
 	c.worker = w
 	defer c.close()
+	var input windowInput
+	if err := json.NewDecoder(io.LimitReader(os.Stdin, maxWindowTheme+1024)).Decode(&input); err != nil {
+		return err
+	}
 	page, err := vuepage.Open(source(rand.Text(), ""), methods, func(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
 		if !w.Accept("", false) {
 			return nil, context.Canceled
@@ -127,14 +199,16 @@ func (c *chat) show(w *pluginworker.Worker) error {
 		var err error
 		switch method {
 		case "chat.open":
-			err = startChild(p.Theme, "--window")
-		case "workspace.openDocument":
-			var document struct{ Path string }
-			if err := json.Unmarshal(raw, &document); err != nil {
+			err = startWindow(p.Theme, input.Editor)
+		case "workspace.openURL":
+			var link struct{ URL string }
+			if err := json.Unmarshal(raw, &link); err != nil {
 				return nil, err
 			}
-			err = workdocument.OpenLocal(ctx, "acp", c.workspace, document.Path)
+			err = workdocument.OpenURL(ctx, "acp", link.URL, func() bool { return w.Context().Err() == nil })
 			result = map[string]bool{"ok": err == nil}
+		case "workspace.openEditor":
+			return windowEditor(ctx, input.Editor, raw)
 		case "chat.path":
 			result, err = readPath(c.workspace, p.Value, p.Action)
 		default:
@@ -149,20 +223,12 @@ func (c *chat) show(w *pluginworker.Worker) error {
 		return err
 	}
 	defer page.Close()
-	page.SetTheme(windowTheme(os.Stdin))
+	page.SetTheme(windowTheme(bytes.NewReader(input.Theme)))
 	if err = pluginworker.Ready(true); err != nil {
 		return err
 	}
 	defer context.AfterFunc(w.Context(), closeWindow)()
 	return showWindow(page.URL())
-}
-
-func startChild(theme json.RawMessage, args ...string) error {
-	if len(theme) > maxWindowTheme {
-		theme = nil
-	}
-	var ready bool
-	return pluginworker.Start(agentEnv(""), theme, &ready, args...)
 }
 
 // Keep workspace and worker ownership metadata out of the Agent environment.
@@ -194,7 +260,7 @@ func agentEnv(bin string) []string {
 func openPage(in *bufio.Scanner, out *json.Encoder, workspace string, p params) error {
 	region, selection := p.Region, p.ID
 	if selection == "" && region == "" && nativeWindow {
-		return startChild(p.Theme, "--window")
+		return startWindow(p.Theme, p.EditorBridge)
 	}
 	if selection == "" || selection == "new" || selection == "history" {
 		if region == "" {
@@ -262,6 +328,32 @@ func registerChat(in *bufio.Scanner, out *json.Encoder, id, title, region string
 		return errors.New("宿主未确认页面注册")
 	}
 	return nil
+}
+
+// Publish only the selected, already redacted diff through the editor's public
+// registration. Never forward page-supplied text, undo metadata or session IDs.
+func previewChange(in *bufio.Scanner, out *json.Encoder, p params, view changeOverview) bool {
+	if view.Detail == nil || view.Revision != p.Revision || p.Window == "" {
+		return false
+	}
+	group := sha256.Sum256([]byte(p.Window + "\x00" + p.Instance + "\x00" + p.Thread))
+	patch := map[string]any{"kind": "patch", "group": fmt.Sprintf("%x", group[:12]), "path": p.Value,
+		"diff": view.Detail["diff"], "truncated": view.Detail["truncated"], "binary": view.Detail["binary"]}
+	args := map[string]any{"plugin": "files", "id": "files", "params": patch}
+	// Escaping source code can expand the message beyond the registration limit.
+	if data, err := json.Marshal(args); err != nil || len(data) > 127<<10 {
+		return false
+	}
+	const callback = "preview-change"
+	if out.Encode(map[string]any{"jsonrpc": "2.0", "id": callback, "method": "apla.plugins.registerTab", "params": args}) != nil {
+		return false
+	}
+	var reply struct {
+		JSONRPC, ID string
+		Result      struct{ OK bool }
+		Error       json.RawMessage
+	}
+	return in.Scan() && json.Unmarshal(in.Bytes(), &reply) == nil && reply.JSONRPC == "2.0" && reply.ID == callback && reply.Error == nil && reply.Result.OK
 }
 
 func pollFinished(result any) bool {
@@ -364,6 +456,14 @@ func serve(r io.Reader, w io.Writer) error {
 			default:
 				code, err = -32602, errors.New("对话位置须为 right、bottom 或 tab")
 			}
+		case req.Method == "chat.changes" && p.Kind == "conversation" && p.Action == "preview":
+			var view changeOverview
+			view, err = conversationChanges(workspace, p)
+			if err == nil && previewChange(in, out, p, view) {
+				view.Detail["opened"] = true
+				delete(view.Detail, "diff")
+			}
+			result = view
 		case !slices.Contains(rpcMethods, req.Method):
 			code = -32601
 			err = errors.New("未知方法")

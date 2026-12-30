@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"gioui.org/font"
@@ -41,11 +42,17 @@ type treeEntry struct {
 	Dir  bool   `json:"dir"`
 }
 
+type treeDecoration struct {
+	Tone, Badge string
+}
+
 type fileNode struct {
 	treeEntry
-	parent   *fileNode
-	children []*fileNode
-	expanded bool
+	decoration treeDecoration
+	listed     time.Time
+	parent     *fileNode
+	children   []*fileNode
+	expanded   bool
 }
 
 // Only names returned by the editor provider or validated single components enter the tree.
@@ -93,6 +100,9 @@ type fileTree struct {
 	focus                 bool
 	searched              string
 	hits                  treeMatches
+	changes               bool
+	changedAt             time.Time
+	decorating            chan func()
 }
 
 // Preserve child identities across listings, including folded subtrees. A
@@ -145,14 +155,59 @@ func (t *fileTree) rows() []*fileNode {
 	return t.visible
 }
 
-func (t *fileTree) refresh(p *codePage) {
-	if p.busy {
-		return
-	}
+func (t *fileTree) ensureRoot() {
 	if t.root == nil {
 		t.root = &fileNode{treeEntry: treeEntry{Dir: true}, expanded: true}
 		t.selected = t.root
 	}
+}
+
+// Refresh just the requested branch. A directory may have moved or been
+// replaced since the provider identified it, even if its row is cached.
+func (t *fileTree) revealDirectory(p *codePage, rel string) {
+	if rel != "" && !treePath(rel) {
+		p.message = p.d.tr("无效的工作区目录", "Invalid workspace directory")
+		return
+	}
+	if t.mode != "" && t.mode != "search" {
+		p.message = p.d.tr("请先完成文件树中的操作", "Finish the current file tree operation first")
+		return
+	}
+	p.hidden = false
+	if p.active != nil {
+		p.active.focus = false
+	}
+	p.editMenu.close()
+	t.menu.close()
+	t.mode, t.focus = "", false
+	t.ensureRoot()
+	var visit func(*fileNode, string)
+	visit = func(dir *fileNode, rest string) {
+		t.listDir(p.request, dir, func() {
+			dir.expanded = true
+			if rest == "" {
+				t.selected = dir
+				t.list.ScrollTo(max(0, slices.Index(t.rows(), dir)))
+				return
+			}
+			name, tail, _ := strings.Cut(rest, "/")
+			for _, child := range dir.children {
+				if child.Dir && child.Name == name {
+					visit(child, tail)
+					return
+				}
+			}
+			p.message = p.d.tr("找不到目录：", "Directory not found: ") + rel
+		})
+	}
+	visit(t.root, rel)
+}
+
+func (t *fileTree) refresh(p *codePage) {
+	if p.busy {
+		return
+	}
+	t.ensureRoot()
 	if t.mode != "search" {
 		t.mode = ""
 	}
@@ -181,11 +236,73 @@ func (t *fileTree) syncDirs(request treeRequest, dirs []*fileNode) {
 }
 
 func (t *fileTree) listDir(request treeRequest, dir *fileNode, done func()) {
-	var result struct{ Entries []treeEntry }
-	request("list", map[string]string{"path": dir.rel()}, &result, func() {
+	var result struct {
+		Entries     []treeEntry
+		Changes     bool
+		Decorations map[string]treeDecoration
+	}
+	var params any = map[string]string{"path": dir.rel()}
+	if dir == t.root && t.changes {
+		params = map[string]any{"path": "", "refresh": true}
+	}
+	started := time.Now()
+	request("list", params, &result, func() {
+		if dir == t.root {
+			t.changes = result.Changes
+		}
 		t.replace(dir, result.Entries)
+		dir.listed = started
+		dir.decorate(result.Decorations)
 		done()
 	})
+}
+
+func (dir *fileNode) decorate(marks map[string]treeDecoration) {
+	for _, child := range dir.children {
+		mark := marks[child.Name]
+		switch mark.Tone {
+		case "added", "modified", "deleted", "conflict", "ignored":
+			if len(mark.Badge) != 1 || !strings.Contains("AMDRU!", mark.Badge) {
+				mark.Badge = ""
+			}
+		default:
+			mark = treeDecoration{}
+		}
+		child.decoration = mark
+	}
+}
+
+// Refresh only the decorations of visible rows. Keep this separate from the
+// foreground queue so a slow provider never disables editing or changes focus.
+func (t *fileTree) refreshDecorations(g C, p *codePage) {
+	if !t.changes || p.busy || t.mode != "" || t.menu.visible || t.decorating != nil {
+		return
+	}
+	rows, pos := t.rows(), t.list.Position
+	var next time.Time
+	for i := pos.First; i < min(pos.First+pos.Count, len(rows)); i++ {
+		dir := rows[i].parent
+		due := dir.listed.Add(15 * time.Second)
+		if dir.listed.Before(t.changedAt) || !g.Now.Before(due) {
+			started := time.Now()
+			dir.listed = started
+			t.decorating = make(chan func(), 1)
+			var result struct{ Decorations map[string]treeDecoration }
+			p.call("list", map[string]string{"path": dir.rel()}, &result, t.decorating, func(problem string) {
+				t.decorating = nil
+				if problem == "" && dir.listed == started && !started.Before(t.changedAt) {
+					dir.decorate(result.Decorations)
+				}
+			})
+			return
+		}
+		if next.IsZero() || due.Before(next) {
+			next = due
+		}
+	}
+	if !next.IsZero() {
+		g.Execute(op.InvalidateCmd{At: next})
+	}
 }
 
 func (t *fileTree) selectNode(p *codePage, n *fileNode) {
@@ -288,6 +405,7 @@ func (t *fileTree) submit(p *codePage) {
 }
 
 func (t *fileTree) changed() {
+	t.changedAt = time.Now()
 	t.mode, t.visible = "", nil
 	t.searched, t.hits = "", treeMatches{}
 }
@@ -382,9 +500,20 @@ func (t *fileTree) toolbar(g C, d *Desktop, p *codePage) D {
 		t.selected = t.root
 		t.menu.openAt(g, image.Pt(g.Constraints.Max.X, g.Constraints.Max.Y))
 	})
+	parts := []layout.FlexChild{grow(label)}
+	if t.changes {
+		changes := t.button(d, p, "changes", d.tr("文件变更", "File Changes"), !p.busy && t.mode == "", false, func(c listText) W {
+			return inset(6, 2, glyph(fileActionIcons["viewChanges"], 18, c.muted))
+		}, func() {
+			t.menu.close()
+			p.editMenu.close()
+			t.openChanges(p.request, t.root)
+		})
+		parts = append(parts, fixed(changes))
+	}
 	return layout.Center.Layout(g, func(g C) D {
 		g.Constraints.Min.X = g.Constraints.Max.X
-		return inset(3, 0, row(1, grow(label), fixed(menu)))(g)
+		return inset(3, 0, row(1, append(parts, fixed(menu))...))(g)
 	})
 }
 
@@ -428,13 +557,38 @@ func (n *fileNode) icon(d *Desktop, muted color.NRGBA) (*widget.Icon, color.NRGB
 	return treeFileIcon, muted
 }
 
+func (mark treeDecoration) color(d *Desktop, c listText) color.NRGBA {
+	added, modified, conflict := rgb(0x167340), rgb(0x945409), rgb(0x9c3b87)
+	bg := d.color("sideBar.background", d.colors.Surface)
+	if int(bg.R)+int(bg.G)+int(bg.B) < 384 {
+		added, modified, conflict = rgb(0x82d69b), rgb(0xf1c275), rgb(0xff9ede)
+	}
+	switch mark.Tone {
+	case "added":
+		return d.color("gitDecoration.addedResourceForeground", added)
+	case "modified":
+		return d.color("gitDecoration.modifiedResourceForeground", modified)
+	case "deleted":
+		return d.color("gitDecoration.deletedResourceForeground", d.colors.Danger)
+	case "conflict":
+		return d.color("gitDecoration.conflictingResourceForeground", conflict)
+	case "ignored":
+		return d.color("gitDecoration.ignoredResourceForeground", c.muted)
+	}
+	return c.normal
+}
+
 func (t *fileTree) node(g C, d *Desktop, p *codePage, n *fileNode) D {
 	rel := n.rel()
 	dims := t.button(d, p, "node:"+rel, rel, !p.busy && t.mode == "", n == t.selected, func(c listText) W {
 		icon, fg := n.icon(d, c.muted)
 		label := c.normal
-		if n != t.selected && !n.Dir && rel == p.activePath() {
-			label = d.color("list.highlightForeground", c.accent)
+		if n != t.selected {
+			if n.decoration.Tone != "" {
+				label = n.decoration.color(d, c)
+			} else if !n.Dir && rel == p.activePath() {
+				label = d.color("list.highlightForeground", c.accent)
+			}
 		}
 		if t.cut && t.clipboard == n {
 			label = c.muted
@@ -442,7 +596,11 @@ func (t *fileTree) node(g C, d *Desktop, p *codePage, n *fileNode) D {
 		name := material.Label(d.Theme, 13, n.Name)
 		name.MaxLines, name.Color, name.Font.Weight = 1, label, font.Medium
 		name.Font = d.textFont(name.Font)
-		line := row(5, fixed(glyph(icon, 16, fg)), grow(name.Layout))
+		parts := []layout.FlexChild{fixed(glyph(icon, 16, fg)), grow(name.Layout)}
+		if badge := n.decoration.Badge; badge != "" {
+			parts = append(parts, fixed(d.label(badge, 11, label, true)))
+		}
+		line := row(5, parts...)
 		// Reserve room for a readable file name even deep in a narrow tree.
 		guides := min(unit.Dp(12*strings.Count(rel, "/")), max(0, g.Metric.PxToDp(g.Constraints.Max.X)-104))
 		indent := guides
@@ -580,6 +738,11 @@ func (t *fileTree) searchView(g C, d *Desktop, p *codePage) D {
 }
 
 func (t *fileTree) draw(g C, d *Desktop, p *codePage) D {
+	select {
+	case complete := <-t.decorating:
+		complete()
+	default:
+	}
 	if t.root == nil && !p.busy && t.mode != "search" && !d.sessionChanging(p.page.session) {
 		t.refresh(p)
 	}
@@ -653,5 +816,6 @@ func (t *fileTree) draw(g C, d *Desktop, p *codePage) D {
 	} else {
 		t.menu.close()
 	}
+	t.refreshDecorations(g, p)
 	return dims
 }

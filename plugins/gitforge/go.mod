@@ -1,0 +1,9 @@
+module github.com/solosw/AplaResearch/plugins/gitforge
+
+go 1.26.0
+
+require github.com/solosw/AplaResearch/sdk v0.0.0
+
+require golang.org/x/image v0.47.0 // indirect
+
+replace github.com/solosw/AplaResearch/sdk => ../../sdk

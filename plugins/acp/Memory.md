@@ -1,5 +1,10 @@
 | 日期 | 目录 | 内容 | 验证 |
 | --- | --- | --- | --- |
+| 2026-12-30 11:12 | AplaResearch/plugins/acp/ | 1.22.0 的文件夹引用以 / 结尾，验证后只发送相对路径。消息中文件路径、行号与目录走 workspace.openEditor，工作区图片直接显示并可放大。macOS 独立窗口通过私有输入管道取得定位地址，原工作台页面需保持运行。 | 通过 Chrome 搜索、拖拽、文件定位、图片和多实例交互，macOS 窗口启动、全仓竞态和 vet。六平台包与截图在 AplaResearch/dist/editor-preview/。 |
+| 2026-12-30 10:15 | AplaResearch/plugins/acp/ | 1.21.0 支持 HTTP(S) Markdown 链接、正文网址及当前回复内的标题跳转。桌面页面调用 workspace.openURL，独立窗口走 workdocument.OpenURL，本地文件继续使用 workspace.openDocument。 | 接入 SDK 后侧栏和独立窗口页面 Chrome 交互、ACP 竞态测试、SDK 授权与拒绝用例、六平台 ZIP 校验通过。测试使用模拟确认和浏览器启动，未访问外部网页。预览包在 AplaResearch/dist/links-git-preview/acp.zip。 |
+| 2026-12-30 09:58 | AplaResearch/plugins/acp/ | ACP 1.20.0 在 Windows 上支持撤销新快照的新增、修改、删除。按句柄检查目录、文件身份、权限、数据流与内容，拒绝冲突和仅大小写变化的重命名。预览包 AplaResearch/dist/windows-undo-preview/acp.zip。 | macOS ACP 竞态、Chrome、vet、插件边界及六平台 ZIP 校验通过。Windows amd64、arm64 插件和测试程序交叉编译及 vet 通过，未在 Windows 运行。未安装或发布。 |
+| 2026-12-30 00:34 | AplaResearch/plugins/acp/ | 1.19.0 可见空闲页每 5 秒探测连接，断开后尝试恢复原会话，保留草稿、不重发。回复中可按文件或批量审阅，结束时为指纹相同的版本保留确认标识。通过公开 registerTab 向 Files 1.8.0 发送所选只读差异，操作仍由 ACP 负责。独立窗口、Files 不可用或超限时在对话内查看。 | 跨轮次结束确认与双窗口审阅竞态测试连续 10 轮通过。Windows 内核只接受，macOS 和 Linux 内核允许安全撤销。预览包在 AplaResearch/dist/review-preview/。 |
+| 2026-12-29 20:32 | AplaResearch/plugins/acp/ | 1.18.0 模型名称下拉整合 Agent、模式、模型、推理强度和免审批。变更摘要点击打开对话快照审阅，保留逐项和批量操作，与工作区 Git 状态分开。 | Chrome 交互、独立窗口、全仓竞态、vet 和六平台包校验通过。预览包在 AplaResearch/dist/changes-preview/acp.zip。 |
 | 2026-12-29 17:32 | AplaResearch/plugins/acp/ | 1.17.0 仅预设 OpenCode，首次连接从 GitHub 下载 v2.7.0 到内核插件数据目录并校验 SHA-256，执行 `opencode acp`。多窗口共用安装，保留自定义配置。 | macOS arm64 真实下载及 ACP 握手、Chrome、独立窗口、竞态、vet、插件边界和嵌入测试通过。六平台包 `AplaResearch/dist/opencode-preview/acp.zip` 已校验，未安装到用户环境。 |
 | 2026-12-29 10:30 | AplaResearch/plugins/acp/ | 独立 Go 模块，拆分插件包执行测试与宿主安装联测，插件源码和测试不依赖宿主 internal。 | 仓库外测试、Chrome、独立窗口、安装联测、竞态和六平台包校验通过。 |
 | 2026-12-29 01:11 | AplaResearch/plugins/acp/ | 1.16.1 检查 Agent 可执行路径，说明文件树拖拽为可选功能，保留 @ 和粘贴。 | 实际打包后 Chrome、独立窗口和全仓竞态测试通过，未使用用户的 Agent 账户。 |

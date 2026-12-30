@@ -149,6 +149,7 @@ func (p *pluginPage) start(d *Desktop) {
 	if sources := w.uiSources.Load(); sources != nil && (*sources)[owner] != nil {
 		version = (*sources)[owner].Version
 	}
+	var editorURL string // Published before the first binding store.
 	binding := new(atomic.Pointer[pageBinding])
 	p.binding = binding
 	stale := errors.New(d.tr("页面所属的工作区或插件已失效", "Workspace or plugin no longer available"))
@@ -201,6 +202,18 @@ func (p *pluginPage) start(d *Desktop) {
 				return nil, err
 			}
 		}
+		if method == "workspace.editorBridge" {
+			if w.endpoint != "本机" || editorURL == "" || !documentSource(ctx, w, owner) || binding.Load() != b || mount.Err() != nil {
+				return nil, stale
+			}
+			return json.Marshal(editorURL)
+		}
+		if method == "workspace.openEditor" {
+			return d.openEditor(ctx, w, owner, params, func() bool { return binding.Load() == b && mount.Err() == nil && w.currentUISource(b.bound, owner) })
+		}
+		if method == "workspace.openURL" {
+			return openPageURL(ctx, w, owner, params, func() bool { return binding.Load() == b && mount.Err() == nil && w.currentUISource(b.bound, owner) })
+		}
 		if method == "workspace.openDocument" {
 			return openDocument(ctx, w, owner, params)
 		}
@@ -243,6 +256,7 @@ func (p *pluginPage) start(d *Desktop) {
 		p.server, p.err = vuepage.Open(reg.Source, reg.Methods, call)
 	}
 	if p.server != nil {
+		editorURL = p.server.EditorURL()
 		p.server.SetDragRegion(dragRegion(p.registration.Region))
 		bound := w.bind(w.ctx)
 		if e := d.connectionFor(w.client); e != nil && e.snapshot != nil && e.snapshot.PageLeases && w.currentUISource(bound, owner) {

@@ -1,0 +1,50 @@
+{
+  "name": "gitforge",
+  "version": "1.0.4",
+  "description": "GitForge renderer for AplaResearch",
+  "author": "GitForge <justinh_12@protonmail.com>",
+  "license": "MIT",
+  "productName": "gitforge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JH12Ops/GitForge.git"
+  },
+  "main": "index.html",
+  "engines": {
+    "node": ">=20"
+  },
+  "resolutions": {
+    "vite": "^7.3.6"
+  },
+  "scripts": {
+    "build": "vite build",
+    "test": "vitest run",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.json --composite false"
+  },
+  "devDependencies": {
+    "@faker-js/faker": "^10.6.0",
+    "@lucide/vue": "^1.58.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@tanstack/vue-virtual": "^3.13.47",
+    "@types/node": "^26.6.5",
+    "@vitejs/plugin-vue": "^6.0.10",
+    "clsx": "^2.1.1",
+    "date-fns": "^4.4.0",
+    "highlight.js": "^11.12.0",
+    "motion-v": "^2.8.0",
+    "pinia": "^3.0.4",
+    "reka-ui": "^2.11.0",
+    "splitpanes": "^4.1.2",
+    "tailwind-merge": "^3.7.0",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^6.0.3",
+    "vite": "^7.3.7",
+    "vitest": "^4.1.9",
+    "vue": "^3.5.44",
+    "vue-tsc": "^3.3.13"
+  },
+  "dependencies": {
+    "file-icons-js": "^1.1.0"
+  },
+  "private": true
+}

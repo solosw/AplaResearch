@@ -106,6 +106,10 @@ func execute(root *os.Root, method string, p params) (any, error) {
 	result, err := operate(root, method, p)
 	switch {
 	case err == nil:
+		switch method {
+		case "files.create", "files.write", "files.copy", "files.paste", "files.rename", "files.delete":
+			invalidateGit()
+		}
 		return result, nil
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, errors.New("文件或目录不存在，请刷新后重试")
@@ -126,7 +130,10 @@ func operate(root *os.Root, method string, p params) (any, error) {
 		return search(root, p.Query)
 	}
 	if method == "files.list" && p.Path == "" {
-		return list(root)
+		if p.Refresh {
+			invalidateGit()
+		}
+		return list(root, root, "")
 	}
 	dir, name, err := parentDir(root, p.Path, nil)
 	if err != nil {
@@ -141,7 +148,7 @@ func operate(root *os.Root, method string, p params) (any, error) {
 			return nil, err
 		}
 		defer child.Close()
-		return list(child)
+		return list(root, child, p.Path)
 	case "files.create":
 		if p.Dir == nil {
 			return nil, errors.New("请指定创建文件还是目录")
@@ -286,7 +293,7 @@ type entry struct {
 	Dir  bool   `json:"dir"`
 }
 
-func list(dir *os.Root) (any, error) {
+func list(root, dir *os.Root, path string) (any, error) {
 	f, err := dir.Open(".")
 	if err != nil {
 		return nil, err
@@ -334,5 +341,19 @@ func list(dir *os.Root) (any, error) {
 		}
 		return cmp.Compare(a.Name, b.Name)
 	})
-	return map[string]any{"entries": entries}, nil
+	result := map[string]any{"entries": entries}
+	if path == "" {
+		result["changes"] = true
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name
+	}
+	if marks := gitDecorations(root, path, names); len(marks) > 0 {
+		// Optional metadata must not prevent listing a large directory.
+		if data, _ := json.Marshal(marks); size+len(data)+512 < maxMessage {
+			result["decorations"] = marks
+		}
+	}
+	return result, nil
 }

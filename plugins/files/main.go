@@ -16,7 +16,7 @@ import (
 
 const maxMessage = 1 << 20
 
-var methods = []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search"}
+var methods = []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search", "files.changes", "files.openChanges", "files.register"}
 
 type params struct {
 	Path, To, Revision, Query string
@@ -24,6 +24,7 @@ type params struct {
 	Text                      *string
 	Destination               *string
 	Dir, Cut                  *bool
+	Refresh                   bool
 }
 
 // encoding/json replaces unpaired UTF-16 surrogates with U+FFFD. Reject
@@ -58,7 +59,7 @@ func validJSONText(line []byte) bool {
 	}
 }
 
-func handle(workspace string, line []byte) []byte {
+func handle(workspace string, line []byte, in *bufio.Scanner, out io.Writer) []byte {
 	var req struct {
 		Version string `json:"jsonrpc"`
 		ID      json.RawMessage
@@ -107,7 +108,15 @@ func handle(workspace string, line []byte) []byte {
 			return fail(-32000, "无法打开工作目录，请检查路径和权限。")
 		}
 		defer root.Close()
-		result, err := execute(root, req.Method, p)
+		var result any
+		switch req.Method {
+		case "files.openChanges", "files.register":
+			result, err = openChanges(in, out, req.Method, req.Params)
+		case "files.changes":
+			result, err = gitChanges(root, p.Path)
+		default:
+			result, err = execute(root, req.Method, p)
+		}
 		if err != nil {
 			return fail(-32000, err.Error())
 		}
@@ -128,7 +137,7 @@ func serve(in io.Reader, out io.Writer) error {
 	// Incoming text may expand sixfold during JSON escaping in the host.
 	scanner.Buffer(nil, 4<<20)
 	for scanner.Scan() {
-		if reply := handle(workspace, scanner.Bytes()); reply != nil {
+		if reply := handle(workspace, scanner.Bytes(), scanner, out); reply != nil {
 			if _, err := out.Write(append(reply, '\n')); err != nil {
 				return err
 			}

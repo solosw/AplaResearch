@@ -23,6 +23,8 @@ func markRemote(name string) error {
 	return os.WriteFile(name+":Zone.Identifier", []byte("[ZoneTransfer]\r\nZoneId=3\r\n"), 0600)
 }
 
+func launchURL(address string) error { return launch(address) }
+
 func launch(name string) error {
 	verb, _ := windows.UTF16PtrFromString("open")
 	file, err := windows.UTF16PtrFromString(name)

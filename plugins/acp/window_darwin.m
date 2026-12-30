@@ -115,6 +115,12 @@ void acpRunWindow(const char *address) {
         config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
         config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
         config.allowsAirPlayForMediaPlayback = NO;
+        // Cancel WebKit's menu after the page's own context menu handlers run.
+        WKUserScript *noMenu = [[WKUserScript alloc]
+            initWithSource:@"window.addEventListener('contextmenu', event => event.preventDefault())"
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO];
+        [config.userContentController addUserScript:noMenu];
+        [noMenu release];
         WKWebView *web = [[WKWebView alloc] initWithFrame:window.contentView.bounds configuration:config];
         [config release];
         web.navigationDelegate = delegate;

@@ -8,12 +8,16 @@ import (
 	"errors"
 	"html"
 	"image"
+	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"gioui.org/op/clip"
 	"github.com/solosw/AplaResearch/sdk/vuepage"
+	"github.com/solosw/AplaResearch/sdk/workdocument"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
@@ -32,47 +36,86 @@ func markdownFile(name string) bool {
 	return false
 }
 
-// Keep Goldmark's default raw HTML suppression. Render only the visible
-// children of links and images, never their destinations or titles.
-type inertMarkdownLinks struct{}
-
-func (inertMarkdownLinks) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
-	reg.Register(ast.KindLink, renderMarkdownLabel)
-	reg.Register(ast.KindImage, renderMarkdownLabel)
-	reg.Register(ast.KindAutoLink, renderMarkdownLabel)
+type markdownTarget struct {
+	web, file, anchor string
 }
 
-func renderMarkdownLabel(w util.BufWriter, src []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+func resolveMarkdownLink(document, raw string) (markdownTarget, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || raw == "" || strings.Contains(raw, "\\") || u.User != nil || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return markdownTarget{}, false
+	}
+	if (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
+		return markdownTarget{web: u.String()}, true
+	}
+	if u.Scheme != "" || u.Host != "" || u.RawQuery != "" || u.ForceQuery || strings.HasPrefix(raw, "//") ||
+		path.IsAbs(u.Path) || strings.ContainsAny(u.Path, "\\:") || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
+		return markdownTarget{}, false
+	}
+	name := document
+	if u.Path != "" {
+		name = path.Join(path.Dir(document), u.Path)
+	}
+	return markdownTarget{file: name, anchor: u.Fragment}, treePath(name)
+}
+
+// Keep destinations in the immutable preview. A click can only select a link
+// present in this draft. No URL is ever assigned to a WebView href or src.
+type markdownLinks struct {
+	document string
+	targets  []markdownTarget
+}
+
+func (m *markdownLinks) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+	reg.Register(ast.KindLink, m.renderLink)
+	reg.Register(ast.KindImage, m.renderLink)
+	reg.Register(ast.KindAutoLink, m.renderLink)
+}
+
+func (m *markdownLinks) renderLink(w util.BufWriter, src []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
 	if !entering {
 		_, err := w.WriteString("</span>")
 		return ast.WalkContinue, err
 	}
-	text := "<span class='link'>"
+	var raw, label string
 	switch n := node.(type) {
 	case *ast.Image:
-		text = "<span class='image'>▧ "
+		_, err := w.WriteString("<span class='image'>▧ ")
+		return ast.WalkContinue, err
+	case *ast.Link:
+		raw = string(util.ResolveEntityNames(util.ResolveNumericReferences(util.UnescapePunctuations(n.Destination))))
 	case *ast.AutoLink:
-		text += html.EscapeString(string(n.Label(src)))
+		label = html.EscapeString(string(n.Label(src)))
+		if n.AutoLinkType == ast.AutoLinkURL {
+			raw = string(n.URL(src))
+		}
 	}
-	_, err := w.WriteString(text)
+	attrs := ""
+	if target, ok := resolveMarkdownLink(m.document, raw); ok {
+		attrs = " title='" + html.EscapeString(raw) + "'"
+		if target.file == m.document {
+			attrs += " data-anchor='" + html.EscapeString(target.anchor) + "'"
+		} else {
+			m.targets = append(m.targets, target)
+			attrs += " data-jump='" + strconv.Itoa(len(m.targets)) + "'"
+		}
+	}
+	_, err := w.WriteString("<span" + attrs + ">" + label)
 	return ast.WalkContinue, err
 }
 
-var markdownRenderer = goldmark.New(
-	goldmark.WithExtensions(extension.GFM),
-	goldmark.WithRendererOptions(renderer.WithNodeRenderers(util.Prioritized(inertMarkdownLinks{}, 100))),
-)
-
-func markdownHTML(source string) (json.RawMessage, error) {
+func (m *markdownLinks) markdownHTML(source, anchor string) (json.RawMessage, error) {
 	var markup, data bytes.Buffer
-	if err := markdownRenderer.Convert([]byte(source), &markup); err != nil {
+	r := goldmark.New(goldmark.WithExtensions(extension.GFM),
+		goldmark.WithRendererOptions(renderer.WithNodeRenderers(util.Prioritized(m, 100))))
+	if err := r.Convert([]byte(source), &markup); err != nil {
 		return nil, err
 	}
 	// The response is JSON data, never part of the JavaScript module. Avoid
 	// inflating every tag by escaping its angle brackets in the 1 MiB bridge.
 	enc := json.NewEncoder(&data)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(markup.String()); err != nil {
+	if err := enc.Encode(map[string]string{"html": markup.String(), "anchor": anchor}); err != nil {
 		return nil, err
 	}
 	if data.Len() > 1<<20 {
@@ -103,25 +146,85 @@ func (p *codePage) markdownButton(doc *codeDocument) W {
 
 // The editor owns at most one web view, even with multiple Markdown tabs.
 func (p *codePage) closePreview() {
+	p.markdownJump = nil
 	if p.page != nil && (p.page.server != nil || p.page.err != nil) {
 		p.page.close()
+	}
+}
+
+func (p *codePage) startMarkdown(doc *codeDocument) {
+	d, page := p.d, p.page
+	w, owner := page.session, page.owner
+	bound := w.bind(context.Background())
+	links := markdownLinks{document: doc.name}
+	text, anchor := doc.ed.Text(), doc.previewAnchor
+	doc.previewAnchor = ""
+	render := sync.OnceValues(func() (json.RawMessage, error) { return links.markdownHTML(text, anchor) })
+	jumps := make(chan func(), 1)
+	p.markdownJump = jumps
+	// Called only on the layout goroutine, including after asynchronous reads.
+	current := func() bool {
+		e := d.uiEntry(d.tool)
+		return p.markdownJump == jumps && page.server != nil && p.active == doc && doc.preview && doc.name == links.document &&
+			e != nil && e.page == page && d.pageVisible(e) && !page.closing && p.discard == nil &&
+			page.session == w && page.owner == owner && w.ctx.Err() == nil && w.currentUISource(bound, owner)
+	}
+	page.server, page.err = vuepage.Open(markdownModule, []string{"markdown.preview", "markdown.open"},
+		func(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
+			markup, err := render()
+			if method == "markdown.preview" || err != nil {
+				return markup, err
+			}
+			var req struct{ Index int }
+			if json.Unmarshal(raw, &req) != nil || req.Index < 1 || req.Index > len(links.targets) {
+				return nil, errors.New("无效的 Markdown 链接")
+			}
+			client, ctx, release := d.pageCall(ctx, w)
+			defer release()
+			if client != w.client || !w.currentUISource(bound, owner) || !documentSource(ctx, w, owner) {
+				return nil, context.Canceled
+			}
+			target := links.targets[req.Index-1]
+			if target.web != "" {
+				if err := workdocument.OpenURL(ctx, owner, target.web, func() bool {
+					return w.currentUISource(bound, owner) && documentSource(ctx, w, owner)
+				}); err != nil {
+					return nil, err
+				}
+			} else {
+				select {
+				case jumps <- func() {
+					if !current() {
+						return
+					}
+					p.openFileAt(target.file, 0, 0, func(next *codeDocument) bool {
+						if !current() {
+							return false
+						}
+						if markdownFile(next.name) {
+							next.preview, next.previewAnchor = true, target.anchor
+						}
+						return true
+					})
+				}:
+					d.invalidate()
+				default:
+					return nil, errors.New("正在打开文件，请稍后重试")
+				}
+			}
+			return json.RawMessage("true"), nil
+		})
+	if page.server != nil {
+		page.server.SetTheme(d.vue.theme)
 	}
 }
 
 func (p *codePage) drawMarkdown(g C, doc *codeDocument) D {
 	page := p.page
 	if page.server == nil && page.err == nil {
-		// Read Gio state here. The HTTP handler can run on any goroutine
-		// and must never consult the active tab or call the editor provider.
 		// A final input event can share a frame with the Preview click.
 		doc.updateEditor(g)
-		text := doc.ed.Text()
-		render := sync.OnceValues(func() (json.RawMessage, error) { return markdownHTML(text) })
-		page.server, page.err = vuepage.Open(markdownModule, []string{"markdown.preview"},
-			func(context.Context, string, json.RawMessage) (json.RawMessage, error) { return render() })
-		if page.server != nil {
-			page.server.SetTheme(p.d.vue.theme)
-		}
+		p.startMarkdown(doc)
 	}
 	// Only the editor rectangle may be covered by the native web view.
 	defer clip.Rect(image.Rectangle{Max: g.Constraints.Max}).Push(g.Ops).Pop()

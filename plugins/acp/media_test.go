@@ -26,7 +26,7 @@ func TestMediaRoundTrip(t *testing.T) {
 	pic := sampleMediaPNG(t)
 	s := &session{profile: profile{Name: "Demo"}, actions: make(chan agentAction, 1), changed: make(chan struct{}), cancel: func() {}}
 	c := &chat{workspace: work, running: s}
-	got, err := c.call(t.Context(), "chat.send", params{Agent: s.profile, Text: "test", References: []string{"doc.md"}, Images: []imageAttachment{pic}})
+	got, err := c.call(t.Context(), "chat.send", params{Agent: s.profile, Text: "test", References: []string{"doc.md", "src/"}, Images: []imageAttachment{pic}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestMediaRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	msgs := history.(map[string]any)["messages"].([]event)
-	if len(msgs) != 6 || len(msgs[0].Images) != 1 || msgs[0].Images[0] != images[0] || len(msgs[0].References) != 1 || msgs[0].References[0] != "doc.md" || msgs[1].Text != "before" || msgs[2].Media.ID != agentImage || msgs[3].Text != "after" || msgs[4].Media.URI != "file:///work/demo%20file.txt" {
+	if len(msgs) != 6 || len(msgs[0].Images) != 1 || msgs[0].Images[0] != images[0] || len(msgs[0].References) != 2 || msgs[0].References[0] != "doc.md" || msgs[0].References[1] != "src/" || msgs[1].Text != "before" || msgs[2].Media.ID != agentImage || msgs[3].Text != "after" || msgs[4].Media.URI != "file:///work/demo%20file.txt" {
 		t.Fatal(msgs)
 	}
 	for _, value := range []any{reply, s.events, history} {

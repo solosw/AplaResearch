@@ -126,6 +126,33 @@ func TestPrivateRoutes(t *testing.T) {
 	check(t, request(t, "GET", q.URL(), ""), 200)
 }
 
+func TestEditorBridgeScope(t *testing.T) {
+	for _, methods := range [][]string{{"workspace.openEditor"}, {"workspace.editorBridge"}, {"workspace.editorBridge", "workspace.openEditor", "other"}} {
+		p, err := Open(component, methods, echo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		addr := p.EditorURL()
+		if len(methods) == 1 {
+			if addr != "" {
+				t.Fatal("editor route requires both methods")
+			}
+			continue
+		}
+		if addr == "" || strings.HasPrefix(addr, p.URL()) {
+			t.Fatal("expected independent capability")
+		}
+		body := `{"method":"workspace.openEditor","params":{"path":"demo"}}`
+		check(t, request(t, "POST", addr, body), 200)
+		check(t, request(t, "GET", addr, ""), 403)
+		check(t, request(t, "POST", addr+"/call", body), 404)
+		for _, other := range []string{"other", "workspace.editorBridge"} {
+			check(t, request(t, "POST", addr, strings.Replace(body, "workspace.openEditor", other, 1)), 403)
+		}
+	}
+}
+
 func TestBridge(t *testing.T) {
 	methods := []string{"echo", "timeout", "invalid", "failure", "large"}
 	p, err := Open(component, methods, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {

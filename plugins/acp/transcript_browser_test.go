@@ -28,8 +28,8 @@ async function until(fn,msg) {
 }
 async function run() {
   await until(()=>host?.workspace,'mount')
-  const calls = [], backend = host.call, openDocument = host.openDocument
-  host.openDocument = path => { calls.push(['openDocument',path]); return openDocument(path) }
+  const calls = [], backend = host.call, openEditor = host.openEditor
+  host.openEditor = target => { calls.push(['openEditor',target]); return openEditor(target) }
   host.call = (name,p) => { calls.push([name,p]); return backend(name,p) }
   host.thread = 'sample'; host.follow=false
   host.messages = [
@@ -45,7 +45,7 @@ async function run() {
   const body='参考 '+q+'src/hello world.ts:9:2'+q+' 或 [文档](doc/read%20me.md#L1-L9)，以及 README.md。\n\n![预览](img/demo.png)\n\n![外部](https://example.invalid/bad.png) [x](https://example.invalid)\n\n'
   host.receive({kind:'text',text:body+details})
   await until(()=>el('.fold-user')&&all('article img').length===3&&all('article img').every(i=>i.naturalWidth===5),'missing media or fold '+document.querySelector('.feed').innerText)
-  check(calls.filter(c=>c[0]==='path').length===1 && calls.some(c=>c[1]?.value==='img/demo.png') && !calls.some(c=>c[0]==='openDocument'),'unexpected requests')
+  check(calls.filter(c=>c[0]==='path').length===1 && calls.some(c=>c[1]?.value==='img/demo.png') && !calls.some(c=>c[0]==='openEditor'),'unexpected requests')
   check(!el('article script,article a') && el('.resource-text pre').textContent==='<script>none</script>','unsafe content')
   check(el('.user .clipped') && el('.step-group') && all('article.tool').filter(node=>node.offsetHeight).length===1 && el('.failed').offsetHeight,'wrong collapse')
   el('.fold-user').click(); el('.step-group').click(); el('.md-details summary').click()
@@ -53,13 +53,38 @@ async function run() {
   check(!el('.clipped') && el('article.tool').offsetHeight && el('.md-details strong').textContent==='核对','disclosures')
   const paths = all('article .path-link')
   for(const node of paths) node.click()
-  const opened = calls.filter(c=>c[0]==='openDocument').map(c=>c[1])
-  check(opened.join('|')==='main.go|doc/read me.txt|src/run.go|file:///work/a%20b.md|src/hello world.ts|doc/read me.md|README.md|img/demo.png','paths '+opened.join('|'))
+  const opened = calls.filter(c=>c[0]==='openEditor').map(c=>c[1])
+  check(JSON.stringify(opened)===JSON.stringify([{path:'main.go'},{path:'doc/read me.txt'},{path:'src/run.go',line:37,column:4},
+    {path:'file:///work/a%20b.md'},{path:'src/hello world.ts',line:9,column:2},{path:'doc/read me.md',line:1},{path:'README.md'}]),'paths '+JSON.stringify(opened))
   el('.sent-attachments img').click(); await host.$nextTick()
   check(el('.gallery[open] img').alt==='图片','gallery')
   el('.gallery').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'})); await host.$nextTick()
   check(el('.gallery img').alt==='输出','image navigation')
   el('.gallery img').click(); await until(()=>!el('.gallery'),'gallery close')
+  host.messages=[{kind:'user',text:'@notes/ 访问 @src',references:['folder with spaces/']},{kind:'text',text:[
+    'src/components ./目录/ [数据](my%20data/) '+q+'/work/folder with spaces'+q+' '+q+'C:\\work\\src\\views'+q,
+    '无效 https://example.invalid/pic.png //other.invalid/path.jpg ftp://example.invalid/(pic)/asset.png www.example.invalid/assets.jpg and/or 1/2 普通内容',
+    '[链接](file://server/tmp/other.png) [隐私](../outside.png) [脚本](javascript%3Aalert) '+q+'a / b'+q,
+    '[**图**](assets/pic%201.PNG) img/plain.jpg '+q+'shots/code pic.webp'+q+' ![预览](file:///work/1.gif)',
+    '[远程](https://example.invalid/path.png) ![远程图片](https://example.invalid/path.gif) '+q+'https://example.invalid/file.jpg'+q,
+  ].join('\n\n')}]
+  await host.$nextTick()
+  const folders = all('article .path-link')
+  check(folders.map(n=>n.textContent).join('|')==='@notes/|@src|@folder with spaces/|src/components|./目录/|数据|/work/folder with spaces|C:\\work\\src\\views','folders '+folders.map(n=>n.textContent).join('|'))
+  check(el('.sent-attachments .path-link.directory'),'directory reference')
+  for(const button of folders) button.click()
+  const targets = calls.filter(c=>c[0]==='openEditor').slice(opened.length).map(c=>c[1].path)
+  check(targets.join('|')==='notes/|src|folder with spaces/|src/components|./目录/|my data/|/work/folder with spaces|C:\\work\\src\\views','targets '+targets.join('|'))
+  await until(()=>all('article img').length===4 && all('article img').every(img=>img.naturalWidth===5),'missing inline images')
+  const previews = calls.filter(c=>c[0]==='path').map(c=>c[1].value).sort()
+  check(previews.join('|')==='assets/pic 1.PNG|file:///work/1.gif|img/demo.png|img/plain.jpg|shots/code pic.webp','unexpected preview '+previews.join('|'))
+  check(all('article img').every(i=>i.src.startsWith('data:image/png;base64,')),'external image source')
+  for (const trigger of [el('.picture-caption strong'),el('article img')]) {
+    trigger.click(); await host.$nextTick()
+    check(el('.gallery[open] img')?.src===el('article img').src,'image zoom')
+    el('.gallery img').click(); await until(()=>!el('.gallery'),'close zoom')
+  }
+  check(calls.filter(c=>c[0]==='openEditor').length===opened.length+folders.length,'image opened editor')
   const feed=el('.feed')
   check(feed.scrollWidth<=feed.clientWidth+1,'horizontal overflow')
   host.messages.at(-1).text=''; await host.$nextTick()

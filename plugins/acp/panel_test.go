@@ -13,6 +13,30 @@ import (
 	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
+func TestPreviewFallback(t *testing.T) {
+	root, _ := extensionFixture(t)
+	t.Setenv("APLA_WORKSPACE", root)
+	turn := reviewTurn(t, root, params{}, func() { reviewWrite(t, root, "note.txt", "test") })
+	turn.Kind, turn.Action, turn.Window = "conversation", "preview", "acp-workbench-chat-right"
+	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "chat.changes", "params": turn})
+	var out bytes.Buffer
+	if err := serve(strings.NewReader(string(req)+"\n"+`{"jsonrpc":"2.0","id":"preview-change","error":{"code":-32000,"message":"unavailable"}}`), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var reply struct {
+		Result struct {
+			Detail struct {
+				Diff   string
+				Opened bool
+			}
+		}
+	}
+	if len(lines) != 2 || strings.Contains(lines[0], turn.Thread) || strings.Contains(lines[0], "token") || json.Unmarshal([]byte(lines[1]), &reply) != nil || reply.Result.Detail.Opened || !strings.Contains(reply.Result.Detail.Diff, "+test") {
+		t.Fatal("preview did not fall back to the local diff")
+	}
+}
+
 func TestPanelRegistration(t *testing.T) {
 	t.Chdir(t.TempDir())
 	workspace := t.TempDir()
@@ -113,7 +137,7 @@ func TestPanelBrowser(t *testing.T) {
 	const exercise = `
 const observer = new MutationObserver(() => {
  const menu = document.querySelector('select')
- if (!menu || !document.querySelector('.selector').textContent.includes('Demo')) return
+ if (!menu || !document.querySelector('.model').title.includes('Demo')) return
  observer.disconnect()
  const input = document.querySelector('.composer textarea')
  input.value = 'draft'
@@ -145,18 +169,23 @@ observer.observe(document.body,{childList:true,subtree:true,characterData:true})
 			page, err := vuepage.Open(source("acp-workbench-chat-right", "right")+exercise, append(methods, "test.check"), func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 				switch m {
 				case "chat.info":
-					return json.RawMessage(`{"workspace":"/demo","agents":[{"name":"Demo"}]}`), nil
+					return json.RawMessage(`{"workspace":"/demo","agents":[{"name":"Demo"}],"native":true}`), nil
+				case "workspace.editorBridge":
+					return json.RawMessage(`"test-route"`), nil
 				case "chat.open":
 					var p params
 					if err := json.Unmarshal(raw, &p); err != nil {
 						return nil, err
 					}
 					if p.Region == "" {
+						if p.EditorBridge != "test-route" {
+							t.Error("missing window editor route")
+						}
 						want := vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#131415", "editor.foreground": "#abcdef"}).WithFont(vuepage.Font{Family: "Go Mono", Size: 22, Style: "bold-italic"})
 						if got := windowTheme(bytes.NewReader(p.Theme)); got != want {
 							t.Errorf("window theme: %s", p.Theme)
 						}
-					} else if p.Theme != nil {
+					} else if p.Theme != nil || p.EditorBridge != "" {
 						t.Error("embedded page sent a theme snapshot")
 					}
 					calls <- "open:" + p.Region

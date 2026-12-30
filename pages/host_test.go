@@ -250,6 +250,7 @@ func TestTabRegistrationScope(t *testing.T) {
 		{ID: "caller", Protocol: "jsonrpc", Enabled: true, Version: "1"},
 		{ID: "target", Protocol: "jsonrpc", Enabled: true, Version: "1"},
 		{ID: "other", Protocol: "jsonrpc", Enabled: true},
+		{ID: "writer", Name: "Writer", Protocol: "jsonrpc", Enabled: true, Editor: true, Version: "1"},
 	}, Sidebars: []link.Sidebar{
 		{Plugin: "target", Buttons: []link.SidebarButton{{ID: "target", Title: "Target", Region: "tab"}}},
 		{Plugin: "other", Buttons: []link.SidebarButton{{ID: "other", Title: "Other"}, {ID: "nonmatching", Title: "Not public", Region: "tab"}}},
@@ -266,11 +267,26 @@ func TestTabRegistrationScope(t *testing.T) {
 			t.Fatalf("authorized %+v", c)
 		}
 	}
-	bad := call
+	editor := call
+	editor.tab = &tabRequest{Plugin: "writer", ID: "writer", Params: json.RawMessage("{}")}
+	if _, err := d.dispatchHost(editor); err != nil {
+		t.Fatal(err)
+	}
+	bad := editor
+	bad.pluginID = "writer"
+	deny(bad)
+	bad = editor
+	bad.ctx = context.WithValue(editor.ctx, tabCallerKey{}, "target")
+	deny(bad)
+	bad = call
 	bad.pluginID = "target"
 	deny(bad)
 	bad = call
 	bad.tab = &tabRequest{Plugin: "other", ID: "other"}
+	deny(bad)
+	if err := d.registerUI(w, "other", UITab, UIItem{ID: "other", Title: "Other"}, &pageRegistration{ID: "other", Title: "Other", Kind: "editor", Region: UITab}); err != nil {
+		t.Fatal(err)
+	}
 	deny(bad)
 	bad = call
 	bad.ctx = link.WithWorkspace(call.ctx, "other")

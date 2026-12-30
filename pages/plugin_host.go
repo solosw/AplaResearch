@@ -74,7 +74,7 @@ func decodeUIRequest(method string, params json.RawMessage) (*uiRequest, error) 
 		if page.SSHMethod != "" && (page.Region != UITab || !slices.Contains(page.Methods, page.SSHMethod)) {
 			return nil, invalid
 		}
-		if page.Data != nil && (page.Region != UITab || page.Kind == "editor" || len(page.Data) > 16<<10 || page.Data[0] != '{') {
+		if page.Data != nil && (page.Region != UITab || page.Kind == "editor" || len(page.Data) > 128<<10 || page.Data[0] != '{') {
 			return nil, invalid
 		}
 		if page.Kind == "editor" {

@@ -46,7 +46,7 @@ async function attachmentImage(file, budget) {
 const AttachmentPicker = {
   inject: ['composerHost'],
   template: `<button type="button" @click.stop="composerHost.insertReference()" :disabled="composerHost.attachmentRefs.length>=6">
-    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8 M8 17h6"/></svg>引用文件<span>@</span>
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8 M8 17h6"/></svg>引用文件或文件夹<span>@</span>
   </button>
   <button type="button" @click.stop="composerHost.chooseImages()" :disabled="composerHost.attaching || composerHost.attachmentImages.length>=4">
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3z M3 17l5-5 4 4 4-6 5 6 M9 8a1 1 0 1 0 0 .01"/></svg>添加图片<span>PNG / JPEG</span>
@@ -57,15 +57,16 @@ const AttachmentChips = {
   computed: { host() { return this.composerHost } },
   template: `<input type="file" class="attachment-input" hidden multiple accept="image/png,image/jpeg" @change="host.addImages($event.target.files); $event.target.value=''"/>
   <div class="attachment-chips" v-if="host.hasAttachments || host.attaching">
-    <button type="button" v-for="(path,i) in host.attachmentRefs" :key="path" :title="'移除引用 '+path" :disabled="host.pending" @click="host.attachmentRefs.splice(i,1)"><span>@{{ path }}</span>×</button>
+    <button type="button" v-for="(path,i) in host.attachmentRefs" :key="path" :title="'移除引用 '+path+(path.endsWith('/') ? ' · 仅发送路径' : '')" :disabled="host.pending" @click="host.attachmentRefs.splice(i,1)"><span>@{{ path }}</span>×</button>
     <button type="button" v-for="(pic,i) in host.attachmentImages" :key="i" :title="'移除图片 '+(i+1)" :disabled="host.pending || host.attaching" @click="host.attachmentImages.splice(i,1)"><img :src="'data:'+pic.mimeType+';base64,'+pic.data" alt="图片预览"/>×</button>
     <small v-if="host.attaching" role="status">正在处理图片…</small>
   </div>
-  <div v-if="host.attachmentQuery && !host.menu" class="attachment-list menu card" role="listbox" aria-label="引用工作区文件" @mousedown.prevent @click.stop>
-    <small v-if="host.attachmentQuery.loading">正在查找文件…</small>
-    <small v-else-if="!host.attachmentFiles.length">未找到可引用的文件</small>
-    <button type="button" role="option" v-for="(path,i) in host.attachmentFiles" :key="path" :title="path" :aria-selected="i===host.attachmentIndex" @click="host.pickReference(path)">
-      <b>{{ path.split('/').pop() }}</b><span>{{ path.slice(0,path.lastIndexOf('/')+1) }}</span></button>
+  <div v-if="host.attachmentQuery && !host.menu" class="attachment-list menu card" role="listbox" aria-label="引用工作区文件或文件夹" @mousedown.prevent @click.stop>
+    <small v-if="host.attachmentQuery.loading">正在查找文件和文件夹…</small>
+    <small v-else-if="!host.attachmentFiles.length">未找到可引用的文件或文件夹</small>
+    <button type="button" role="option" v-for="(path,i) in host.attachmentFiles" :key="path" :title="path.endsWith('/') ? path+' · 仅发送路径' : path" :aria-selected="i===host.attachmentIndex" @click="host.pickReference(path)">
+      <svg v-if="path.endsWith('/')" class="icon" viewBox="0 0 24 24" aria-label="文件夹"><path d="M3 5h7l2 2h9v12H3z"/></svg>
+      <b>{{ path.slice(path.lastIndexOf('/',path.length-2)+1) }}</b><span>{{ path.slice(0,path.lastIndexOf('/',path.length-2)+1) }}</span></button>
   </div>
   <div class="attachment-drop" role="status" v-if="host.attachmentDrag">{{ host.attachmentDrag }}</div>`,
 }
@@ -144,31 +145,32 @@ const attachments = {
       }
       if (!types.includes('Files')) return false
       if (phase === 'enter' || phase === 'over') {
-        this.attachmentDrag = source === 'browser' ? '松开以添加 PNG / JPEG 图片' : '松开以 @ 引用工作区文件'
+        this.attachmentDrag = source === 'browser' ? '松开以添加 PNG / JPEG 图片' : '松开以 @ 引用文件或文件夹'
         return true
       }
       this.attachmentDrag = ''
       if (phase !== 'drop') return false
       if (this.pending || this.reading || this.attaching) {
-        this.error = '请等待当前操作完成后再拖入文件'
+        this.error = '请等待当前操作完成后再拖入'
         return true
       }
       this.menu = false; this.closeReferences()
       if (source === 'browser') {
         const images = Array.from(files || []).filter(f => ['image/png','image/jpeg'].includes(f.type))
-        if (!images.length || images.length !== files.length) this.error = '浏览器拖入仅支持 PNG 或 JPEG 图片。请从工作区文件树拖入文本文件，不支持目录。'
+        if (!images.length || images.length !== files.length) this.error = '浏览器拖入仅支持 PNG 或 JPEG 图片。请从工作区文件树拖入文本文件或文件夹。'
         if (images.length) this.addImages(images, true)
       } else {
         const refs = new Set(this.attachmentRefs)
         const warnings = new Set()
-        if (!items?.length) warnings.add('未识别到工作区文件')
+        if (!items?.length) warnings.add('未识别到工作区文件或文件夹')
         for (const {kind,path,size,mime} of items || []) {
-          if (kind === 'directory') warnings.add('暂不支持引用目录，请拖入具体文件')
-          else if (kind !== 'file' || !path || /[\\:]/.test(path) || path.split('/').some(part => !part || part.startsWith('.'))) warnings.add('请拖入当前工作区内的非隐藏文件')
-          else if (mime?.startsWith('image/')) warnings.add('图片请使用「添加图片」或粘贴')
-          else if (size > 64 * 1024) warnings.add('只能引用 64 KiB 以内的文本文件')
-          else if (refs.size >= 6 && !refs.has(path)) warnings.add('每条消息最多引用 6 个文件')
-          else refs.add(path)
+          const directory = kind === 'directory'
+          const ref = directory ? path+'/' : path
+          if ((!directory && kind !== 'file') || !path || /[\\:]/.test(path) || path.split('/').some(part => !part || part.startsWith('.'))) warnings.add('请拖入当前工作区内的非隐藏文件或文件夹')
+          else if (!directory && mime?.startsWith('image/')) warnings.add('图片请使用「添加图片」或粘贴')
+          else if (!directory && size > 64 * 1024) warnings.add('只能引用 64 KiB 以内的文本文件')
+          else if (refs.size >= 6 && !refs.has(ref)) warnings.add('每条消息最多引用 6 个文件或文件夹')
+          else refs.add(ref)
         }
         this.attachmentRefs = [...refs]
         if (warnings.size) this.error = [...warnings].join('。')
@@ -225,7 +227,7 @@ const attachments = {
     pickReference(path) {
       const input = this.$refs.input, q = this.attachmentQuery
       if (!q || q.text !== input.value || !this.attachmentFiles.includes(path)) return
-      if (this.attachmentRefs.length >= 6) { this.error = '每条消息最多引用 6 个文件'; return }
+      if (this.attachmentRefs.length >= 6) { this.error = '每条消息最多引用 6 个文件或文件夹'; return }
       this.attachmentRefs.push(path); this.closeReferences()
       input.setRangeText('', q.start, q.end, 'end'); this.draft = input.value
       this.resize(); input.focus()

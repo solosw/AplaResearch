@@ -63,16 +63,23 @@ func TestDocumentVueRejectsUnconfirmedCopy(t *testing.T) {
 	defer d.Close()
 	root := t.TempDir()
 	d.attach("本机", desktopCore(t), &link.Snapshot{Workspace: root, OpenWorkspaces: []string{root}, Plugins: []link.Plugin{{ID: "demo", Version: "1.2.3", Protocol: "jsonrpc", Enabled: true}}})
-	p := &pluginPage{owner: "demo", session: d.active, registration: &pageRegistration{ID: "test", Source: "export default {template:'<div/>'}", Methods: []string{"workspace.openDocument"}}}
+	p := &pluginPage{owner: "demo", session: d.active, registration: &pageRegistration{ID: "test", Source: "export default {template:'<div/>'}", Methods: []string{"workspace.openDocument", "workspace.openURL", "workspace.openEditor"}}}
 	p.start(d)
 	if p.err != nil {
 		t.Fatal(p.err)
 	}
 	defer p.close()
 	for _, tt := range []struct{ body, want string }{
+		{`{"method":"workspace.openEditor","params":{"path":"../outside.txt"}}`, "当前工作区"},
+		{`{"method":"workspace.openEditor","params":{"path":"file:///outside.txt"}}`, "当前工作区"},
+		{`{"method":"workspace.openEditor","params":{"path":"src","provider":"other"}}`, "无效"},
+		{`{"method":"workspace.openEditor","params":{"path":"test.txt","column":4}}`, "无效"},
+		{`{"method":"workspace.openEditor","params":{"path":"test.txt"}}`, "启用"},
 		{`{"method":"workspace.openDocument","params":{"path":"../outside.txt"}}`, "当前工作区"},
 		{`{"method":"workspace.openDocument","params":{"path":"test.txt","endpoint":"本机"}}`, "无效的文档路径参数"},
 		{`{"method":"workspace.document","params":{"path":"plain.txt"}}`, "页面未注册此方法"},
+		{`{"method":"workspace.openURL","params":{"url":"file:///tmp/test"}}`, "HTTP 或 HTTPS"},
+		{`{"method":"workspace.openURL","params":{"url":"https://example.org","owner":"other"}}`, "无效的网页链接参数"},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, p.server.URL()+"call", strings.NewReader(tt.body))
 		if err != nil {

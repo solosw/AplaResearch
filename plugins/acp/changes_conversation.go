@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 )
@@ -32,23 +34,33 @@ const changeSummarySchema = `
  DELETE FROM change_summary WHERE chat=NEW.chat;
  END;`
 
+const conversationOwner = `SELECT EXISTS(SELECT 1 FROM change_owner o
+ JOIN chats c ON c.id=o.chat AND c.revision=o.revision
+ JOIN change_turns t ON t.chat=o.chat AND t.revision=o.revision
+ WHERE o.chat=? AND o.revision=? AND (c.active=0 OR t.baseline IS NOT NULL)
+ AND NOT EXISTS(SELECT 1 FROM chats WHERE active=1 AND id<>o.chat)
+ AND NOT EXISTS(SELECT 1 FROM change_turns WHERE chat=o.chat AND revision>o.revision))`
+
 // A review closes the entire history of a path up to that decision. Stream one
 // path at a time so long conversations need not retain all file bodies in RAM.
 const conversationFiles = `WITH reviewed AS (
  SELECT path, max(revision) AS through FROM change_review WHERE chat=?1 AND review<>'' GROUP BY path
 )
-SELECT f.path,f.revision,f.status,f.binary,f.old,f.new,coalesce(r.guard,'')
+SELECT f.path,f.revision,f.status,f.binary,f.old,f.new,coalesce(r.guard,''),coalesce(t.token,''),f.revision
  FROM change_files f LEFT JOIN change_review r USING(chat,revision,path) LEFT JOIN reviewed d USING(path)
+ LEFT JOIN change_final_token t USING(chat,revision,path)
  WHERE f.chat=?1 AND f.revision>coalesce(d.through,0) AND f.revision<=?2 AND (?3='' OR f.path=?3)
 UNION ALL
-SELECT path,revision,status,binary,old,new,'' FROM change_live
+SELECT path,revision,status,binary,old,new,coalesce(i.guard,''),coalesce(i.token,''),0
+ FROM change_live LEFT JOIN change_live_info i USING(chat,revision,path)
  WHERE chat=?1 AND revision=?2 AND (?3='' OR path=?3)
 ORDER BY 1,2`
 
 type conversationFile struct {
 	changeFile
 	old, now, guard string
-	last            int
+	last, completed int
+	liveToken       string
 	created, gone   bool
 }
 
@@ -62,11 +74,15 @@ func (f *conversationFile) append(next conversationFile) {
 		var a, b changeGuard
 		if f.gone != (next.Status == "added") || f.now != next.old ||
 			json.Unmarshal([]byte(f.guard), &a) != nil || json.Unmarshal([]byte(next.guard), &b) != nil ||
-			a.Root != b.Root || a.File.Parent != b.File.Parent || a.File.Mode != b.File.Mode {
+			a.Root != b.Root || a.File.Parent != b.File.Parent || a.File.Mode != b.File.Mode || a.File.Security != b.File.Security {
 			next.guard = ""
 		}
 		f.Binary = f.Binary || next.Binary
 		f.now, f.guard, f.last = next.now, next.guard, next.last
+		f.liveToken = next.liveToken
+	}
+	if next.completed != 0 {
+		f.completed = next.completed
 	}
 	f.gone = next.Status == "deleted"
 	switch {
@@ -77,6 +93,19 @@ func (f *conversationFile) append(next conversationFile) {
 	default:
 		f.Status = "modified"
 	}
+}
+
+// Bind a decision to the entire displayed chain, including the generation of
+// the last live sample. Another path changing must not invalidate a batch.
+func (f conversationFile) token(thread string, revision int) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode([]any{thread, revision, f.Path, f.last, f.Status, f.Binary, f.guard, f.liveToken})
+	h.Write([]byte(f.old))
+	h.Write([]byte{0})
+	h.Write([]byte(f.now))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (f conversationFile) changed() bool {
@@ -95,7 +124,7 @@ func eachConversationFile(rows *sql.Rows, visit func(conversationFile)) error {
 	var file conversationFile
 	for rows.Next() {
 		var next conversationFile
-		if err := rows.Scan(&next.Path, &next.last, &next.Status, &next.Binary, &next.old, &next.now, &next.guard); err != nil {
+		if err := rows.Scan(&next.Path, &next.last, &next.Status, &next.Binary, &next.old, &next.now, &next.guard, &next.liveToken, &next.completed); err != nil {
 			return err
 		}
 		if file.Path != next.Path {
@@ -166,8 +195,8 @@ func conversationChanges(workspace string, p params) (changeOverview, error) {
 		}
 	}
 	var owner bool
-	if p.Action != "summary" && !view.Pending {
-		if err = db.QueryRow(changeReviewCurrent, p.Thread, view.Revision).Scan(&owner); err != nil {
+	if p.Action != "summary" {
+		if err = db.QueryRow(conversationOwner, p.Thread, view.Revision).Scan(&owner); err != nil {
 			return view, err
 		}
 	}
@@ -183,7 +212,7 @@ func conversationChanges(workspace string, p params) (changeOverview, error) {
 		show := p.Value == f.Path
 		var diff changePatch
 		if !f.Binary {
-			diff = changeDiff(f.changeFile, f.old, f.now, &budget, show)
+			diff = changeDiff(f.changeFile, f.old, f.now, &budget, show || view.CanUndoAll && f.protected())
 			f.Added, f.Removed = diff.added, diff.removed
 			diffTruncated = diffTruncated || diff.truncated
 		}
@@ -193,7 +222,12 @@ func conversationChanges(workspace string, p params) (changeOverview, error) {
 		if p.Action == "summary" {
 			return
 		}
-		view.CanUndoAll = view.CanUndoAll && f.protected() && !diff.truncated
+		f.Token = f.token(p.Thread, view.Revision)
+		eligible := owner && f.protected() && !diff.truncated
+		if eligible && (show || view.CanUndoAll) {
+			eligible = applyChangeUndo(workspace, f.changeFile, f.guard, f.old, f.now, false) == nil
+		}
+		view.CanUndoAll = view.CanUndoAll && eligible
 		data, _ := json.Marshal(f.changeFile)
 		size += len(data) + 1
 		if size > 192<<10 {
@@ -202,7 +236,7 @@ func conversationChanges(workspace string, p params) (changeOverview, error) {
 			return
 		}
 		if show {
-			f.CanUndo = owner && f.protected() && !diff.truncated && applyChangeUndo(workspace, f.changeFile, f.guard, f.old, f.now, false) == nil
+			f.CanUndo = eligible
 			view.Detail = map[string]any{"path": f.Path, "diff": diff.text, "binary": f.Binary, "truncated": diff.truncated}
 		}
 		view.Files = append(view.Files, f.changeFile)
@@ -216,17 +250,24 @@ func conversationChanges(workspace string, p params) (changeOverview, error) {
 	return view, err
 }
 
-// The caller holds the thread lock and BEGIN IMMEDIATE. Recompute the decision
-// from the database, never from the page's diff or its eligibility flag.
+// BEGIN IMMEDIATE serializes the decision with other windows and the tracker.
+// The active turn holds the thread lock itself until the final scan commits.
 func reviewConversationFile(tx *sql.Tx, workspace string, p params) (any, error) {
-	var ready bool
-	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM chats c JOIN change_turns t ON t.chat=c.id AND t.revision=c.revision
- WHERE c.id=? AND c.revision=? AND c.active=0 AND t.baseline IS NULL)`, p.Thread, p.Revision).Scan(&ready)
+	var pending bool
+	err := tx.QueryRow(`SELECT t.baseline IS NOT NULL FROM chats c JOIN change_turns t ON t.chat=c.id AND t.revision=c.revision
+ WHERE c.id=? AND c.revision=? AND (c.active=0 OR t.baseline IS NOT NULL)`, p.Thread, p.Revision).Scan(&pending)
+	if errors.Is(err, sql.ErrNoRows) || pending && p.Token == "" {
+		return nil, errors.New("对话已更新，请刷新后重试")
+	}
 	if err != nil {
 		return nil, err
 	}
-	if !ready {
-		return nil, errors.New("对话已更新或正在回复，请刷新后重试")
+	if !pending {
+		lock, err := threadLock(workspace, p.Thread)
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Close()
 	}
 	rows, err := tx.Query(conversationFiles, p.Thread, p.Revision, p.Value)
 	if err != nil {
@@ -239,10 +280,13 @@ func reviewConversationFile(tx *sql.Tx, workspace string, p params) (any, error)
 	if file.last == 0 {
 		return nil, errors.New("此文件已处理或没有待审阅变更")
 	}
+	if p.Token != "" && p.Token != file.token(p.Thread, p.Revision) || pending && file.last == p.Revision && file.liveToken == "" {
+		return nil, errors.New("文件变更已更新，请刷新后重试")
+	}
 	state := "kept"
 	if p.Action == "undo" {
 		var owner bool
-		if err = tx.QueryRow(changeReviewCurrent, p.Thread, p.Revision).Scan(&owner); err != nil {
+		if err = tx.QueryRow(conversationOwner, p.Thread, p.Revision).Scan(&owner); err != nil {
 			return nil, err
 		}
 		budget := changeDiffBudget
@@ -251,21 +295,17 @@ func reviewConversationFile(tx *sql.Tx, workspace string, p params) (any, error)
 		}
 		state = "undone"
 	}
-	_, err = tx.Exec(`INSERT INTO change_review(chat,revision,path,review) VALUES(?,?,?,?)
- ON CONFLICT(chat,revision,path) DO UPDATE SET review=excluded.review,guard=''`, p.Thread, file.last, file.Path, state)
-	if err != nil {
-		return nil, err
-	}
-	if p.Action == "undo" {
-		if err = applyChangeUndo(workspace, file.changeFile, file.guard, file.old, file.now, true); err != nil {
+	if file.completed > 0 {
+		_, err = tx.Exec(`INSERT INTO change_review(chat,revision,path,review) VALUES(?,?,?,?)
+ ON CONFLICT(chat,revision,path) DO UPDATE SET review=excluded.review,guard=''`, p.Thread, file.completed, file.Path, state)
+		if err != nil {
 			return nil, err
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		if p.Action == "undo" {
-			return nil, errors.New("文件已恢复，但审阅状态保存失败，请检查文件")
+	if pending && (file.last == p.Revision || p.Action == "undo") {
+		if err = rebaseChange(tx, workspace, p, file); err != nil {
+			return nil, err
 		}
-		return nil, err
 	}
-	return true, nil
+	return commitReview(tx, workspace, p, file.changeFile, file.guard, file.old, file.now)
 }

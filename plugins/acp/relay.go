@@ -90,7 +90,8 @@ func relay(workspace, method string, p params) (any, error) {
 			return nil, err
 		}
 		p.After = 0
-		if err = startChild(nil, "--session", p.Window); err != nil {
+		var ready bool
+		if err = pluginworker.Start(agentEnv(""), nil, &ready, "--session", p.Window); err != nil {
 			return nil, err
 		}
 		if conn, err = connect(); err != nil {

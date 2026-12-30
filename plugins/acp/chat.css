@@ -33,7 +33,7 @@ header { min-height: 32px; flex: none; color: var(--dim); gap: 3px; font-weight:
 .top-toggle, .top-actions span { display: none }
 .top-toggle .icon { stroke-width: 3 }
 .top-actions .icon-btn { width: 25px }
-.title, .selector span, .item span, .tool span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left }
+.title, .item span, .tool span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left }
 .title { margin: 0 4px; min-width: 0; font-weight: max(600, var(--vscode-font-weight, 400)) }
 .feed { flex: 1; overflow-y: auto; min-height: 0; position: relative; padding: 4px clamp(9px,3.4vw,24px) 16px; overscroll-behavior: contain; scrollbar-width: thin; overflow-wrap: anywhere }
 .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: var(--dim); padding-bottom: 5vh }
@@ -97,7 +97,11 @@ pre { white-space: pre; overflow-x: auto; padding: 10px 12px; border-radius: 9px
 .answer li > :is(p, ul, ol, blockquote) { margin-block: .32em }
 .answer li.md-task { list-style: none }
 .answer .md-task input { width: 1em; height: 1em; margin: 0 .52em 0 -1.52em; vertical-align: -.1em; accent-color: var(--focus) }
-.answer .md-link { color: var(--vscode-textLink-foreground, var(--focus)) }
+.answer .md-link { display: inline; padding: 0; min-height: 0; border-radius: 3px; vertical-align: baseline; white-space: inherit; text-align: inherit; overflow-wrap: anywhere; user-select: text; color: var(--vscode-textLink-foreground, var(--focus)); text-decoration: underline; text-underline-offset: .2em }
+.answer .md-link:hover:not(:disabled) { color: var(--vscode-textLink-activeForeground, var(--focus)) }
+.feed .path-link.directory:before { width: 1em; height: .8em; border: none; background: currentColor; clip-path: polygon(0 0,40% 0,52% 20%,100% 20%,100% 100%,0 100%) }
+.feed .picture button { display: inline-flex; flex-direction: column; align-items: center; vertical-align: middle }
+.picture-caption { max-width: 100%; padding: 4px 7px; color: var(--dim); font-size: calc(12rem / 14); line-height: 1.4; white-space: normal; overflow-wrap: anywhere }
 .answer .md-image { font-style: italic; color: var(--dim) }
 .answer li::marker { color: var(--dim); font-weight: 550 }
 .answer blockquote { border-left: 3px solid var(--vscode-textBlockQuote-border, var(--focus)); padding: .4em .85em; background: var(--vscode-textBlockQuote-background, var(--fill)); border-radius: 0 6px 6px 0 }
@@ -151,24 +155,15 @@ textarea { resize: none; display: block; width: 100% }
 .composer textarea { padding: 0 6px; outline: none; min-height: 46px; max-height: min(15.5em,33vh); font-size: 1rem; margin-bottom: 6px }
 textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholderForeground); opacity: 1 }
 .bar { color: var(--dim); font-size: calc(12rem / 14); gap: 6px }
-.session-pickers, .agent-actions { display: flex; align-items: center; min-width: 0; gap: 2px }
-.session-pickers { flex: 1; gap: 0 }
-.agent-actions { flex: none; margin-left: auto }
-.selector { max-width: 30%; color: var(--dim) }
-.selector .icon { width: 14px }
-.model::before { content: '/'; color: var(--dim); opacity: .6 }
-.approval { gap: 4px; padding: 2px 5px; font-size: calc(11rem / 14); font-weight: max(500, var(--vscode-font-weight, 400)) }
+.agent-actions { display: flex; align-items: center; flex: none; margin-left: auto; gap: 2px }
+.approval span { text-align: right }
 .approval::before { content: ''; width: 18px; height: 10px; border-radius: 6px; background: radial-gradient(circle at 5px, Canvas 3px, transparent 3.5px), currentColor }
 .approval[aria-checked=true] { color: var(--vscode-errorForeground, #ce5844); background: color-mix(in srgb,currentColor 10%,transparent) }
 .approval[aria-checked=true]::before { transform: rotate(180deg) }
-.mode, .model, .selector { min-width: 0; padding: 2px 5px; gap: 4px; font-weight: max(500, var(--vscode-font-weight, 400)) }
-.mode { background: var(--hover); max-width: 43%; margin-right: 3px }
-.model { flex: 0 1 auto; justify-content: flex-start; color: var(--input-ink) }
-.mode span, .model span, .selector span { overflow: hidden; text-overflow: ellipsis; min-width: 0 }
-.mode .icon:last-child, .model .icon, .selector .icon:last-child { width: 11px; color: var(--dim) }
-.mode .icon:first-child { width: 13px }
-.options { width: 23px; stroke-width: 2.5 }
-.connect { padding: 2px 5px; gap: 3px; color: var(--vscode-textLink-foreground) }
+.model { min-width: 0; padding: 2px 5px; gap: 4px; color: var(--input-ink); font-weight: max(500, var(--vscode-font-weight, 400)) }
+.model span { overflow: hidden; text-overflow: ellipsis }
+.model .icon { width: 11px; color: var(--dim) }
+.connect { color: var(--vscode-textLink-foreground) }
 .extras { border-radius: 50%; width: 24px; height: 24px }
 .bar .send, .bar .enqueue { margin-left: 2px }
 .bar button:disabled:not(.send) { opacity: .78 }
@@ -180,7 +175,7 @@ textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholde
 .skill-chips button { background: var(--fill); flex: none; max-width: 75%; font-size: calc(11rem / 14); min-height: 22px; padding: 2px 6px; color: var(--vscode-textLink-foreground) }
 .skill-chips span { overflow: hidden; text-overflow: ellipsis }
 .skill-chips .icon { width: 12px; height: 12px }
-.usage { margin-left: auto; padding: 2px 5px; gap: 4px; font-size: calc(11rem / 14); font-variant-numeric: tabular-nums }
+.usage { padding: 2px 5px }
 .usage svg { width: 15px; height: 15px; stroke-width: 2.5; stroke: currentColor; fill: none; transform: rotate(-90deg) }
 .usage.full { color: var(--vscode-editorWarning-foreground, var(--ink)) }
 .menu.context-detail { left: auto; right: 0; padding: 12px; font-size: calc(12rem / 14); font-variant-numeric: tabular-nums }
@@ -279,7 +274,8 @@ label { display: block; margin-bottom: 11px; color: var(--dim); font-size: calc(
 .open-changes { color: var(--dim); font-size: calc(12rem / 14); padding: 2px 0 }
 .open-changes.compact { display: none }
 .change-tree { display: flex; flex-direction: column; font-variant-numeric: tabular-nums; min-width: 0; --indent: .95rem }
-main > .change-tree { flex: none; margin: 0 8px 6px; padding: 4px 7px 6px; max-height: min(38vh,21rem); background: var(--bubble); border: 1px solid var(--bubble-border); border-radius: 12px; overflow: auto }
+.review-bar.change-summary { flex: none; margin: 0 4px 4px; padding: 2px 6px; color: var(--dim); font-size: calc(12rem / 14); font-variant-numeric: tabular-nums }
+.change-summary .icon:last-child { margin-left: auto; transform: rotate(-90deg); width: 12px }
 .tree-bar, .tree-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; flex: none }
 .tree-actions { margin-left: auto; flex-shrink: 1 }
 .tree-actions button { padding: 3px 9px; min-height: 23px; font-size: calc(11.5rem / 14); background: color-mix(in srgb,var(--ink) 4%,transparent) }
@@ -343,40 +339,21 @@ main > .change-tree { flex: none; margin: 0 8px 6px; padding: 4px 7px 6px; max-h
 }
 @media (max-width: 500px) {
   .bar { gap: 2px }
-  .bar .usage span, .mode .icon:last-child { display: none }
   .bar button { padding-inline: 3px; gap: 3px }
-  .bar .selector { max-width: 26% }
-  .bar .mode { max-width: 40% }
-  .bar .approval { padding-inline: 2px }
-}
-@media (max-width: 390px) {
-  .bar .selector span { display: none }
-  .bar .selector { flex: none; padding-inline: 5px }
-  .bar .model::before { display: none }
-  .bar .model { flex: 1 }
-  .bar .mode { flex: 0 1 auto }
-  .bar .options { width: 20px }
-  .bar .usage { min-width: 20px }
 }
 @media (max-width: 299px) {
-  .bar { flex-direction: column; align-items: stretch; gap: 2px }
-  .session-pickers, .agent-actions { flex: none; margin: 0 }
-  .bar .selector { flex: 0 1 auto }
-  .bar .selector span, .bar .usage span { display: inline }
   .activity { margin-inline: 0 }
   .worker strong, .activity .plan summary small { display: none }
 }
 @media (max-width: 410px) {
-  .selector { gap: 3px; padding-inline: 4px }
-  .selector .icon:last-child, .placement span, .placement .icon:last-of-type { display: none }
-  .usage { padding-inline: 2px }
+  .placement span, .placement .icon:last-of-type { display: none }
 }
 @media (max-width: 340px) {
   main { padding: 0 5px 5px }
   header { padding-left: 0; gap: 1px }
   .title { margin: 0 2px }
   .feed { padding: 4px 3px 8px }
-  main > .change-tree { margin-inline: 2px; padding: 3px 5px }
+  .review-bar.change-summary { margin-inline: 0; padding-inline: 2px }
   .change-tree { --indent: .65rem }
   .tree-actions button { padding-inline: 6px }
   .tree-row { gap: 3px; font-size: calc(13rem / 14) }
@@ -386,16 +363,12 @@ main > .change-tree { flex: none; margin: 0 8px 6px; padding: 4px 7px 6px; max-h
   .top-actions.expanded { display: grid; position: absolute; right: 0; top: 100%; padding: 4px; width: min(184px,100%); max-height: calc(100vh - 40px); overflow-y: auto; background: var(--vscode-menu-background,var(--vscode-editor-background)); border-radius: 8px; border: 1px solid var(--thin); box-shadow: 0 5px 20px #0002 }
   .top-actions.expanded button { width: 100%; justify-content: flex-start; padding: 0 9px; gap: 9px }
   .top-actions span { display: inline }
-  .connect { padding-inline: 4px; gap: 3px }
   .dialog { padding: 9px }
   .composer { padding-inline: 4px }
   .menu { left: 3px; width: calc(100% - 6px) }
 }
 @media (max-width: 265px) {
-  .selector .icon, .connect .icon, .mode .icon:first-child { display: none }
   .agent-actions { gap: 0 }
-  .bar .usage span { display: none }
-  .usage { gap: 2px }
 }
 @media (max-width: 200px) {
   header .icon-btn { width: 23px }
@@ -405,7 +378,7 @@ main > .change-tree { flex: none; margin: 0 8px 6px; padding: 4px 7px 6px; max-h
   main { padding-bottom: 3px }
   header { min-height: 29px }
   .feed, .composer { padding-block: 3px }
-  main > .change-tree { display: none }
+  main > .change-summary { display: none }
   .open-changes.compact { display: inline-flex }
   .jump { display: none }
   .empty { padding: 0; gap: 1px; justify-content: safe center }
@@ -426,19 +399,12 @@ main > .change-tree { flex: none; margin: 0 8px 6px; padding: 4px 7px 6px; max-h
   .composer { display: flex; align-items: center }
   .composer textarea { flex: 1; min-width: 0 }
   .bar { width: min(63%,520px) }
-  .bar .selector span, .bar .usage span, .bar .model::before { display: none }
-  .bar .selector { flex: none }
   .composer textarea { white-space: nowrap; overflow-x: auto; max-height: max(22px, 1.4em) }
   .composer textarea::placeholder { white-space: nowrap; text-overflow: ellipsis }
   .skill-chips { max-width: 22%; padding-bottom: 0 }
   .skill-chips button { max-width: 100% }
   .menu { left: auto; right: 4px; padding: 3px }
   .commands button { height: max(25px, 1.6em) }
-  .session-options.choosing:has(.approval-policy) {
-    display: grid; grid-template-columns: minmax(0,1fr) 230px; grid-template-rows: auto minmax(0,1fr);
-    width: min(590px,calc(100vw - 12px)); column-gap: 8px; padding: 3px 6px
-  }
-  .choosing .approval-policy { grid-column: 2; grid-row: 1; border: none; padding: 0; line-height: 1.25 }
   .choosing .actions { align-self: end; padding-top: 3px; flex-wrap: nowrap }
   .choosing .choices { grid-column: 1; grid-row: 2 }
   .session-options .menu-title { position: static }

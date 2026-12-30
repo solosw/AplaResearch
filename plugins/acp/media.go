@@ -44,10 +44,10 @@ func (l *turnLog) saveAttachments(tx *sql.Tx, p params) (string, error) {
 		return "", nil
 	}
 	if len(p.Images) > 4 || len(p.References) > 6 {
-		return "", errors.New("每条消息最多引用 6 个文件和 4 张图片")
+		return "", errors.New("每条消息最多引用 6 个文件或文件夹和 4 张图片")
 	}
 	for _, ref := range p.References {
-		if !validChangePath(ref) || archiveText(ref) != ref {
+		if !validReferencePath(ref) {
 			return "", errors.New("无效的引用路径")
 		}
 	}

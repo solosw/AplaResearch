@@ -1,6 +1,7 @@
 package pages
 
 import (
+	"context"
 	"encoding/json"
 	"image"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"aplaresearch/internal/link"
 	"gioui.org/f32"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -94,6 +96,163 @@ func TestFileTreeSyncExpanded(t *testing.T) {
 	pending("src/nested", `{"entries":[{"name":"test.go","dir":false}]}`)
 	if pending != nil || tr.rows()[2].rel() != "src/nested/test.go" {
 		t.Fatal("refresh traversed a closed or removed branch, or missed an expanded one")
+	}
+}
+
+func fileTreeProvider(t *testing.T) (*codePage, func(string, string, string, chan func())) {
+	t.Helper()
+	setTestHome(t, t.TempDir())
+	d := newDesktop(t.Context(), func() {})
+	t.Cleanup(d.Close)
+	client, server := sidebarClient(t)
+	d.attach("本机", client, &link.Snapshot{Workspace: t.TempDir(), Plugins: []link.Plugin{
+		{ID: "reader", Name: "Reader", Version: "3", Editor: true, Enabled: true, Protocol: "jsonrpc"},
+	}})
+	w := d.active
+	entry := findUI(w.ui, uiKey(w, "reader", "reader"))
+	d.openUI(entry)
+	p := newCodePage(d, entry.page, entry.key)
+	entry.page.editor = p
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+	reply := func(method, params, response string, completed chan func()) {
+		t.Helper()
+		stream, err := server.AcceptStreamWithContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		var req link.Request
+		if err := link.Read(stream, &req); err != nil || req.ID != "reader" || req.Method != "reader."+method || req.PluginVersion != "3" || req.Workspace == nil || *req.Workspace != w.path || string(req.Params) != params {
+			t.Fatalf("unexpected editor request %+v params=%s, err=%v", req, req.Params, err)
+		}
+		if err := link.Write(stream, link.Reply{Result: json.RawMessage(response)}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case done := <-completed:
+			done()
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	return p, reply
+}
+
+func TestFileTreeRevealDirectory(t *testing.T) {
+	p, reply := fileTreeProvider(t)
+	tr := &p.tree
+	doc := &codeDocument{name: "draft.txt", focus: true, dirty: true}
+	p.active, p.docs, p.hidden = doc, []*codeDocument{doc}, true
+	tr.mode, tr.focus, tr.menu.visible, p.editMenu.visible = "search", true, true, true
+	const root = `{"entries":[{"name":"other","dir":true},{"name":"src","dir":true}]}`
+	tr.revealDirectory(p, "src/子 目录")
+	if p.hidden || doc.focus || tr.focus || tr.mode != "" || tr.menu.visible || p.editMenu.visible {
+		t.Fatal("tree hidden or still in search mode")
+	}
+	reply("list", `{"path":""}`, root, p.completed)
+	reply("list", `{"path":"src"}`, `{"entries":[{"name":"子 目录","dir":true}]}`, p.completed)
+	reply("list", `{"path":"src/子 目录"}`, `{"entries":[{"name":"main.go"}]}`, p.completed)
+	if p.busy || p.message != "" || tr.selected.rel() != "src/子 目录" || tr.list.Position.First != 2 || len(tr.rows()) != 4 || tr.rows()[3].rel() != "src/子 目录/main.go" {
+		t.Fatalf("target not expanded and visible: %q, %+v, %s", tr.selected.rel(), tr.list.Position, p.message)
+	}
+	if p.active != doc || len(p.docs) != 1 || p.docs[0] != doc || !doc.dirty {
+		t.Fatal("directory jump disturbed the open draft")
+	}
+	other := tr.root.children[0]
+	other.expanded, tr.clipboard, tr.root.expanded = true, other, false
+	tr.revealDirectory(p, "src/子 目录")
+	reply("list", `{"path":""}`, root, p.completed)
+	reply("list", `{"path":"src"}`, `{"entries":[{"name":"子 目录"}]}`, p.completed)
+	if p.busy || p.message == "" || tr.selected.rel() != "src" || tr.clipboard != other || !other.expanded || !tr.root.expanded {
+		t.Fatal("stale directory treated as a valid path or unrelated state lost")
+	}
+	tr.revealDirectory(p, "")
+	reply("list", `{"path":""}`, root, p.completed)
+	if p.busy || p.message != "" || tr.selected != tr.root || tr.list.Position.First != 0 {
+		t.Fatal("failed to reveal workspace root")
+	}
+	tr.revealDirectory(p, "../outside")
+	if p.message == "" || p.busy {
+		t.Fatal("accepted invalid path")
+	}
+	tr.begin("folder")
+	tr.name.SetText("draft")
+	p.message = ""
+	tr.revealDirectory(p, "src")
+	if p.message == "" || p.busy || tr.mode != "folder" || tr.name.Text() != "draft" {
+		t.Fatal("directory jump interrupted pending folder creation")
+	}
+}
+
+func TestFileTreeDecorations(t *testing.T) {
+	p, reply := fileTreeProvider(t)
+	d, tr := p.d, &p.tree
+	tr.refresh(p)
+	reply("list", `{"path":""}`, `{"entries":[{"name":"src","dir":true},{"name":"skip"},{"name":"other"}],"changes":true,"decorations":{"src":{"tone":"modified","badge":"M"},"skip":{"tone":"ignored","badge":"!"},"other":{"tone":"surprise","badge":"M"},"../outside":{"tone":"added"}}}`, p.completed)
+	root := tr.root
+	src, skip, other := root.children[0], root.children[1], root.children[2]
+	if len(root.children) != 3 || src.decoration != (treeDecoration{"modified", "M"}) || other.decoration != (treeDecoration{}) || tr.canOpenChanges(skip) || tr.canOpenChanges(src) || tr.canOpenChanges(other) {
+		t.Fatal("invalid marks or pending actions")
+	}
+	tr.selectNode(p, src)
+	reply("list", `{"path":"src"}`, `{"entries":[{"name":"a"}],"decorations":{"a":{"tone":"added","badge":"unsafe"}}}`, p.completed)
+	a := src.children[0]
+	tr.selected, tr.clipboard, tr.cut = a, a, true
+	if a.decoration != (treeDecoration{"added", ""}) || !tr.canOpenChanges(a) {
+		t.Fatal("bad badge or missing action on a decorated file")
+	}
+	var router input.Router
+	var ops op.Ops
+	draw := func() {
+		ops.Reset()
+		tr.draw(C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(155, 410))}, d, p)
+		router.Frame(&ops)
+	}
+	draw()
+	bounds := make(map[string]image.Rectangle)
+	for _, n := range router.AppendSemantics(nil) {
+		bounds[n.Desc.Description] = n.Desc.Bounds
+	}
+	if b := bounds["文件变更"]; b.Empty() || b.Max.X > bounds["文件树菜单"].Min.X || b.Min.X < bounds[strings.ReplaceAll(p.root, "\\", "/")].Max.X {
+		t.Fatalf("missing or clipped changes button: %v", b)
+	}
+	d.buttons[p.prefix+"tree:changes"].Click()
+	draw()
+	reply("openChanges", `{"path":""}`, "{}", p.completed)
+	rightClickTree(t, &router, draw, "src/a")
+	if !tr.menu.visible || d.buttons[p.prefix+"tree:viewChanges"] == nil {
+		t.Fatal("missing file changes action")
+	}
+	d.buttons[p.prefix+"tree:viewChanges"].Click()
+	draw()
+	reply("openChanges", `{"path":"src/a"}`, "{}", p.completed)
+
+	// Only src/a is visible. An update must not relist the root or change nodes.
+	tr.list.Position = layout.Position{First: 1, Count: 1}
+	tr.changed()
+	tr.refreshDecorations(C{Now: time.Now()}, p)
+	if p.busy || tr.decorating == nil {
+		t.Fatal("decorations should update without blocking the editor")
+	}
+	reply("list", `{"path":"src"}`, `{"entries":[],"decorations":{"a":{"tone":"conflict","badge":"U"}}}`, tr.decorating)
+	if tr.selected != a || tr.clipboard != a || !tr.cut || !src.expanded || src.children[0] != a || a.decoration != (treeDecoration{"conflict", "U"}) {
+		t.Fatal("decoration changed identity or lost selection, cut or expansion")
+	}
+	tr.refreshDecorations(C{Now: time.Now().Add(time.Minute)}, p)
+	tr.changed()
+	reply("list", `{"path":"src"}`, `{"decorations":{}}`, tr.decorating)
+	if a.decoration.Tone != "conflict" {
+		t.Fatal("stale refresh that started before a mutation overwrote the file status")
+	}
+	tr.refresh(p)
+	reply("list", `{"path":"","refresh":true}`, `{"entries":[{"name":"src","dir":true}]}`, p.completed)
+	reply("list", `{"path":"src"}`, `{"entries":[{"name":"a"}]}`, p.completed)
+	tr.openChanges(p.request, root)
+	tr.openChanges(p.request, a)
+	tr.refreshDecorations(C{Now: time.Now().Add(time.Hour)}, p)
+	if tr.changes || a.decoration != (treeDecoration{}) || src.decoration != (treeDecoration{}) || p.busy || tr.decorating != nil {
+		t.Fatal("omitted fields left stale decorations, actions or background calls")
 	}
 }
 

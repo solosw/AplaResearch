@@ -68,9 +68,62 @@ const { h, ref, shallowRef, watch } = Vue
 const { MarkdownIt, hljs } = markdownLib
 const markdown = new MarkdownIt({ html: false, linkify: false, maxNesting: 24 })
 
-// Only literal, line-delimited disclosures become elements. All other HTML stays text.
+// Match explicit HTTP(S) text only. Fuzzy domain matching steals paths like main.go.
+markdown.linkify.set({fuzzyLink:false, fuzzyEmail:false})
+function webURL(raw) {
+  if (!/^https?:\/\/[^/?#]/i.test(raw) || /^https?:\/\/[^/?#]*@/i.test(raw) || /\s/.test(raw)) return ''
+  try {
+    if (/[\\\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(decodeURIComponent(raw))) return ''
+    const url = new URL(raw)
+    return url.username || url.password ? '' : url.href
+  } catch { return '' }
+}
+
+function markdownText(text) {
+  if (!/https?:\/\//i.test(text)) return linkedText(text)
+  const parts = []
+  let at = 0
+  for (const match of markdown.linkify.match(text) || []) {
+    // linkify can stop before the credentials in https://user:pass@host.
+    if (/[@:\\%]/.test(text.charAt(match.lastIndex))) continue
+    const url = webURL(match.raw)
+    if (!url) continue
+    if (match.index > at) parts.push(linkedText(text.slice(at,match.index)))
+    parts.push(h('button',{type:'button',class:'md-link',title:url},match.raw))
+    at = match.lastIndex
+    if (parts.length >= 128) break
+  }
+  if (!at) return linkedText(text)
+  if (at < text.length) parts.push(linkedText(text.slice(at)))
+  return parts
+}
+
+function jumpHeading(root, fragment) {
+  let target
+  try { target = decodeURIComponent(fragment.slice(1)).toLowerCase().replace(/\s+/g,'-') } catch { return false }
+  const used = new Map()
+  for (const heading of root.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+    const base = heading.textContent.trim().toLowerCase().replace(/[^\p{L}\p{N}\p{M}\s_-]/gu,'').replace(/\s+/g,'-')
+    let slug = base, n = used.get(base) || 0
+    while (used.has(slug)) slug = base+'-'+(++n)
+    used.set(base,n)
+    used.set(slug,0)
+    if (!slug || slug !== target) continue
+    for (let p=heading.parentElement;p && p!==root;p=p.parentElement) if (p.tagName==='DETAILS') p.open=true
+    heading.tabIndex = -1
+    heading.focus({preventScroll:true})
+    heading.scrollIntoView({block:'start'})
+    return true
+  }
+  return false
+}
+
+// Preserve an empty userinfo marker so webURL rejects it before URL normalization.
+const normalizeLink = markdown.normalizeLink
+markdown.normalizeLink = url => /^https?:\/\/@/i.test(url) ? url : normalizeLink(url)
 const validateLink = markdown.validateLink
 markdown.validateLink = url => /^file:\/\/(?:localhost)?\//i.test(url) || validateLink(url)
+// Only literal, line-delimited disclosures become elements. All other HTML stays text.
 markdown.block.ruler.before('paragraph','disclosure',(state,start,end,silent) => {
   const line = i => state.src.slice(state.bMarks[i]+state.tShift[i],state.eMarks[i]).trim()
   if (state.level || !line(start).startsWith('<details>')) return false
@@ -189,14 +242,15 @@ function mdBlocks(text, previous = {}) {
         if (part.type === 'link_open') link = true
         if (part.type === 'link_close') link = false
         if (part.type === 'code_inline') {
-          const path = !link && chatPath(part.content)
-          children.push(h('code',path ? [h(PathLink,{path},() => part.content)] : part.content))
+          const target = !link && chatPath(part.content)
+          const node = target ? h(PathLink,target,() => part.content) : part.content
+          children.push(target && picturePath.test(target.path) ? node : h('code',[node]))
         } else if (part.type === 'hardbreak' || part.type === 'softbreak') children.push(h('br'))
         else if (part.type === 'image') {
-          const uri = !link && chatPath(part.attrGet('src'),true)
-          children.push(uri ? h(Resource,{item:{uri,name:part.content}}) : h('span',{class:'md-image'},part.content))
+          const target = !link && chatPath(part.attrGet('src'),true)
+          children.push(target ? h(PathLink,target,() => part.content || target.path) : h('span',{class:'md-image'},part.content))
         } else if (part.nesting) format(part)
-        else children.push(link ? part.content : linkedText(part.content))
+        else children.push(link ? part.content : markdownText(part.content))
       }
     } else if (t.type === 'hr') children.push(h('hr'))
     else format(t)
@@ -211,9 +265,12 @@ function mdBlocks(text, previous = {}) {
       const props = {}
       let tag = t.tag
       if (tag === 'a') {
-        const path = chatPath(t.attrGet('href'),true)
-        if (path) { tag = PathLink; props.path = path }
-        else { tag = 'span'; props.class = 'md-link' }
+        const href = t.attrGet('href')
+        const local = chatPath(href,true)
+        const target = href.startsWith('#') && href.length > 1 ? href : webURL(href)
+        if (local) { tag = PathLink; Object.assign(props,local) }
+        else if (target) { tag = 'button'; props.type = 'button'; props.class = 'md-link'; props.title = target }
+        else tag = 'span'
       }
       if (tag === 's') tag = 'del'
       if (tag === 'ol' && t.attrGet('start')) props.start = Number(t.attrGet('start'))
@@ -266,7 +323,17 @@ const Answer = {
       cursor = next.cursor
       blocks.value = blocks.value.slice(0,next.keep).concat(next.blocks)
     }, { immediate:true })
-    async function copyCode(event) {
+    async function activate(event) {
+      const target = event.target.closest('button.md-link')?.title
+      if (target) {
+        if (target.startsWith('#')) {
+          if (!jumpHeading(root.value,target)) emit('error','当前消息中找不到对应的标题。')
+        } else {
+          try { await apla.call('workspace.openURL',{url:target}) }
+          catch (e) { emit('error',e.message) }
+        }
+        return
+      }
       const button = event.target.closest('.md-copy')
       if (!button) return
       try {
@@ -275,7 +342,7 @@ const Answer = {
         setTimeout(() => button.textContent = '复制代码',1600)
       } catch { emit('error','无法写入剪贴板，请选中文字复制。') }
     }
-    return () => h('div', { class:'answer', ref:root, onClick:copyCode }, [h(Vue.Fragment, { key:revision }, blocks.value)])
+    return () => h('div', { class:'answer', ref:root, onClick:activate }, [h(Vue.Fragment, { key:revision }, blocks.value)])
   },
 }
 
@@ -377,11 +444,11 @@ const Extensions = {
 
 const ChangeTree = {
   components: { Icon },
-  props: ['snapshot','active','loading','hidden'],
+  props: ['snapshot','loading'],
   emits: ['open','batch'],
   data: () => ({ expanded:true, folded:new Set() }),
   computed: {
-    canReview() { return !this.active && !this.loading && !this.snapshot.pending && this.snapshot.files?.length === this.snapshot.count },
+    canReview() { return !this.loading && this.snapshot.files?.length === this.snapshot.count },
     tree() {
       const root = { dirs:new Map(), files:[] }
       for (const file of this.snapshot.files || []) {
@@ -419,7 +486,7 @@ const ChangeTree = {
       else this.folded.delete(row.path)
     },
   },
-  template: `<section v-if="!hidden" class="change-tree" aria-label="文件变更">
+  template: `<section class="change-tree" aria-label="文件变更">
     <div class="tree-bar">
       <button class="review-bar" :aria-expanded="expanded" @click="expanded=!expanded">
         <Icon name="down"/><span>已更改 {{ snapshot.count }} 个文件</span>
@@ -427,7 +494,7 @@ const ChangeTree = {
         <small v-if="snapshot.truncated" title="部分文件或差异未统计">部分</small>
       </button>
       <div class="tree-actions">
-        <button class="undo-all" :disabled="!canReview || !snapshot.canUndoAll" :title="active || snapshot.pending ? '回复结束后可审阅' : !snapshot.canUndoAll ? '部分文件无法安全撤销，请逐个检查' : '撤销全部文件变更'" @click="$emit('batch','undo')">全部撤销</button>
+        <button class="undo-all" :disabled="!canReview || !snapshot.canUndoAll" :title="!snapshot.canUndoAll ? '部分文件无法安全撤销，请逐个检查' : '撤销全部文件变更'" @click="$emit('batch','undo')">全部撤销</button>
         <button class="keep-all" :disabled="!canReview" @click="$emit('batch','keep')">全部保留</button>
       </div>
     </div>
@@ -458,19 +525,17 @@ const ChangeTree = {
 
 const Changes = {
   components: { Icon, ChangeTree },
-  props: ['call','revision','thread','active','initial'],
+  props: ['call','revision','thread','active'],
   emits: ['close','summary'],
   data: () => ({ snapshot:null, loading:false, error:'', timer:null, confirming:false, reviewing:false, closed:false, batch:false, completed:0 }),
   mounted() {
     this.$refs.close.focus()
-    if (this.initial.batch && this.initial.snapshot.thread === this.thread && this.initial.snapshot.revision === this.revision) {
-      this.snapshot = this.initial.snapshot
-      this.startBatch(this.initial.batch)
-    } else this.load(this.initial.path)
+    this.load()
   },
   beforeUnmount() { this.closed = true; clearTimeout(this.timer) },
   watch: {
-    active() { this.load(this.file?.path) },
+    active() { if (!this.confirming && !this.file) this.load() },
+    confirming(value) { if (!value && !this.reviewing && !this.file) this.scheduleRefresh() },
   },
   computed: {
     file() { return this.snapshot?.detail },
@@ -489,7 +554,7 @@ const Changes = {
     },
     async review(action) {
       const snapshot = this.snapshot
-      if (this.reviewing || this.loading || this.active || snapshot.pending || snapshot.thread !== this.thread || snapshot.revision !== this.revision) return
+      if (this.reviewing || this.loading || snapshot.thread !== this.thread || snapshot.revision !== this.revision) return
       if (this.batch ? snapshot.files?.length !== snapshot.count : !this.entry) return
       if (action === 'undo' && (!this.confirming || !(this.batch ? snapshot.canUndoAll : this.entry.canUndo))) return
       this.reviewing = true; this.confirming = false; this.error = ''; this.completed = 0
@@ -499,8 +564,7 @@ const Changes = {
         // Pin the displayed list and revision. Every write revalidates the disk state.
         for (const file of files) {
           if (this.closed) return
-          if (this.active) throw Error('对话正在回复，请稍后重试。')
-          await this.call('reviewChange',{kind:'conversation',thread:snapshot.thread,revision:snapshot.revision,value:file.path,action})
+          await this.call('reviewChange',{kind:'conversation',thread:snapshot.thread,revision:snapshot.revision,value:file.path,token:file.token,action})
           this.completed++
         }
       } catch (e) {
@@ -510,20 +574,26 @@ const Changes = {
       this.snapshot = null
       await this.load()
       if (failure) this.error = [failure,this.error].filter(Boolean).join(' ')
-      else if (batch && !this.error) this.$emit('close')
+      else if (batch && !this.error && !this.snapshot?.count) this.$emit('close')
     },
     back() {
       if (this.reviewing) return
-      if (this.confirming && !this.batch) this.confirming = false
+      if (this.confirming) this.confirming = this.batch = false
       else if (this.file) this.load()
       else this.$emit('close')
     },
-    async load(path = '') {
+    scheduleRefresh() {
+      clearTimeout(this.timer)
+      if (!this.closed && !this.file && (this.active || this.snapshot?.pending)) {
+        this.timer = setTimeout(() => { if (!this.confirming) this.load() }, 3000)
+      }
+    },
+    async load(path = '', preview = false) {
       if (this.loading || this.reviewing || this.closed) return
       clearTimeout(this.timer)
       this.batch = false; this.confirming = false; this.loading = true; this.error = ''
       try {
-        const result = await this.call('changes', {kind:'conversation', value:path})
+        const result = await this.call('changes', {kind:'conversation', value:path, action:preview && workbench ? 'preview' : ''})
         if (this.closed) return
         if (result.thread !== this.thread || result.revision !== this.revision) throw Error('对话已更新，请重新打开文件变更。')
         this.snapshot = result
@@ -531,9 +601,7 @@ const Changes = {
       } catch (e) { this.error = e.message }
       finally {
         this.loading = false
-        if (!this.closed && (this.active || this.snapshot?.pending)) {
-          this.timer = setTimeout(() => this.load(this.file?.path), 3000)
-        }
+        this.scheduleRefresh()
       }
     },
   },
@@ -541,7 +609,7 @@ const Changes = {
     <div class="dialog card changes">
       <h2 class="changes-total">文件变更
         <small v-if="active || snapshot?.pending" role="status">跟踪中</small>
-        <button class="icon-btn" title="刷新文件变更" :disabled="loading || reviewing" @click="load(file?.path)"><Icon name="refresh"/></button>
+        <button class="icon-btn" title="刷新文件变更" :disabled="loading || reviewing || confirming" @click="load(file?.path, !!file?.opened)"><Icon name="refresh"/></button>
         <button ref="close" type="button" class="icon-btn" title="关闭文件变更" :disabled="reviewing" @click="$emit('close')"><Icon name="close"/></button>
       </h2>
       <p v-if="error" role="alert">{{ error }}</p>
@@ -553,20 +621,21 @@ const Changes = {
       <p v-else-if="loading && !snapshot" role="status">正在读取变更…</p>
       <template v-else-if="file">
         <button class="diff-path" :disabled="reviewing || loading" @click="back"><Icon name="back"/>{{ file.path }}</button>
-        <p v-if="file.binary">二进制文件，无文本差异。</p>
+        <p v-if="file.opened" role="status">已在「文件」中打开只读快照。<button :disabled="reviewing || loading || confirming" @click="load(file.path)">在此查看</button></p>
+        <p v-else-if="file.binary">二进制文件，无文本差异。</p>
         <pre v-else-if="file.diff" class="diff"><span v-for="(line,i) in lines" :key="i" :class="line.kind">{{ line.text }}</span></pre>
         <p v-else>没有可显示的文本差异。</p>
         <small v-if="file.truncated">差异过长，仅显示部分内容。</small>
-        <small v-if="active || snapshot.pending">回复结束后可审阅。</small>
-        <template v-else-if="entry">
+        <small v-if="active || snapshot.pending">正在跟踪。刷新可查看最新修改。</small>
+        <template v-if="entry">
           <template v-if="confirming">
-            <p>确认拒绝「{{ file.path }}」的全部待审阅变更？{{ entry.status==='added' ? '这会删除新增的文件。' : '这会将文件恢复至这些变更之前。' }}</p>
-            <div class="actions"><button @click="confirming=false">取消</button><button class="failed undo-confirm" @click="review('undo')">确认拒绝</button></div>
+            <p>确认撤销「{{ file.path }}」的全部待审阅变更？{{ entry.status==='added' ? '这会删除新增的文件。' : '这会将文件恢复至这些变更之前。' }}</p>
+            <div class="actions"><button @click="confirming=false">取消</button><button class="failed undo-confirm" @click="review('undo')">确认撤销</button></div>
           </template>
           <template v-else>
             <small v-if="!entry.canUndo">无法安全恢复此文件，请手动检查。</small>
             <div class="actions">
-              <button v-if="entry.canUndo" :disabled="reviewing || loading" class="failed undo" @click="confirming=true">拒绝</button>
+              <button v-if="entry.canUndo" :disabled="reviewing || loading" class="failed undo" @click="confirming=true">撤销</button>
               <button class="primary keep" :disabled="reviewing || loading" @click="review('keep')">接受</button>
             </div>
           </template>
@@ -574,7 +643,7 @@ const Changes = {
       </template>
       <template v-else-if="snapshot">
         <p v-if="!snapshot.count">暂无待审阅的文件变更。</p>
-        <ChangeTree v-else :snapshot="snapshot" :loading="loading || reviewing" :active="active" @open="load" @batch="startBatch"/>
+        <ChangeTree v-else :snapshot="snapshot" :loading="loading || reviewing" @open="load($event, true)" @batch="startBatch"/>
       </template>
     </div>
   </div>`,
@@ -729,13 +798,13 @@ const Transcript = {
 
 export default {
   mixins: [attachments],
-  components: { Icon, Transcript, Extensions, Changes, ChangeTree, Todo, Permission },
+  components: { Icon, Transcript, Extensions, Changes, Todo, Permission },
   data: () => ({
     agents: [], selected: '', workspace: '', draft: '', messages: [], permissions: [], queue: [], autoSend: false,
     thread: '', revision: 0, before: 0, messageBase: 0, savedTitle: '', reading: false,
     history: null, archived: false, action: null, offset: 0, more: false, watching: false, watcher: null, drafts: new Map(),
     editor: null, menu: false, error: '', connected: '', busy: false, stopping: false, pollError: '', installStatus: '',
-    operation: '', autoApprove: true, selection: null, retired: false, retried: false, reconnectTimer: null, config: [], configId: '', commands: [], commandIndex: 0, usage: null, usageSaved: false, optionTimer: null, picker: '', recordMenu: null,
+    operation: '', autoApprove: true, selection: null, retired: false, retried: false, reconnectTimer: null, config: [], configId: '', commands: [], commandIndex: 0, usage: null, usageSaved: false, optionTimer: null, recordMenu: null,
     extensions: null, extensionError: '', editingExtensions: false, skillIds: [], showChanges: false,
     dead: false, after: 0, epoch: 0, copied: null, pending: false, confirmReset: false,
     start: 0, elapsed: 0, timer: null, follow: true, changeSummary: null, summaryTimer: null, summaryRequest: 0,
@@ -753,7 +822,7 @@ export default {
         current: c.options.find(opt => opt.value === c.currentValue)?.name || c.currentValue,
       }))
     },
-    setting() { return this.picker ? this[this.picker] : this.settings.find(c => c.id === this.configId) },
+    setting() { return this.settings.find(c => c.id === this.configId) },
     mode() { return this.settings.find(c => c.category === 'mode' || c.id === 'mode') },
     model() { return this.settings.find(c => c.category === 'model' || c.id === 'model') },
     modelLabel() {
@@ -761,7 +830,7 @@ export default {
       if (this.dead || !value) return '模型'
       return this.connected === 'solcode' ? value.split(' / ').at(-1).split(' · ')[0] : value
     },
-    pickerHint() { return this.connected && !this.dead ? 'Agent 暂未提供选项' : '连接后选择' },
+    sessionOpen() { return this.menu === 'agent' || this.menu === 'config' },
     canChoose() { return this.profile && !this.pending && !this.busy && !this.reading && !this.watching },
     percent() { return this.usage ? Math.round(this.usage.used * 100 / this.usage.size) : null },
     usageTitle() {
@@ -810,6 +879,11 @@ export default {
   async mounted() {
     window.addEventListener('pagehide', this.retire)
     window.addEventListener('focus', this.syncTitle)
+    // The desktop lease stops silently when a worker exits. Probe visible
+    // idle pages even after the initial capability notifications have settled.
+    this.idleProbe = setInterval(() => {
+      if (!document.hidden) this.refreshOptions()
+    }, 5000)
     window.addEventListener('apla-theme-change', this.reflow)
     document.fonts.addEventListener('loadingdone', this.reflow)
     this.pending = true
@@ -817,6 +891,7 @@ export default {
     try {
       data = await this.call('info')
       this.workspace = data.workspace
+      this.nativeWindow = data.native
       this.agents = data.agents
       this.selected = data.preferred || this.agents[0].name
       if (record) {
@@ -837,7 +912,7 @@ export default {
     this.retire()
   },
   methods: {
-    openDocument(path) { return apla.call('workspace.openDocument', {path}) },
+    openEditor(target) { return apla.call('workspace.openEditor', target) },
     async call(name, data = {}) {
       const epoch = this.epoch
       const owner = { window: windowID, instance, folder: this.workspace }
@@ -866,7 +941,7 @@ export default {
     async refreshSummary(key, request) {
       const current = () => !this.retired && this.summaryKey === key && this.summaryRequest === request
       try {
-        const s = await this.call('changes', {kind:'conversation'})
+        const s = await this.call('changes', {kind:'conversation', action:'summary'})
         if (current()) this.setSummary(s)
       } catch { /* Older conversations may have no snapshots. Manual review remains available. */ }
       if (current() && this.trackingChanges) {
@@ -908,7 +983,8 @@ export default {
       else this.skillIds.splice(i,1)
     },
     escape() {
-      if (this.recordMenu) this.recordMenu = null
+      if (this.sessionOpen) this.closeSettings()
+      else if (this.recordMenu) this.recordMenu = null
       else if (this.editingExtensions || this.showChanges) return
       else if (this.action) this.action = null
       else { this.editor = null; this.menu = false; this.confirmReset = false; this.history = null }
@@ -922,13 +998,14 @@ export default {
       this.retried = false
       this.control('connect', {agent:{name:this.selected}})
     },
-    reconnect() {
-      if (!this.connected || !this.dead || this.retired || this.retried) return
+    reconnect(expired = false) {
+      if (!this.connected || !this.dead || this.retired || (this.retried && !expired)) return
       clearTimeout(this.reconnectTimer)
       const epoch = this.epoch
       this.reconnectTimer = setTimeout(() => {
         if (epoch === this.epoch && !this.retired && this.dead && this.canChoose && !this.history && !this.editor) {
-          this.retried = true
+          // Stopping the whole worker is independent of the CLI crash budget.
+          this.retried = !expired
           this.control('connect', {agent:{name:this.selected}})
         }
       }, 1200)
@@ -1053,6 +1130,7 @@ export default {
       this.retired = true
       clearTimeout(this.summaryTimer)
       clearTimeout(this.reconnectTimer)
+      clearInterval(this.idleProbe)
       this.epoch++
       clearTimeout(this.watcher)
       clearTimeout(this.optionTimer)
@@ -1061,16 +1139,16 @@ export default {
       // expires on its own when the document can no longer call it.
       if (releaseWorker || this.busy || this.connected || this.dead || this.pending) this.call('reset').catch(() => {})
     },
-    async toggleMenu() {
-      this.menu = this.menu !== 'agent' && 'agent'
-      if (!this.menu) return
+    async openAgents() {
+      this.menu = 'agent'
+      this.focusSession()
       try { this.agents = (await this.call('info')).agents } catch (e) { this.error = e.message }
     },
     clearConnection() {
       this.connected = ''; this.after = 0; this.dead = false; this.autoApprove = true
       clearTimeout(this.reconnectTimer)
       clearTimeout(this.optionTimer)
-      this.config = []; this.commands = []; this.usage = null; this.usageSaved = false; this.configId = ''; this.picker = ''
+      this.config = []; this.commands = []; this.usage = null; this.usageSaved = false; this.configId = ''
     },
     async disconnect() {
       this.epoch++; this.pending = true
@@ -1086,14 +1164,21 @@ export default {
       if (this.connected || this.dead) await this.disconnect()
       if (!this.dead) { this.selected = name; this.error = ''; this.autoConnect() }
     },
-    async openPicker(category = '') {
-      if (this.menu === 'config' && this.picker === category && !this.configId) { this.menu = false; return }
-      if (!this.connected || this.dead) {
-        await this.control('connect', {agent:{name:this.selected}})
-        if (!this.connected || this.dead || this.busy || this.menu) return
-      }
-      this.picker = category; this.configId = ''; this.selection = null; this.menu = 'config'
-      this.refreshOptions()
+    openSettings(id = '') {
+      this.configId = id; this.selection = null; this.menu = 'config'
+      this.focusSession()
+      if (!id) this.refreshOptions()
+    },
+    focusSession(step = 1) {
+      this.$nextTick(() => {
+        const buttons = [...this.$refs.session?.querySelectorAll('button:enabled') || []]
+        const i = buttons.indexOf(document.activeElement)
+        buttons[i < 0 ? (step > 0 ? 0 : buttons.length-1) : (i+step+buttons.length)%buttons.length]?.focus()
+      })
+    },
+    closeSettings() {
+      this.menu = false
+      this.$refs.model.focus()
     },
     async control(operation, data) {
       if (this.operation || this.busy || this.pending || this.reading || this.watching) return
@@ -1118,14 +1203,21 @@ export default {
     },
     configure() {
       if (!this.setting || !this.setting.options.some(o => o.value === this.selection)) return
-      if (this.setting.currentValue === this.selection) { this.menu = false; return }
+      if (this.setting.currentValue === this.selection) { this.closeSettings(); return }
       this.control('configure', { id: this.setting.id, value: this.selection, after: this.after })
     },
     async openWindow(target = '') {
       if (this.opening) return
       this.menu = false
       this.opening = true
-      try { await this.call('open', { region: target, theme: target ? undefined : apla.theme?.() }) }
+      try {
+        let editorBridge
+        if (!target && workbench && this.nativeWindow) {
+          try { editorBridge = await apla.call('workspace.editorBridge', {}) }
+          catch { target = 'tab' }
+        }
+        await this.call('open', { region: target, theme: target ? undefined : apla.theme?.(), editorBridge })
+      }
       catch (e) { this.error = e.message }
       finally { this.opening = false }
     },
@@ -1222,6 +1314,14 @@ export default {
       } catch (e) {
         this.error = e.message
         if (this.thread || this.connected) this.dead = true
+        if (this.connected) {
+          // An unacknowledged send may have reached a live worker. Only a
+          // confirmed exit permits automatic recovery. Never retry the send.
+          try {
+            const state = await this.call('poll', {after:this.after})
+            if (epoch === this.epoch && state.dead) this.reconnect(state.expired)
+          } catch { /* Keep manual recovery available on a lost connection. */ }
+        }
       } finally { this.pending = false }
     },
     async poll(epoch) {
@@ -1244,6 +1344,7 @@ export default {
           if (epoch !== this.epoch) return
           delay = 300; this.pollError = ''
           if (r.expired && this.thread && !this.operation) {
+            this.error = ''
             this.finish()
             await this.load(this.thread)
             return
@@ -1260,7 +1361,7 @@ export default {
             const canReconnect = this.operation !== 'connect'
             const next = complete && this.autoSend && !this.stopping && !r.dead && this.queue.length
             this.finish()
-            if (r.dead && canReconnect) this.reconnect()
+            if (r.dead && canReconnect) this.reconnect(r.expired)
             if (next) this.send(true)
             else if (!r.dead) {
               // Some agents send usage and commands just after the response.
@@ -1350,7 +1451,10 @@ export default {
         this.after = r.after ?? this.after
         for (const event of r.events) this.receive(event)
         this.dead = r.dead
-        if (this.dead) this.reconnect()
+        if (this.dead) this.reconnect(r.expired)
+        // Re-arm after a healthy idle poll, not merely a ready notification.
+        // An agent that exits as soon as it connects must not loop forever.
+        else this.retried = false
       } catch { /* An optional background probe cannot establish that the worker exited. */ }
     },
     suggest() {
@@ -1420,8 +1524,11 @@ export default {
       <div v-else-if="messages.length" class="meta"><span v-if="tools">调用 {{ tools }} 个工具</span><span v-if="elapsed"><Icon name="history"/>{{ elapsed }}秒</span><button class="open-changes" v-if="thread" :class="{compact:changeSummary}" @click="showChanges=true"><Icon name="changes"/>文件变更</button></div>
     </section>
     <div v-if="!follow && messages.length" class="jump"><button class="icon-btn" title="回到最新消息" @click="follow=true; scroll()"><Icon name="down"/></button></div>
-    <ChangeTree v-if="changeSummary" :hidden="!!showChanges" :key="thread" :snapshot="changeSummary" :active="trackingChanges || changeSummary.revision !== revision"
-      @open="showChanges={path:$event}" @batch="showChanges={batch:$event,snapshot:changeSummary}"/>
+    <button v-if="changeSummary && !showChanges" class="review-bar change-summary" title="审阅文件变更" @click="showChanges=true">
+      <Icon name="changes"/><span>已更改 {{ changeSummary.count }} 个文件</span>
+      <b v-if="changeSummary.added" class="added">+{{ changeSummary.added }}</b><b v-if="changeSummary.removed" class="deleted">−{{ changeSummary.removed }}</b>
+      <small v-if="changeSummary.truncated">部分</small><Icon name="down"/>
+    </button>
     <aside class="activity" v-if="(currentPlan || activeAgents.length) && !permissions.length" aria-label="本轮进度">
       <div v-if="currentPlan" class="plan"><Todo :entries="currentPlan.entries" :elapsed="elapsed"/></div>
       <button v-for="m in activeAgents" class="worker" :key="m.id" :title="'查看子代理 · '+m.text" @click="revealAgent(m)">
@@ -1446,21 +1553,14 @@ export default {
       <div class="skill-chips" v-if="selectedSkills.length">
         <button v-for="skill in selectedSkills" :key="skill.id" :title="'移除 '+skill.name" :disabled="pending" @click="toggleSkill(skill.id)"><Icon name="skill"/><span>{{ skill.name }}</span><Icon name="close"/></button>
       </div>
-      <textarea ref="input" v-model="draft" rows="2" :placeholder="stopping ? '取消中，可以继续编辑草稿' : busy && !operation ? '输入消息，回车加入队列' : '输入消息 · 拖入工作区文件或粘贴图片'" aria-label="消息" @input="suggest" @keydown="key"></textarea>
+      <textarea ref="input" v-model="draft" rows="2" :placeholder="stopping ? '取消中，可以继续编辑草稿' : busy && !operation ? '输入消息，回车加入队列' : '输入消息 · @ 引用文件或文件夹，粘贴图片'" aria-label="消息" @input="suggest" @keydown="key"></textarea>
       <div class="bar">
-        <div class="session-pickers">
-          <button class="mode" :title="'切换模式 · ' + (!dead && mode?.current || pickerHint)" :disabled="!canChoose" :aria-expanded="menu==='config' && picker==='mode'" @click.stop="openPicker('mode')"><Icon name="tune"/><span>{{ !dead && mode?.current || '模式' }}</span><Icon name="down"/></button>
-          <button class="selector" :title="'选择 Agent · '+selected" :disabled="pending || !!operation" :aria-expanded="menu==='agent'" @click.stop="toggleMenu"><Icon name="agent"/><span>{{ selected || '选择 Agent' }}</span></button>
-          <button class="model" :title="'选择模型 · ' + (model?.current || pickerHint)" :disabled="!canChoose" :aria-expanded="menu==='config' && picker==='model'" @click.stop="openPicker('model')"><span>{{ modelLabel }}</span><Icon name="down"/></button>
-          <button v-if="settings.length && !dead" class="icon-btn options" title="会话设置与推理强度" :disabled="!canChoose" :aria-expanded="menu==='config' && !picker" @click.stop="openPicker()"><Icon name="more"/></button>
-        </div>
+        <button ref="model" class="model" :title="'会话设置 · '+selected+' · '+modelLabel" :aria-label="modelLabel+'，会话设置'" :disabled="pending || !!operation || reading" :aria-expanded="sessionOpen" @click.stop="sessionOpen ? closeSettings() : openSettings()" @keydown.down.prevent="openSettings()"><span>{{ modelLabel }}</span><Icon name="down"/></button>
         <div class="agent-actions">
-          <button v-if="operation==='connect'" class="connect" title="取消连接" @click="disconnect"><Icon name="stop"/>连接中</button>
-          <button v-else-if="!busy && (!connected || dead)" class="connect" :disabled="!canChoose" title="连接 Agent 并读取会话选项" @click="control('connect',{agent:{name:selected}})"><Icon name="connect"/>{{ dead ? '重连' : '连接' }}</button>
-          <button v-if="connected && !dead" class="approval" role="switch" :aria-checked="autoApprove" :disabled="!canChoose" title="仅本次连接，自动批准工具请求，包括子代理、删除和危险命令" @click="autoApprove=!autoApprove; menu=false">免审批</button>
+          <button v-if="operation==='connect'" class="icon-btn connect" title="取消连接" aria-label="连接中，取消连接" @click="disconnect"><Icon name="stop"/></button>
+          <button v-else-if="!busy && (!connected || dead)" class="icon-btn connect" :disabled="!canChoose" :title="(dead ? '重连' : '连接')+' · '+selected" @click="control('connect',{agent:{name:selected}})"><Icon name="connect"/></button>
           <button class="usage" :class="{full:percent>=90}" :title="usageTitle" :aria-label="'上下文窗口 · ' + usageTitle" :aria-expanded="menu==='usage'" @click.stop="menu=menu!=='usage' && 'usage'; if (menu) refreshOptions()">
             <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" opacity=".25"/><circle v-if="usage" cx="10" cy="10" r="8" pathLength="100" :stroke-dasharray="Math.min(percent,100)+' 100'"/></svg>
-            <span>{{ usage ? percent+'%' : '上下文' }}</span>
           </button>
           <button class="icon-btn extras" title="工具与扩展" :disabled="pending || reading" :aria-expanded="menu==='tools' || menu==='skills'" @click.stop="menu=menu!=='tools' && 'tools'; if (menu) refreshOptions()"><Icon name="skill"/></button>
           <button v-if="busy && !operation && draft.trim()" class="icon-btn enqueue" title="加入队列 · Enter" :disabled="pending || stopping || attaching" @click="send()"><Icon name="send"/></button>
@@ -1496,18 +1596,19 @@ export default {
           <span>{{ s.name }}<small>{{ s.description }}</small></span><Icon v-if="skillIds.includes(s.id)" name="check"/>
         </button>
       </div>
-      <div class="menu card" v-else-if="menu==='agent'" @click.stop>
-        <small v-if="locked">请在新对话或新窗口切换 Agent</small>
-        <div v-for="a in agents" :key="a.name" class="item">
-          <button :disabled="locked" @click="selectAgent(a.name)"><Icon name="agent"/><span>{{ a.name }}</span><Icon v-if="selected===a.name" name="check"/></button>
-          <button class="icon-btn" :title="'编辑 '+a.name" @click="edit(a)"><Icon name="tune"/></button>
-        </div>
-        <button @click="edit(null)"><Icon name="plus"/>添加 Agent</button>
-        <button :disabled="opening" @click="openWindow()"><Icon name="window"/>新窗口</button>
-      </div>
-      <div v-else-if="menu==='config'" class="menu card session-options" :class="{choosing:setting}" @click.stop>
-        <template v-if="setting">
-          <button class="menu-title" @click="configId=''; picker=''; selection=null"><Icon name="back"/>{{ setting.label }}</button>
+      <div v-else-if="sessionOpen" ref="session" class="menu card session-options" :class="{choosing:menu==='config' && setting && !dead}" @click.stop @keydown.down.prevent="focusSession()" @keydown.up.prevent="focusSession(-1)">
+        <template v-if="menu==='agent'">
+          <button class="menu-title" @click="openSettings()"><Icon name="back"/>Agent</button>
+          <small v-if="locked">请在新对话或新窗口切换 Agent</small>
+          <div v-for="a in agents" :key="a.name" class="item">
+            <button :disabled="locked" @click="selectAgent(a.name)"><Icon name="agent"/><span>{{ a.name }}</span><Icon v-if="selected===a.name" name="check"/></button>
+            <button class="icon-btn" :title="'编辑 '+a.name" @click="edit(a)"><Icon name="tune"/></button>
+          </div>
+          <button @click="edit(null)"><Icon name="plus"/>添加 Agent</button>
+          <button :disabled="opening" @click="openWindow()"><Icon name="window"/>新窗口</button>
+        </template>
+        <template v-else-if="setting && !dead">
+          <button class="menu-title" @click="openSettings()"><Icon name="back"/>{{ setting.label }}</button>
           <div class="choices">
             <small v-if="setting.description">{{ setting.description }}</small>
             <button v-for="opt in setting.options" :key="opt.value" :aria-pressed="opt.value===(selection ?? setting.currentValue)" @click="selectOption(opt.value)">
@@ -1515,12 +1616,17 @@ export default {
               <Icon v-if="opt.value===(selection ?? setting.currentValue)" name="check"/>
             </button>
           </div>
-          <div v-if="setting!==mode" class="actions"><button @click="menu=false">取消</button><button class="primary" :disabled="selection===null" @click="configure">确认</button></div>
+          <div v-if="setting!==mode" class="actions"><button @click="closeSettings">取消</button><button class="primary" :disabled="selection===null" @click="configure">确认</button></div>
         </template>
-        <small v-else-if="picker">当前 Agent 暂未提供{{ picker==='mode' ? '模式' : '模型' }}选项</small>
         <template v-else>
-          <small>会话设置</small>
-          <button v-for="c in settings" :key="c.id" :title="c.name" @click="configId=c.id"><b>{{ c.label }}</b><span>{{ c.current }}</span><Icon name="down"/></button>
+          <button class="selector" @click="openAgents"><b>Agent</b><span>{{ selected || '选择 Agent' }}</span><Icon name="down"/></button>
+          <template v-if="connected && !dead">
+            <button v-for="c in settings" :key="c.id" class="setting" :title="c.name" :disabled="!canChoose" @click="openSettings(c.id)"><b>{{ c.label }}</b><span>{{ c.current }}</span><Icon name="down"/></button>
+            <small v-if="!model">当前 Agent 暂未提供模型选项</small>
+            <button class="approval" role="switch" :aria-checked="autoApprove" :disabled="!canChoose" @click="autoApprove=!autoApprove">免审批<span>{{ autoApprove ? '已开启' : '已关闭' }}</span></button>
+            <small>仅本次连接，开启后自动批准工具请求，包括子代理、删除和危险命令。</small>
+          </template>
+          <button v-else :disabled="!canChoose" @click="control('connect',{agent:{name:selected}})"><Icon name="connect"/>{{ dead ? '重连' : '连接' }}</button>
         </template>
       </div>
       <div v-else-if="menu==='commands' && suggestions.length" class="menu card commands" ref="commands" @click.stop>
@@ -1529,7 +1635,7 @@ export default {
         </button>
       </div>
     </div>
-    <Changes v-if="showChanges" :initial="showChanges" :key="thread+revision" :call="call" :thread="thread" :revision="revision" :active="trackingChanges" @summary="setSummary" @close="showChanges=false"/>
+    <Changes v-if="showChanges" :key="thread+revision" :call="call" :thread="thread" :revision="revision" :active="trackingChanges" @summary="setSummary" @close="showChanges=false"/>
     <Extensions v-if="editingExtensions" :agent="selected" :options="extensions" :call="call" @close="editingExtensions=false" @saved="savedExtensions"/>
     <div class="shade" v-if="history" @click.self="history=null">
       <div class="dialog card records" @scroll="recordMenu=null">

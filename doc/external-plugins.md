@@ -17,7 +17,7 @@
 
 1. 进入「设置 → 插件管理」，看顶部「当前内核」的主机、系统和架构。列表只显示这台主机当前账户已安装的外部插件，第一次打开可能为空。
 2. 点「＋ 安装插件 → 官方插件」。选「文件」（`files`）或「AI 对话」（`acp`），核对 ID 和版本，点「安装」。一次装一个。
-3. **已有本地 ZIP 时**，直接将 `files.zip`、`acp.zip`、`terminal.zip` 或 `ports.zip` 中的一个拖到「插件管理」页面，无需解压。检查预览中的名称、ID、版本和目标内核，确认无误后点「安装」。没有现成包可[自己打包](#5-从源码打包仓库插件)或[下载手动构建产物](#用-github-actions-打包和发布)。
+3. **已有本地 ZIP 时**，直接将 `files.zip`、`acp.zip`、`gitforge.zip`、`terminal.zip` 或 `ports.zip` 中的一个拖到「插件管理」页面，无需解压。检查预览中的名称、ID、版本和目标内核，确认无误后点「安装」。没有现成包可[自己打包](#5-从源码打包仓库插件)或[下载手动构建产物](#用-github-actions-打包和发布)。
 4. 手动新装默认停用。打开卡片右侧的开关，也可点卡片进入详情，在右上角启用。打开工作区文件夹，查看自动出现的[文件树](#第一次使用文件插件)或点击左侧的[AI 对话](../plugins/acp/README.md#第一次使用)。找不到卡片时清空搜索、切到「全部」，再点「重新扫描」。
 
 ### 配置和使用插件
@@ -198,6 +198,14 @@
 5. 右键单击 `demo.go`，选「复制相对路径」，粘贴到文本框里会得到 `src/demo.go`。「复制路径」则包含工作区的完整路径。选「重命名」时会选中扩展名前的部分，按 Esc 可取消。新建和重命名只填一个名称。
 6. 右键选「搜索工作区文本」，输入 `demo` 并按回车，点结果跳到匹配位置，点「返回」回到文件树。搜索读取已保存的文件。其他程序改动了目录时，右键选「刷新文件树」。
 
+使用配套桌面与 Files 1.9.0 时，文件树标记新增和未跟踪（A）、修改（M）、重命名（R）、冲突（U）与忽略（!）。目录汇总子项状态。已删除文件（D）可在树顶「文件变更」里查看。右键有标记且未忽略的文件，选「查看变更」直达差异。页面按已暂存和未暂存分别比较 HEAD、索引和磁盘。未跟踪文件以新增内容显示。此页只读，对话快照的接受和撤销仍在 AI 对话中完成。关闭折行后，长行底部显示可拖动的水平滚动条。Markdown 代码块、宽表格和差异页也可横向滚动。
+
+在文件预览中点击 Markdown 链接或聚焦后按 Enter。相对路径以当前文件所在目录为起点，只能打开当前工作区内的文件。例如 `[下载](../README.md#如何下载)` 会打开上一级目录中的 README 并定位到「如何下载」。点击页内章节链接可在当前预览中跳转。AI 对话 1.22.0 可在本条回复内跳转到章节，点工作区文件定位到编辑器，点文件夹展开文件树。支持 `@` 引用目录和直接预览工作区图片。
+
+两处的 HTTP 和 HTTPS 链接都会先显示系统确认框，允许后由桌面所在电脑的默认浏览器打开。外部图片不会自动下载。先升级桌面，再更新对应内核上的插件。旧桌面不能处理内嵌对话的网页跳转，文件预览的跳转也需要新版桌面。
+
+Git 需安装在内核所在主机的常见系统路径。未安装、非仓库、`.git` 指向外置目录或仓库配置了 `clean`、`process` 外部过滤器时，仍能正常浏览文件。状态缓存 2 秒，右键「刷新文件树」可立即重读。只读页面最多列出 4096 项，每个文件最多显示 128 KiB 差异，截断时会提示。
+
 **复制或移动**需要在同一个工作区内操作。先保存文件，右键文件或目录选「复制」或「剪切」，再右键目标文件夹选「粘贴」。要粘贴到根目录，可右键空白处。选择「剪切」后，原件会留在原处，直到粘贴成功。已打开的标签会跟随新路径。在原目录粘贴副本时，`demo.go` 会复制为 `demo copy.go`。粘贴到其他目录遇到同名项会停止，不覆盖原文件。
 
 复制需要新版桌面和 `files` 1.1.0 或更高版本。一次最多复制 128 MiB、4096 项（包括所选项），子目录和文件深度不超过 32 层，处理预算为 6 秒。含链接或特殊文件的目录不支持复制。移动要求源和目标在同一文件系统。
@@ -240,16 +248,16 @@
 
 在源码根目录运行 `go -C plugins/files test -count=1 ./...` 和 `go test -count=1 ./pages`，可复查以下行为。
 
-- [插件进程测试](../plugins/files/main_test.go)用模拟宿主确认页面注册请求，再在临时工作区调用文件方法。[文件操作测试](../plugins/files/files_test.go)覆盖路径限制、并发保存、版本冲突和中文搜索位置。开发自己的文件页时，参照[注册流程和文件接口](internal-plugins.md#注册原生文件编辑器)。
+- [插件进程测试](../plugins/files/main_test.go)在临时工作区调用文件方法，检查 Git 着色、刷新和只读差异。[文件操作测试](../plugins/files/files_test.go)覆盖路径限制、并发保存、版本冲突和中文搜索位置。开发自己的文件页时，参照[注册流程和文件接口](internal-plugins.md#注册原生文件编辑器)。
 - [编辑器测试](../pages/code_syntax_test.go)覆盖 Go、Python、TypeScript、JSON 和 Dockerfile 的语法识别，以及行号、缩进、括号配对、中文补全和 CRLF 换行往返。[查找测试](../pages/code_find_test.go)覆盖匹配导航、正则分组替换、行列跳转和只读保护。
-- [中间页集成测试](../pages/code_page_integration_test.go)把插件安装到临时本机内核，验证工作区直接显示文件树，用键盘输入并保存，再检查切换工作目录、外部修改冲突、关闭保护和重新打开文件后的跳转。测试没有连接真实 SSH 服务器。
+- [中间页集成测试](../pages/code_page_integration_test.go)把插件安装到临时本机内核，验证文件树、编辑与保存、工作区切换、冲突与关闭保护，并用另一个插件打开文件变更页，检查路径校验和标签复用。测试没有连接真实 SSH 服务器。
 
 ## 让文件编辑器和 AI 对话并排显示
 
 1. 使用支持多区域页面的桌面版本。在「设置 → 插件管理」确认当前内核，分别从「官方插件」安装「文件」和「AI 对话」，或依次将 `files.zip` 和 `acp.zip` 拖到插件管理页，分别检查预览后确认安装。
 2. 启用两个插件。装过旧版时，结束相关会话后可[直接更新](#检查更新和卸载)。
 3. 打开工作目录，中间会显示文件树。点「AI 对话」，右侧出现对话。点对话右上角的加号，在同一区域新建独立对话。也可以点左上角的位置菜单，选择在中间、右侧或底部新建。每个区域可打开多个标签，点标题切换，点 × 关闭，标签太多时用左右箭头或滚轮切换。
-4. macOS 和 Windows 桌面都能直接显示网页。Windows 若显示「在浏览器中打开」，请检查 WebView2 运行时。实际发送消息前，在内核所在电脑安装并登录所选的 Agent，见 [ACP 配置与测试](../plugins/acp/README.md)。
+4. macOS 和 Windows 桌面都能直接显示网页。Windows 若显示「在浏览器中打开」，请检查 WebView2 运行时。点输入框下方的模型名称可选择 Agent、模型、模式和免审批设置。首次连接会自动安装 OpenCode，其他 Agent 需在内核所在电脑自行安装。登录要求见 [ACP 配置与测试](../plugins/acp/README.md)。
 
 右键工作区文件夹，或点该行的「…」，选择「新建对话」。发出第一条消息后，目录下会显示标题和时间。点标题回到该对话，点标题旁的「…」可以置顶、取消置顶、重命名、创建分支、归档或删除。创建分支只复制本地消息，两个会话仍共用工作区文件。归档记录可从「对话历史 → 查看归档」恢复。置顶的记录排在前面，每个目录显示前 10 条，更多记录从「查看更多对话…」打开。删除前需要确认，正在回复的对话请先停止。历史保存在内核所在电脑的插件数据目录，SSH 对话记录留在远端。详见[对话恢复和保存范围](../plugins/acp/README.md#从工作区继续对话)。
 
@@ -533,6 +541,7 @@ Compress-Archive -LiteralPath "$pkg\plugin.json", "$pkg\hello.exe" -DestinationP
 | AI 对话 | `make acp` | `go run ./packaging acp` | `dist/plugins/acp/` 和 `dist/plugins/acp.zip` |
 | 终端 | `make terminal` | `go run ./packaging terminal` | `dist/plugins/terminal/` 和 `dist/plugins/terminal.zip` |
 | 端口映射 | `make ports` | `go run ./packaging plugin ports` | `dist/plugins/ports/` 和 `dist/plugins/ports.zip` |
+| Git | `make gitforge` | `go run ./packaging plugin gitforge` | `dist/plugins/gitforge/` 和 `dist/plugins/gitforge.zip` |
 | 所有仓库插件及官方索引 | `make plugins` | `go run ./packaging plugins` | 每个插件的目录、ZIP 和一份 `dist/plugins/plugins.json` |
 
 打包器按清单发现插件。使用 `go run ./packaging plugin <id>` 单独构建。插件目录的可选 `build.json` 声明 `cgo` 适用的系统、`strip`、`windowsGUI` 和 `assetsSHA256`。终端使用仓库里的 xterm.js 和尺寸适配扩展，打包和打开终端标签时均核对摘要。资源缺失或校验失败时，请重新安装完整的插件包。升级依赖时在 `plugins/terminal/` 执行 `go run update_assets.go`，核对资源、许可证和 `build.json`。
@@ -668,7 +677,7 @@ Windows ARM64 包则要放入实际编译的 `hello.exe`，清单写成下面这
 
 桌面从本机已安装的插件中提取清单、匹配 Linux 架构的原生入口和[支持的静态资源](../internal/store/export.go)。清单声明的 PNG 图标也会一并传输。主题包只传清单和可选图标。自定义插件若需要其他资源，请使用完整 ZIP 手动安装。缺少对应架构的程序时，请改用包含 Linux 入口的包。同步不复制本机的 Config、Data、Logs、Agent 程序、登录信息或会话历史。使用 AI 对话前，请在服务器上安装并登录 Agent。
 
-例如，Apple 芯片 Mac 本机使用 `darwin-arm64`。连接 Linux x86-64 时要用 **`linux-amd64`**，连接 Linux ARM 服务器时要用 **`linux-arm64`**。已有 `files.zip`、`acp.zip`、`terminal.zip` 或 `ports.zip` 可直接[选择安装来源](#选择一种安装来源)。
+例如，Apple 芯片 Mac 本机使用 `darwin-arm64`。连接 Linux x86-64 时要用 **`linux-amd64`**，连接 Linux ARM 服务器时要用 **`linux-arm64`**。已有 `files.zip`、`acp.zip`、`gitforge.zip`、`terminal.zip` 或 `ports.zip` 可直接[选择安装来源](#选择一种安装来源)。
 
 ### 在桌面电脑上为 Linux 构建 hello
 
@@ -731,11 +740,11 @@ Compress-Archive -LiteralPath "$remotePkg\plugin.json", "$remotePkg\hello" -Dest
 1. 确认仓库已启用 Actions，默认分支已有该工作流。用有运行权限的账号进入 **Actions → Build and release → Run workflow**，选待验证的分支，再点 **Run workflow**。
 2. 打开本次运行。`verify` 在 Ubuntu 上执行 `go test ./packaging ./internal/releases` 和 `make test-plugins`，再构建 Linux 内核和 Windows amd64 桌面。验证通过后，`package` 在 macOS 上构建插件和服务端，用刚打好的 ZIP 测试安装流程，运行插件管理界面的自动化测试，再生成桌面安装包。若失败，查看首个失败步骤的日志，先核对插件清单和入口路径。
 3. 两项通过后，在运行摘要的 **Artifacts** 下载 `AplaResearch`，解压外层下载包。先检查下表中的文件，再在解压目录执行 `shasum -a 256 -c sha256sums`（macOS）或 `sha256sum --check sha256sums`（Linux）。Windows 可用 PowerShell 的 `Get-FileHash .\files.zip -Algorithm SHA256` 计算所选文件的摘要，与 `sha256sums` 中对应行核对。
-4. 按[桌面下载说明](../README.md#如何下载)选择并解压桌面 ZIP。启动应用后，将内层所需的 `files.zip`、`acp.zip`、`terminal.zip` 或 `ports.zip` 逐个拖到插件管理页，分别检查预览后确认安装。手动运行不会改变桌面读取的官方列表。
+4. 按[桌面下载说明](../README.md#如何下载)选择并解压桌面 ZIP。启动应用后，将内层所需的 `files.zip`、`acp.zip`、`gitforge.zip`、`terminal.zip` 或 `ports.zip` 逐个拖到插件管理页，分别检查预览后确认安装。手动运行不会改变桌面读取的官方列表。
 
 | 文件 | 包含内容 | 本地构建位置 |
 | --- | --- | --- |
-| `<id>.zip` | 每个插件一份，当前有 `files.zip`、`acp.zip`、`terminal.zip` 和 `ports.zip`，每份含六个平台入口 | `dist/plugins/` |
+| `<id>.zip` | 每个插件一份，当前有 `files.zip`、`acp.zip`、`gitforge.zip`、`terminal.zip` 和 `ports.zip`，每份含六个平台入口 | `dist/plugins/` |
 | `plugins.json` | 同一批插件的版本、文件名和 SHA-256 | `dist/plugins/` |
 | `AplaResearch-<系统>-<架构>.zip` | `darwin` 和 `windows` 各有 `amd64`、`arm64` 两种。每包带本机内核和两种 Linux SSH 内核 | `dist/desktop/` |
 | `apla-core-<系统>-<架构>.zip` | 独立服务端，`darwin`、`linux`、`windows` 各有 `amd64`、`arm64` 两种。桌面自动部署的 SSH 目标仍限 Linux | `dist/servers/` |
@@ -819,19 +828,41 @@ done
 
 反调失败时先检查同一 `id` 的 `error.code` 和 `error.message`。例如，传入标量参数会收到 `-32602`，宿主拒绝额外字段或存储作用域无效时会收到 `-32000`。插件仍需使用原业务请求的 ID 回复调用方。详见[反调校验与错误处理](../sdk/rpc/call.go)。
 
+### 从其他插件打开文件变更
+
+先更新桌面，再在目标内核安装并启用 Files 1.8.0。Files 1.7.0 只支持 Git 变更。更早的桌面不支持固定编辑器作为公开注册目标。已启用的 JSON-RPC 插件可在当前工作区向桌面反调以下方法。
+
+~~~jsonl
+{"jsonrpc":"2.0","id":"review","method":"apla.plugins.registerTab","params":{"plugin":"files","id":"files","params":{"kind":"changes","path":"src/main.go"}}}
+{"jsonrpc":"2.0","id":"review","result":{"ok":true}}
+~~~
+
+省略 `path` 可打开整个工作区的列表。传入路径时使用 `/` 分隔的工作区相对路径。重复打开复用当前工作区的变更标签并重新定位。成功回包表示桌面接受了打开请求。若目标已经没有变更，页面会提示。调用方只能指定 `kind` 和可选的 `path`，不会收到文件内容，也无法借此暂存或还原文件。
+
+对于对话审阅等已有差异正文的场景，使用 `patch`。由调用方生成 24 位十六进制的 `group` 区分各个窗口和会话。桌面限定整个注册参数在 128 KiB 以内，需计入 JSON 转义开销。回包与上例相同。
+
+~~~jsonl
+{"jsonrpc":"2.0","id":"snapshot","method":"apla.plugins.registerTab","params":{"plugin":"files","id":"files","params":{"kind":"patch","group":"1234567890abcdef12345678","path":"src/main.go","diff":"@@ -1 +1 @@\n-old\n+new\n","binary":false,"truncated":false}}}
+~~~
+
+同一工作区、来源插件和分组复用一个只读标签，展示最近一次收到的快照，标题旁标出来源。路径必须是有效的工作区相对路径。二进制文件传空字符串作为 `diff`。页面只接收 `files.take` 消息，不读取磁盘、不运行 Git，也不执行传入的内容。只传递用户选择的、已脱敏的差异，不要传入凭据或撤销信息。快照不会随磁盘更新，请从来源插件重新打开以刷新。
+
 ### 固定中间标签与公开注册
 
 在清单中使用 `"sidebar":{"buttons":[{"id":"ports","title":"端口映射","region":"tab"}]}` 即可提供中间一级标签。点击仍触发 `sidebar.activate`，插件用 `apla.layout.registerPage` 注册同名的 `tab` 页面。省略 `region` 时仍是左侧按钮。
 
-若按钮 ID 与插件 ID 相同，其他插件可通过 `apla.plugins.registerTab` 请求该插件的 `<插件ID>.register` 方法。宿主校验工作区、调用方和目标安装版本，传递 `{"caller":"来源插件ID","params":{...}}`，拒绝自调用与递归注册。目标插件负责校验业务字段。见[注册端口映射](../plugins/ports/README.md#从其他插件注册映射)。
+若按钮 ID 与插件 ID 相同，或目标插件通过 `editor:true` 提供同名固定编辑器，其他插件可通过 `apla.plugins.registerTab` 请求该插件的 `<插件ID>.register` 方法。宿主校验工作区、调用方和目标安装版本，传递 `{"caller":"来源插件ID","params":{...}}`，拒绝自调用与递归注册。目标插件负责校验业务字段。见[注册端口映射](../plugins/ports/README.md#从其他插件注册映射)。
 
-中间网页可在 `registerPage` 指定可选的 `data` 对象（最多 16 KiB），并在 `methods` 声明 `<插件ID>.take`。页面通过 `apla.call('<插件ID>.take', {})` 按顺序取出一条数据，没有数据时返回 `null`。每页最多排队 16 条，数据随页面销毁。不要把取到的数据作为自动执行的授权。
+中间网页可在 `registerPage` 指定可选的 `data` 对象（新版桌面最多 128 KiB，旧版最多 16 KiB），并在 `methods` 声明 `<插件ID>.take`。页面通过 `apla.call('<插件ID>.take', {})` 按顺序取出一条数据，没有数据时返回 `null`。每页最多排队 16 条，数据随页面销毁。不要把取到的数据作为自动执行的授权。
 
 `apla.connection.sshInfo` 只返回活跃连接的公开信息。无连接时 `connections` 是空数组。连接 ID 随重连改变，不提供身份凭据、私钥路径或主机指纹，也不授予 SSH 操作权限。
 
 ### 申请工作区文档和 SSH 通道
 
+- 在 HTML 或 Vue 页面 `methods` 中声明 `workspace.openEditor`，用户点击时调用 `await apla.call('workspace.openEditor', {path:'src/main.go', line:12, column:5})`。只传路径和可选的行列（从 1 开始，列需同时给出行）。支持工作区相对路径、工作区内绝对路径及本机形式的 `file:///` 路径。桌面在当前工作区选取唯一启用的固定编辑器，通过 `<插件ID>.identify` 校验路径和类型。文件交给同一编辑器打开，目录在文件树中展开选中。返回 `{"ok":true}` 表示已交给编辑器，后续读取错误由编辑器显示。不会向调用方返回内容。越界、无编辑器、提供方不唯一、操作冲突或页面绑定失效均拒绝。
+- 本机独立窗口的启动页可同时声明 `workspace.editorBridge` 和 `workspace.openEditor`。调用 `await apla.call('workspace.editorBridge', {})` 获取仅允许定位的临时回环地址，通过私有管道交给本机子进程。使用与页面相同的 JSON POST 请求，`Origin` 为该地址的源，方法只能是 `workspace.openEditor`。不得记录、持久化、转发给远端或通过代理、重定向发送。原页面关闭后地址失效。SSH 页面直接调用 `workspace.openEditor`。
 - 在 HTML 或 Vue 页面 `methods` 中声明 `workspace.openDocument`，用 `await apla.call('workspace.openDocument', {path: 'notes.txt'})` 请求打开工作区文档。桌面检查页面归属、工作区和文件类型，用户在系统弹窗中确认后才打开。SSH 工作区只取不超过 640 KiB 的临时副本，不写回服务器。链接解析和图片预览由插件负责。
+- 打开网页须在页面 `methods` 中声明 `workspace.openURL`。页面可在用户点击时调用 `await apla.call('workspace.openURL', {url: 'https://example.org/'})`。只传绝对 HTTP(S) 网址，最长 4096 字节，不能嵌入用户名、密码或控制字符。桌面根据当前绑定取得身份、工作区和安装版本，每次单独确认完整网址，确认后再次校验。浏览器启动成功返回 `{"ok":true}`，不读取网页内容。取消、绑定失效、非法地址或启动失败会拒绝请求。
 - 两端内核均须启用 ID 和版本相同、清单声明 `"peer":true` 的 JSON-RPC 插件。可见且已保活的中间页在 `sshMethod` 和 `methods` 中声明同一个本插件方法，不能用 `.take` 或 `.badge`。本机工作区可选当前窗口已登录的服务器，SSH 工作区仅可连接所属服务器与本机。
 - 例如在调用参数中加入 `"ssh":{"id":"连接ID","server":"alice@lab","serverPort":22,"local":{"operation":"listen","host":"127.0.0.1","port":0,"preferred":8080},"remote":{"operation":"dial","host":"127.0.0.1","port":8080,"preferred":0}}`。`local` 始终代表桌面所在主机。系统弹窗展示两端操作。用户核准后，插件在原调用中把相同的 `ssh` 对象传给 `apla.connection.channel`。桌面复查页面、版本和连接，每次批准只可申请一次。
 - 调用方取得 `{port,secret,remote}`，在 10 秒内通过回环端口兑换一次性票据。`remote` 标记调用方是否在 SSH 工作区。对端内核以 `--apla-peer` 启动已安装的插件，通过 `APLA_PEER_REQUEST` 提供对端操作。对端进程使用标准输入输出通信。桌面只桥接数据流，不向插件交付 SSH 登录凭据。端点校验和票据格式见 [sshchannel](../sdk/sshchannel/protocol.go)，使用示例见[端口映射](../plugins/ports/README.md)。

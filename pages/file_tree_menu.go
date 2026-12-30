@@ -13,7 +13,8 @@ import (
 
 var fileActionIcons = map[string]*widget.Icon{
 	"file": navIcon(icons.ContentAdd), "folder": addFolderIcon,
-	"toggle": folderIcon, "open": treeFileIcon,
+	"viewChanges": navIcon(icons.ActionCompareArrows),
+	"toggle":      folderIcon, "open": treeFileIcon,
 	"cut": navIcon(icons.ContentContentCut), "copy": navIcon(icons.ContentContentCopy), "paste": navIcon(icons.ContentContentPaste),
 	"path": navIcon(icons.ContentLink), "relative": navIcon(icons.ActionSubject),
 	"search": navIcon(icons.ActionSearch), "refresh": refreshIcon, "collapse": navIcon(icons.NavigationUnfoldLess),
@@ -43,6 +44,16 @@ func (d *Desktop) fileMenuButton(id, title string, enabled, open bool, click fun
 				click()
 			}
 		})(g)
+	}
+}
+
+func (t *fileTree) canOpenChanges(n *fileNode) bool {
+	return t.changes && (n == t.root || !n.Dir && n.decoration.Tone != "" && n.decoration.Tone != "ignored")
+}
+
+func (t *fileTree) openChanges(request treeRequest, n *fileNode) {
+	if t.canOpenChanges(n) {
+		request("openChanges", map[string]string{"path": n.rel()}, nil, func() {})
 	}
 }
 
@@ -77,6 +88,9 @@ func (t *fileTree) actions(g C, d *Desktop, p *codePage) []contextAction {
 		add("toggle", title, func() { t.selectNode(p, n) })
 	} else {
 		add("open", d.tr("打开", "Open"), func() { p.openFile(n.rel(), 0, 0) })
+		if t.canOpenChanges(n) {
+			add("viewChanges", d.tr("查看变更", "View Changes"), func() { t.openChanges(p.request, n) })
+		}
 	}
 	separator()
 	if n != t.root {

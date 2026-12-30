@@ -42,15 +42,19 @@ var (
 
 // Page owns a single listener. Its URL is valid until Close.
 type Page struct {
-	url    string
-	theme  *themeFeed
-	drag   *dragFeed
-	leases *pageLeases
-	close  func()
+	url, editorURL string
+	theme          *themeFeed
+	drag           *dragFeed
+	leases         *pageLeases
+	close          func()
 }
 
 // URL returns the page's absolute URL including its random path and trailing slash.
 func (p *Page) URL() string { return p.url }
+
+// EditorURL grants only workspace.openEditor for a local child window.
+// Never log or persist it, or share the full page URL with a child.
+func (p *Page) EditorURL() string { return p.editorURL }
 
 // Close cancels requests and stops serving without waiting for callbacks.
 // It may be called repeatedly, concurrently, or from a callback.
@@ -109,6 +113,11 @@ func openPage(source string, methods []string, call func(context.Context, string
 		drag:   dragFeed{key: rand.Text()},
 		leases: pageLeases{ctx: ctx, active: make(map[string]context.CancelFunc)},
 	}
+	var editorURL string
+	if allowed["workspace.openEditor"] && allowed["workspace.editorBridge"] {
+		h.editorPath = "/editor-" + rand.Text()
+		editorURL = "http://" + h.host + h.editorPath
+	}
 	srv := &http.Server{
 		Handler: h, BaseContext: func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
@@ -116,10 +125,11 @@ func openPage(source string, methods []string, call func(context.Context, string
 	}
 	go srv.Serve(listener)
 	return &Page{
-		url:    "http://" + h.host + h.path,
-		theme:  &h.theme,
-		drag:   &h.drag,
-		leases: &h.leases,
+		url:       "http://" + h.host + h.path,
+		editorURL: editorURL,
+		theme:     &h.theme,
+		drag:      &h.drag,
+		leases:    &h.leases,
 		close: sync.OnceFunc(func() {
 			cancel()
 			h.drag.disconnect(nil)
@@ -130,14 +140,14 @@ func openPage(source string, methods []string, call func(context.Context, string
 }
 
 type handler struct {
-	host, path, source string
-	html               *htmlPage
-	allowed            map[string]bool
-	call               func(context.Context, string, json.RawMessage) (json.RawMessage, error)
-	slots              chan struct{}
-	theme              themeFeed
-	drag               dragFeed
-	leases             pageLeases
+	host, path, source, editorPath string
+	html                           *htmlPage
+	allowed                        map[string]bool
+	call                           func(context.Context, string, json.RawMessage) (json.RawMessage, error)
+	slots                          chan struct{}
+	theme                          themeFeed
+	drag                           dragFeed
+	leases                         pageLeases
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -151,9 +161,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	headers.Set("X-DNS-Prefetch-Control", "off")
 	headers.Set("Content-Type", "application/json; charset=utf-8")
 
-	// Match the raw path without cleaning, decoding or redirecting it. Nothing
-	// outside this page's private prefix is routed.
+	// Match only the private page prefix or its exact editor-only endpoint.
+	// Never clean, decode or redirect either path.
 	file, ok := strings.CutPrefix(r.RequestURI, h.path)
+	if h.editorPath != "" && r.RequestURI == h.editorPath {
+		file, ok = "call", true
+	}
 	if !ok || r.Host != h.host || r.Context().Err() != nil {
 		fail(w, http.StatusNotFound, "页面不存在")
 		return
@@ -253,7 +266,7 @@ func (h *handler) invoke(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "无效的页面请求")
 		return
 	}
-	if !h.allowed[req.Method] {
+	if !h.allowed[req.Method] || r.RequestURI == h.editorPath && req.Method != "workspace.openEditor" {
 		fail(w, http.StatusForbidden, "页面未注册此方法")
 		return
 	}

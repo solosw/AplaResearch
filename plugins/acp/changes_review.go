@@ -20,6 +20,30 @@ const changeReviewSchema = `
  CREATE TABLE IF NOT EXISTS change_live (
  chat TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
  binary INTEGER NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL, PRIMARY KEY(chat,revision,path));
+ CREATE TABLE IF NOT EXISTS change_live_info (
+ chat TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, guard TEXT NOT NULL, fingerprint BLOB NOT NULL,
+ token TEXT NOT NULL, PRIMARY KEY(chat,revision,path));
+ CREATE TRIGGER IF NOT EXISTS change_live_info_clear AFTER DELETE ON change_live BEGIN
+ DELETE FROM change_live_info WHERE chat=OLD.chat AND revision=OLD.revision AND path=OLD.path;
+ END;
+ CREATE TABLE IF NOT EXISTS change_final_token (
+ chat TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, token TEXT NOT NULL,
+ PRIMARY KEY(chat,revision,path));
+ CREATE TRIGGER IF NOT EXISTS change_final_next AFTER UPDATE OF revision ON chats BEGIN
+ DELETE FROM change_final_token WHERE chat=OLD.id;
+ END;
+ CREATE TRIGGER IF NOT EXISTS change_final_delete AFTER DELETE ON chats BEGIN
+ DELETE FROM change_final_token WHERE chat=OLD.id;
+ END;
+ CREATE TABLE IF NOT EXISTS change_rebase (
+ serial INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL,
+ content BLOB, UNIQUE(chat,revision,path));
+ CREATE TRIGGER IF NOT EXISTS change_rebase_finish AFTER UPDATE OF baseline ON change_turns WHEN NEW.baseline IS NULL BEGIN
+ DELETE FROM change_rebase WHERE chat=OLD.chat AND revision=OLD.revision;
+ END;
+ CREATE TRIGGER IF NOT EXISTS change_rebase_delete AFTER DELETE ON change_turns BEGIN
+ DELETE FROM change_rebase WHERE chat=OLD.chat AND revision=OLD.revision;
+ END;
  CREATE TRIGGER IF NOT EXISTS change_live_finish AFTER UPDATE OF baseline ON change_turns WHEN NEW.baseline IS NULL BEGIN
  DELETE FROM change_live WHERE chat=OLD.chat AND revision=OLD.revision;
  END;
@@ -72,6 +96,7 @@ func claimChangeReview(db *sql.DB, s *changeSnapshot) error {
 
 type changeStamp struct {
 	Parent, ID string
+	Security   string `json:",omitempty"`
 	Mode       os.FileMode
 	Modified   int64
 }
@@ -95,7 +120,7 @@ func reviewablePath(rel string) bool {
 	return true
 }
 
-func changeGuardFor(root os.FileInfo, file changeFile, a, b changeContent) string {
+func changeGuardFor(root string, file changeFile, a, b changeContent) string {
 	if !reviewablePath(file.Path) {
 		return ""
 	}
@@ -103,10 +128,10 @@ func changeGuardFor(root os.FileInfo, file changeFile, a, b changeContent) strin
 	if file.Status == "deleted" {
 		stamp = a.Stamp
 	}
-	if stamp.ID == "" || file.Status == "modified" && (a.Stamp.ID == "" || a.Stamp.Parent != b.Stamp.Parent || a.Stamp.Mode != b.Stamp.Mode) {
+	if root == "" || stamp.ID == "" || file.Status == "modified" && (a.Stamp.ID == "" || a.Stamp.Parent != b.Stamp.Parent || a.Stamp.Mode != b.Stamp.Mode || a.Stamp.Security != b.Stamp.Security) {
 		return ""
 	}
-	raw, _ := json.Marshal(changeGuard{Root: changeIdentity(root), File: stamp})
+	raw, _ := json.Marshal(changeGuard{Root: root, File: stamp})
 	return string(raw)
 }
 
@@ -121,11 +146,13 @@ func reviewChange(workspace string, p params) (any, error) {
 		return nil, err
 	}
 	defer db.Close()
-	lock, err := threadLock(workspace, p.Thread)
-	if err != nil {
-		return nil, err
+	if p.Kind != "conversation" {
+		lock, err := threadLock(workspace, p.Thread)
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Close()
 	}
-	defer lock.Close()
 	// historyDB uses BEGIN IMMEDIATE. A concurrent prompt cannot start between
 	// the ownership check and the filesystem operation, even in another process.
 	tx, err := db.Begin()
@@ -164,16 +191,29 @@ func reviewChange(workspace string, p params) (any, error) {
  ON CONFLICT(chat,revision,path) DO UPDATE SET review=excluded.review,guard=''`, p.Thread, p.Revision, p.Value, state); err != nil {
 		return nil, err
 	}
+	return commitReview(tx, workspace, p, file, guard, old, now)
+}
+
+// A failed backup cleanup is reported to the caller, but the restored file
+// must no longer be offered for undo.
+type undoCleanupError struct{ error }
+
+func commitReview(tx *sql.Tx, workspace string, p params, file changeFile, guard, old, now string) (any, error) {
+	var warning error
 	if p.Action == "undo" {
-		if err = applyChangeUndo(workspace, file, guard, old, now, true); err != nil {
-			return nil, err
+		warning = applyChangeUndo(workspace, file, guard, old, now, true)
+		if _, ok := warning.(*undoCleanupError); warning != nil && !ok {
+			return nil, warning
 		}
 	}
-	if err = tx.Commit(); err != nil {
+	if err := tx.Commit(); err != nil {
 		if p.Action == "undo" {
-			return nil, errors.New("文件已撤销，但审阅状态保存失败，请检查文件")
+			return nil, errors.Join(errors.New("文件已恢复，但审阅状态保存失败，请检查文件"), warning)
 		}
 		return nil, err
+	}
+	if warning != nil {
+		return nil, warning
 	}
 	return true, nil
 }

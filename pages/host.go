@@ -42,6 +42,7 @@ type hostCall struct {
 	folder                    json.RawMessage
 	channel                   json.RawMessage
 	tab                       *tabRequest
+	editor                    *editorRequest
 	reply                     chan hostReply
 }
 
@@ -135,6 +136,11 @@ func (d *Desktop) callHost(ctx context.Context, client *link.Client, pluginID, m
 	if err != nil {
 		return nil, err
 	}
+	return d.submitHost(call)
+}
+
+func (d *Desktop) submitHost(call hostCall) (json.RawMessage, error) {
+	ctx, client := call.ctx, call.client
 	select {
 	case d.hostCalls <- call:
 		d.invalidate()
@@ -150,7 +156,7 @@ func (d *Desktop) callHost(ctx context.Context, client *link.Client, pluginID, m
 		if reply.err == nil && call.tab != nil {
 			return d.callTab(call)
 		}
-		if reply.err == nil && method == "apla.connection.channel" && call.channel != nil {
+		if reply.err == nil && call.method == "apla.connection.channel" && call.channel != nil {
 			grant := ctx.Value(sshGrantKey{}).(*sshGrant)
 			return grant.openPeer(call)
 		}
@@ -227,6 +233,9 @@ func (d *Desktop) dispatchHost(call hostCall) (json.RawMessage, error) {
 	if caller, nested := call.ctx.Value(tabCallerKey{}).(string); nested && (w == nil || !w.currentUISource(call.ctx, caller) || call.method == "apla.plugins.registerTab") {
 		return nil, errors.New("不允许递归注册标签或使用失效的调用方")
 	}
+	if call.editor != nil {
+		return d.showEditor(w, call)
+	}
 	if call.ui != nil || call.folder != nil {
 		// UI registrations must never follow the foreground across a session switch.
 		if w == nil || d.sessionChanging(w) || !w.currentUISource(call.ctx, call.pluginID) {
@@ -278,8 +287,9 @@ func (d *Desktop) dispatchHost(call hostCall) (json.RawMessage, error) {
 			return nil, errors.New("标签注册需要稳定的工作区会话")
 		}
 		target := call.tab.Plugin
+		key := uiKey(w, target, target)
 		if target == call.pluginID || target != call.tab.ID || !w.currentUISource(call.ctx, target) ||
-			findUI(d.eventsFor(w).tabs, uiKey(w, target, target)) == nil {
+			(findUI(d.eventsFor(w).tabs, key) == nil && !findUI(w.ui, key).pinnedEditor()) {
 			return nil, errors.New("目标必须是其他已启用插件声明的同名固定标签")
 		}
 		return nil, nil // callHost invokes the authorized target off the window thread.

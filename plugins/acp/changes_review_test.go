@@ -65,7 +65,7 @@ func TestChangesReviewAfterFork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" && !reviewFiles(t, root, p)[p.Value].CanUndo {
+	if !reviewFiles(t, root, p)[p.Value].CanUndo {
 		t.Fatal("copying a transcript invalidated the last file review")
 	}
 	reviewTurn(t, root, params{Thread: branch["id"], Revision: 1}, func() { reviewWrite(t, root, "note.txt", "second") })
@@ -94,7 +94,7 @@ func TestChangesReview(t *testing.T) {
 	})
 	files := reviewFiles(t, root, p)
 	for name, file := range files {
-		allowed := runtime.GOOS != "windows" && (name == "note.txt" || name == "nested/added.txt" || name == "nested/deleted.txt" || name == "kept.txt")
+		allowed := name == "note.txt" || name == "nested/added.txt" || name == "nested/deleted.txt" || name == "kept.txt"
 		if file.Review != "" || file.CanUndo != allowed {
 			t.Fatalf("unexpected review state %+v", file)
 		}
@@ -121,9 +121,6 @@ func TestChangesReview(t *testing.T) {
 	}
 	if text, err := os.ReadFile(filepath.Join(root, keep.Value)); err != nil || string(text) != "kept" {
 		t.Fatal(text, err)
-	}
-	if runtime.GOOS == "windows" {
-		return
 	}
 	for _, name := range []string{"note.txt", "nested/deleted.txt", "nested/added.txt"} {
 		p.Value = name
@@ -209,14 +206,20 @@ func TestChangesReviewConflicts(t *testing.T) {
 				_, err = db.Exec("DELETE FROM change_review")
 				db.Close()
 			case "chmod":
-				err = os.Chmod(file, 0755)
+				if runtime.GOOS == "windows" {
+					// Windows only honors the owner's write bit.
+					err = os.Chmod(file, 0400)
+					t.Cleanup(func() { os.Chmod(file, 0600) })
+				} else {
+					err = os.Chmod(file, 0755)
+				}
 			case "stale-inode":
 				if err = os.Rename(file, file+".old"); err == nil {
 					reviewWrite(t, root, rel, want)
 				}
 			}
 			if err != nil {
-				if runtime.GOOS == "windows" {
+				if link, ok := err.(*os.LinkError); ok && runtime.GOOS == "windows" && link.Op == "symlink" {
 					t.Skip(err)
 				}
 				t.Fatal(err)
@@ -226,6 +229,11 @@ func TestChangesReviewConflicts(t *testing.T) {
 			}
 			if actual, err := os.ReadFile(file); err != nil || string(actual) != want {
 				t.Fatal(string(actual), err)
+			}
+			if kind == "chmod" && runtime.GOOS == "windows" {
+				if info, err := os.Stat(file); err != nil || info.Mode().Perm()&0200 != 0 {
+					t.Fatal("rollback did not preserve read-only attribute", err)
+				}
 			}
 			if reviewFiles(t, root, p)[rel].CanUndo {
 				t.Fatal("advertised unsafe rollback")

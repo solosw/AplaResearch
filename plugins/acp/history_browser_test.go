@@ -27,17 +27,17 @@ const until = async condition => {
 }
 const input = text => { const box=el('textarea'); box.value=text; box.dispatchEvent(new Event('input')) }
 ;(async()=>{
- await until(()=>el('.selector')?.textContent.includes('Demo') && !el('[title="对话历史"]').disabled)
+ await until(()=>el('.model')?.title.includes('Demo') && !el('[title="对话历史"]').disabled)
  if (!sessionStorage.getItem('reopened')) {
   input('保留草稿');el('[title="对话历史"]').click()
   await until(()=>el('.record'))
   el('.record').click()
   await until(()=>el('article.text')?.textContent.includes('这是回复'))
   if(el('textarea').value || el('.permission')) throw Error('crossed draft or permissions')
-  await until(()=>el('.usage span').textContent==='0%'&&!el('.model').disabled)
-  input('继续');el('.model').click()
-  await until(()=>el('.menu-title')?.textContent.includes('模型'))
-  if(el('.usage span').textContent!=='0%' || el('textarea').value!=='继续') throw Error('wrong live context or draft')
+  await until(()=>el('.usage').title.includes('0 / 200')&&!el('.model').disabled)
+  input('继续');el('.model').click();await until(()=>el('.setting'))
+  el('.setting').click();await until(()=>el('.menu-title')?.textContent.includes('模型'))
+  if(!el('.usage').title.includes('0 / 200') || el('textarea').value!=='继续') throw Error('wrong live context or draft')
   el('.model').click();await until(()=>!el('.send').disabled);el('.send').click()
   await until(()=>el('article.notice'))
   sessionStorage.setItem('reopened','true'); location.reload();return
@@ -131,11 +131,11 @@ const until = async condition => {
  throw Error(condition.toString() + ' ' + el('.records input')?.value + ' ' + document.body.innerText)
 }
 ;(async()=>{
- await until(()=>el('.selector') && !el('[title="对话历史"]').disabled)
+ await until(()=>el('.model') && !el('[title="对话历史"]').disabled)
  await until(()=>el('.alert')?.textContent.includes('未找到启动程序'))
  el('[title="Agent 设置"]').click();await until(()=>el('.dialog input'))
  const name=el('.dialog input');name.value='测试名称';name.dispatchEvent(new Event('input'))
- el('.dialog .primary').click();await until(()=>el('.selector').textContent.includes('测试名称')&&!el('[title="对话历史"]').disabled)
+ el('.dialog .primary').click();await until(()=>el('.model').title.includes('测试名称')&&!el('[title="对话历史"]').disabled)
  await until(()=>el('.alert')?.textContent.includes('配置已保存。未找到启动程序'))
  const draft=el('.composer textarea');draft.value='保留草稿';draft.dispatchEvent(new Event('input'))
  const more=async label=>{

@@ -129,7 +129,8 @@ if err := registerNotes(desktop); err != nil {
 | 方法 | `params` 示例 | 成功时的 `result` 示例 |
 | --- | --- | --- |
 | `files.identify` | `{"paths":["notes.txt"]}`，Files 1.5.0 起提供 | `{"items":[{"path":"notes.txt","name":"notes.txt","kind":"file","size":42,"mime":"text/plain"}]}` |
-| `files.list` | `{"path":""}` 列出根目录，子目录传相对路径 | `{"entries":[{"name":"demo.go","dir":false}]}` |
+| `files.list` | `{"path":""}` 列出根目录，子目录传相对路径 | `{"entries":[{"name":"demo.go","dir":false}],"changes":true,"decorations":{"demo.go":{"tone":"modified","badge":"M"}}}` |
+| `files.openChanges` | `{"path":"demo.go"}`，传空字符串查看整个工作区 | `{"ok":true}`，提供方通过 `apla.layout.registerPage` 打开变更页 |
 | `files.read` | `{"path":"demo.go"}` | `{"text":"package demo","revision":"…"}` |
 | `files.write` | `{"path":"demo.go","text":"package app","revision":"…"}` | `{"revision":"…"}`，返回写入后的版本 |
 | `files.create` | `{"path":"new.go","dir":false}` 新建空文件，建目录时传 `true` | `{"ok":true}` |
@@ -141,11 +142,17 @@ if err := registerNotes(desktop); err != nil {
 
 本机与 SSH 远端使用同一协议。所有文件方法都要求已打开工作目录。插件以所在内核提供的 `APLA_WORKSPACE` 为根，`path` 和 `to` 只传用 `/` 分隔的相对路径。搜索结果的行、列从 1 开始，列按 Unicode 码点计数。`truncated:true` 表示只返回部分结果。[文本和搜索限制](external-plugins.md#快捷键与使用范围)同样适用于远端。
 
+文件树的 `entries` 只表示名称和类型。可选的 `decorations` 按当前目录直属子项名称索引。`tone` 可取 `added`、`modified`、`deleted`、`conflict` 或 `ignored`。可选 `badge` 为 `A`、`M`、`D`、`R`、`U` 或 `!`。目录状态由提供方汇总。缺少装饰时清除旧颜色，保留选择和折叠状态。
+
+根目录返回 `changes:true` 表示实现了 `<插件ID>.openChanges`，桌面才显示树顶入口和有标记且未忽略文件的右键入口。该提供方应接受根目录 `list` 的可选 `refresh:true` 以绕过缓存。桌面在保存后及文件树可见时约每 15 秒按需重读可见行的目录标记。所有调用绑定当前工作区、提供方和版本。旧提供方仍可只返回 `entries`。跨插件打开页面须走[固定标签公开注册](external-plugins.md#固定中间标签与公开注册)。
+
 表中的 `…` 代表实际版本值。写入已有文件时传完整正文和最近一次读取或保存返回的 `revision`。示例插件按原始字节（含 BOM）计算 SHA-256，提交前再次核对版本。遇到冲突先保留编辑内容，重新读取并合并，再用新版本保存。
 
 ### 加载编译后的 HTML 页面
 
-Vue、其他前端框架和纯 HTML 可以共用 `kind: "html"`。桌面只在网页首次显示时启动该页的本地服务和 WebView。安装、启用、注册未显示的页面，以及只使用 Go 原生控件、设置表单和编辑器都不会启动网页。编辑器中的 Markdown 预览会在打开时使用 WebView，返回源码后释放。
+Vue、其他前端框架和纯 HTML 可以共用 `kind: "html"`。桌面只在网页首次显示时启动该页的本地服务和 WebView。安装、启用、注册未显示的页面，以及只使用 Go 原生控件、设置表单和编辑器都不会启动网页。编辑器中的 Markdown 预览会在打开时使用 WebView，返回源码后释放。预览只接受当前草稿生成的链接编号。工作区相对路径交给同一编辑器的文件提供方，网页通过 `workdocument.OpenURL` 在本机逐次确认。HTML 和 Vue 页面可声明并调用 [`workspace.openURL`](external-plugins.md#申请工作区文档和-ssh-通道)。该方法仅由桌面处理，关闭页面、替换插件或工作区绑定失效后旧授权不可复用。
+
+系统打开文档的接口无法选中编辑器标签、定位行列或展开目录。页面可通过 [`workspace.openEditor`](external-plugins.md#申请工作区文档和-ssh-通道) 在活动工作区内定位。桌面按绑定和版本异步调用唯一编辑器的 `identify`，回到窗口线程复核页面、工作区和编辑器，再复用原标签及草稿。独立窗口可通过本机页面的 `workspace.editorBridge` 获取限于定位的地址。两个方法只供声明过的页面调用，不属于内核 RPC。原有 `workspace.openDocument` 仍保留系统确认。
 
 在插件包根目录放置 `dist/index.html` 和相邻的 `dist/assets/`。也可把多个独立入口放在 `static/` 的不同子目录中。Vite 构建时设置 `base: './'`，或执行 `vite build --base=./`。所有资源都使用相对路径，包含懒加载的模块和 CSS 引用的字体。把 Vue 运行时一起打包，并让应用自行挂载。宿主不会再加载一份 Vue。
 
@@ -188,7 +195,7 @@ JSON-RPC 插件在处理侧栏点击等请求时发送以下一行，然后等�
 - JSON-RPC 插件通过清单 `"groupMethod":"<插件ID>.open"` 声明分组标签，不能同时声明 `editor:true`。首次打开或点「＋」时，桌面用 `{}` 调用该方法。插件用不同 ID 注册 `region:"tab"` 页面，桌面按插件和工作区分组，恢复上次选中的子标签。
 - 子标签在 `methods` 中声明 `<插件ID>.badge` 后，可通过 `apla.call` 上报 `increment`（0 到 100）、`state`（`running`、`done` 或 `failed`）或 `reset:true`。例如[终端](../plugins/terminal/page.js)自己统计输出换行并判断退出状态。
 - HTML 或 Vue 页面注册时声明 `background:true` 且有活动保活时，关闭中间、右侧或底部标签会转入工作区的「后台任务」，继续保留原视图和保活。用户选择「结束」或页面被销毁时，宿主会尝试调用关闭方法，并传入相同的参数。插件自行结束进程后可执行 `await release?.()` 注销保活，此时宿主不再发送关闭请求。进程仍需实现失联后的超时清理。
-- macOS 使用 WKWebView，Windows 使用 WebView2。每个页面都有独立视图，切换同一工作区的标签或折叠底部面板不会清空计数。Windows 缺少运行时或初始化失败时可用浏览器打开。切换工作区会保留各自的页面实例。关闭普通标签或工作区、停用插件或注销页面会断开相应页面服务，需要持久化的内容请提前保存。后台页面的 SSH 重连条件见[插件生命周期](external-plugins.md#插件生命周期)。
+- macOS 使用 WKWebView，Windows 使用 WebView2。嵌入视图禁用浏览器默认右键菜单，页面仍可通过 `contextmenu` 事件实现自己的菜单。每个页面都有独立视图，切换同一工作区的标签或折叠底部面板不会清空计数。Windows 缺少运行时或初始化失败时可用浏览器打开。切换工作区会保留各自的页面实例。关闭普通标签或工作区、停用插件或注销页面会断开相应页面服务，需要持久化的内容请提前保存。后台页面的 SSH 重连条件见[插件生命周期](external-plugins.md#插件生命周期)。
 - 只改已有页面的标题时，调用 `apla.layout.updatePage`，传 `{"id":"counter-right","title":"第二轮计数"}`。该接口仅操作本插件在当前工作区的页面，返回 `{"ok":true}`。页面不存在时不会新建，已打开的页面保留当前选中状态和内容。
 
 ### 为左中右三栏注册拖拽事件

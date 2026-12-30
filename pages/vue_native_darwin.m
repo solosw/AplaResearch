@@ -46,6 +46,12 @@
         config.websiteDataStore = [[kit classNamed:@"WKWebsiteDataStore"] nonPersistentDataStore];
         config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
         config.allowsAirPlayForMediaPlayback = NO;
+        // Cancel WebKit's menu after the page's own context menu handlers run.
+        WKUserScript *noMenu = [[[kit classNamed:@"WKUserScript"] alloc]
+            initWithSource:@"window.addEventListener('contextmenu', event => event.preventDefault())"
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO];
+        [config.userContentController addUserScript:noMenu];
+        [noMenu release];
         _web = [[[kit classNamed:@"WKWebView"] alloc] initWithFrame:frame configuration:config];
         [config release];
         _web.navigationDelegate = self;

@@ -23,9 +23,10 @@ type profile struct {
 }
 
 type params struct {
+	EditorBridge                                     string          `json:"editorBridge,omitempty"`
 	Theme                                            json.RawMessage `json:"theme,omitempty"`
 	Kind, ID, Folder, Window, Text, Region, Instance string
-	Action, Value, Draft                             string
+	Action, Value, Draft, Token                      string
 	AutoApprove                                      bool
 	Agent                                            profile
 	Skills                                           []string

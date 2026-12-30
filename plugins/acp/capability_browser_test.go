@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +37,9 @@ globalThis.apla={...apla,async call(method,p){
  await until(()=>release && document.querySelector('.progress')?.textContent.includes('正在下载 OpenCode'))
  document.querySelector('.connect').click()
  await until(()=>resets===1&&!document.querySelector('.progress')&&!document.querySelector('.connect')?.disabled)
- document.querySelector('.connect').click()
+ document.querySelector('.model').click();await until(()=>document.querySelector('.selector'))
+ if(connections!==1 || !document.querySelector('.selector').textContent.includes('OpenCode'))throw Error('offline settings')
+ document.querySelector('.session-options button:last-child').click()
  await until(()=>document.querySelector('.connected')?.textContent.includes('OpenCode'))
  if(document.querySelector('.progress')||connections!==2)throw Error('incorrect retry state')
  await apla.call('test.done',{ok:true})
@@ -211,21 +212,24 @@ attachments.mounted=function(){host=this;mount.call(this)}
  const el=s=>document.querySelector(s)
  const check=(ok,msg)=>{if(!ok)throw Error(msg+' '+document.body.innerText)}
  const until=async f=>{for(let i=0;i<250;i++){if(f())return;await new Promise(r=>setTimeout(r,15))}check(false,String(f))}
- await until(()=>el('.mode')&&!el('.mode').disabled)
+ const openSettings=async()=>{await until(()=>host?.connected&&!host.pending);el('.model').click();await until(()=>el('.approval'))}
+ await openSettings()
  check(host.autoApprove && !host.thread,'unexpected default or thread created during handshake')
  host.draft='保留草稿'
  const approval=()=>el('.approval')?.getAttribute('aria-checked')
  check(approval()==='true','unexpected default authorization')
+ const config=host.config
+ host.receive({kind:'config',config:[]});await until(()=>!el('.setting'))
  el('.approval').click();await until(()=>approval()==='false')
- el('.mode').click();await until(()=>el('.choices button'))
+ el('.approval').click();await until(()=>approval()==='true')
+ host.receive({kind:'config',config});await until(()=>el('.setting'))
+ el('.approval').click();await until(()=>approval()==='false')
+ el('.setting').click();await until(()=>el('.choices button'))
  check(!el('.choosing .actions'),'extra mode confirmation')
  el('.choices button:first-child').click();await until(()=>!el('.choosing'))
- el('.mode').click();await until(()=>el('.choices button:last-child'))
- el('.choices button:last-child').click();await until(()=>el('.mode span').textContent==='Bypass'&&!host.pending)
- check(approval()==='false','mode switch reset independent approval')
- host.receive({kind:'config',config:[]})
- el('.approval').click();await until(()=>approval()==='true')
- el('.approval').click();await until(()=>approval()==='false')
+ await openSettings();el('.setting').click();await until(()=>el('.choices button:last-child'))
+ el('.choices button:last-child').click();await until(()=>host.mode?.current==='Bypass'&&!host.pending)
+ check(!host.autoApprove,'mode switch reset independent approval')
  host.busy=true;host.elapsed=3
  host.receive({kind:'user',text:'检查'})
  host.receive({kind:'plan',entries:[{content:'检查依赖',status:'completed'},{content:'运行测试',status:'in_progress'}]})
@@ -303,8 +307,10 @@ attachments.mounted = function(){ host=this; mount.call(this) }
  await until(()=>host?.connected && !host.pending)
  host.draft='test'
  await host.send()
- await until(()=>el('.keep-all') && !el('.keep-all').disabled)
+ await until(()=>el('.change-summary'))
+ check(!el('.change-tree')&&!el('.keep-all'),'inline tree or bulk actions')
  check(el('.review-bar span').textContent==='已更改 3 个文件' && el('.review-bar .added').textContent==='+16' && el('.review-bar .deleted').textContent==='−7','totals')
+ await click('.change-summary');await until(()=>el('.keep-all') && !el('.keep-all').disabled)
  check(all('.tree-name').map(e=>e.textContent).join('|')==='ruoyi_html|editor|editor-citation-navigation.mjs|editor-script-characters.mjs|tests|chat-send-refresh-browser.mjs','tree order')
  check(all('.tree-folder').length===3 && all('.tree-type[data-type=js]').length===3 && all('.tree-row .modified').length===3 && all('.tree-row .deleted').length===2,'file badges')
  check(all('.file')[0].querySelector('.added').textContent==='+9' && all('.file')[1].querySelector('.deleted').textContent==='−3','file stats')
@@ -317,13 +323,11 @@ attachments.mounted = function(){ host=this; mount.call(this) }
  await click('.directory');check(!el('.file'),'parent collapse')
  await click('.directory');check(all('.file').length===1,'lost nested state')
  await click('[title="ruoyi_html/editor/"]')
- if(!el('.undo-all').disabled){
-   await click('.undo-all');await click('.changes .actions button:first-child');await until(()=>!el('.changes'))
-   check(all('.file').length===3,'cancelled undo removed files')
-   await click('.undo-all');await click('.undo-all-confirm')
-   await until(()=>el('.changes [role=alert]')?.textContent.includes('已处理 1 个文件'))
-   check(all('.file').length===2,'unsafe undo continued after conflict')
- }
+ await click('.undo-all');await click('.changes .actions button:first-child');await until(()=>el('.changes .file'))
+ check(all('.file').length===3,'cancelled undo removed files')
+ await click('.undo-all');await click('.undo-all-confirm')
+ await until(()=>el('.changes [role=alert]')?.textContent.includes('已处理 1 个文件'))
+ check(all('.file').length===2,'unsafe undo continued after conflict')
  await click('.keep-all');await until(()=>!el('.change-tree')&&!el('.changes'))
  check(el('#error').hidden,'Vue error')
  await apla.call('test.done',{ok:true})
@@ -342,7 +346,6 @@ attachments.mounted = function(){ host=this; mount.call(this) }
 		reviewWrite(t, root, b, strings.Repeat("two\n", 5))
 		reviewWrite(t, root, c, "unchanged\nnew\nnew\n")
 	})
-	reviewWrite(t, root, b, "manual edit")
 	runChatBrowser(t, browser, "636,720", source("standalone-window", "")+exercise, func(ctx context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 		var p params
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -358,6 +361,12 @@ attachments.mounted = function(){ host=this; mount.call(this) }
 		case "chat.poll":
 			return json.RawMessage(`{"busy":false,"after":2,"events":[{"kind":"ready","text":"Demo"}]}`), nil
 		case "chat.changes", "chat.reviewChange":
+			if m == "chat.reviewChange" && p.Value == a && p.Action == "undo" {
+				// Change the next file after the list was shown, while the batch runs.
+				if err := os.WriteFile(filepath.Join(root, b), []byte("manual edit"), 0600); err != nil {
+					return nil, err
+				}
+			}
 			result, err := (&chat{workspace: root}).call(ctx, m, p)
 			if err != nil {
 				return nil, err
@@ -366,14 +375,101 @@ attachments.mounted = function(){ host=this; mount.call(this) }
 		}
 		return nil, errors.New("unexpected RPC: " + m)
 	}, "HOME="+home)
-	want := strings.Repeat("original\n", 4)
-	if runtime.GOOS == "windows" {
-		want = strings.Repeat("one\n", 9)
-	}
-	for path, value := range map[string]string{a: want, b: "manual edit", c: "unchanged\nnew\nnew\n"} {
+	want, next := strings.Repeat("original\n", 4), "manual edit"
+	for path, value := range map[string]string{a: want, b: next, c: "unchanged\nnew\nnew\n"} {
 		if data, err := os.ReadFile(filepath.Join(root, path)); err != nil || string(data) != value {
 			t.Fatalf("unexpected content after review %s: %s %v", path, data, err)
 		}
+	}
+}
+
+func TestLiveReviewBrowser(t *testing.T) {
+	browser, home := os.Getenv("APLA_VUE_BROWSER"), os.Getenv("HOME")
+	if browser == "" {
+		t.Skip("set APLA_VUE_BROWSER to run")
+	}
+	root, _ := extensionFixture(t)
+	log, _, err := beginTurn(root, params{Agent: profile{Name: "Demo"}, Text: "review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	s, err := beginChanges(root, log.id, log.revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		reviewWrite(t, root, name, "changed")
+	}
+	s.sample(s.initial)
+	const exercise = `
+let host
+const mount = attachments.mounted
+attachments.mounted = function(){ host=this; mount.call(this) }
+;(async()=>{
+ const el=s=>document.querySelector(s)
+ const until=async f=>{for(let i=0;i<250;i++){if(f())return;await new Promise(r=>setTimeout(r,15))}throw Error(String(f)+' '+document.body.innerText)}
+ const click=async s=>{await until(()=>el(s)&&!el(s).disabled);el(s).click();await host.$nextTick()}
+ await until(()=>host?.connected && !host.pending)
+ host.draft='test';await host.send()
+ await click('.change-summary');await click('.file')
+ await until(()=>el('.changes [role=status]') && el('.changes').textContent.includes('只读快照'))
+ await click('.keep');await until(()=>!el('[title="a.txt"]') && el('.file'))
+ await click('.file');await until(()=>el('.diff') && el('.keep'))
+ await click('.undo');await new Promise(r=>setTimeout(r,3200));await click('.undo-confirm')
+ await until(()=>el('.file') && !el('[title="b.txt"]'))
+ await click('.keep-all');await until(()=>!el('.changes')&&!el('.change-summary'))
+ if(!host.busy || !el('#error').hidden) throw Error('reply ended or Vue error')
+ await apla.call('test.done',{ok:true})
+})().catch(e=>apla.call('test.done',{error:String(e)}))
+`
+	runChatBrowser(t, browser, "390,680", source("acp-workbench-chat-right", "right")+exercise, func(ctx context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
+		var p params
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		switch m {
+		case "chat.info":
+			return json.Marshal(map[string]any{"agents": []profile{{Name: "Demo"}}, "preferred": "Demo", "workspace": root})
+		case "chat.extensions", "chat.connect":
+			return json.RawMessage("{}"), nil
+		case "chat.send":
+			return json.Marshal(map[string]any{"thread": log.id, "revision": log.revision, "after": 1})
+		case "chat.poll":
+			if p.Thread != "" {
+				return json.RawMessage(`{"busy":true,"after":1,"events":[]}`), nil
+			}
+			return json.RawMessage(`{"busy":false,"after":0,"events":[{"kind":"ready","text":"Demo"}]}`), nil
+		case "chat.changes":
+			v, err := conversationChanges(root, p)
+			if err != nil {
+				return nil, err
+			}
+			if p.Value != "" && p.Action != "preview" {
+				return nil, errors.New("missing preview")
+			}
+			if p.Value == "a.txt" && v.Detail != nil {
+				v.Detail["opened"] = true
+				delete(v.Detail, "diff")
+			}
+			return json.Marshal(v)
+		case "chat.reviewChange":
+			result, err := reviewChange(root, p)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(result)
+		}
+		return nil, errors.New("unexpected RPC: " + m)
+	}, "HOME="+home)
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := conversationChanges(root, params{Thread: log.id}); err != nil || v.Count != 0 {
+		t.Fatal(v, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "b.txt")); !os.IsNotExist(err) {
+		t.Fatal("live undo failed", err)
 	}
 }
 
@@ -428,12 +524,10 @@ func TestChatExtensionsBrowser(t *testing.T) {
  await click('article.subagent summary');check(el('.subagent details').open,'cannot expand child')
  await until(()=>el('.review-bar')?.textContent.includes('已更改 2 个文件'))
  check(el('.review-bar .added').textContent==='+2' && el('.review-bar .deleted').textContent==='−1','wrong file counts')
- await click('.review-bar');await until(()=>!el('.tree-rows'))
- await click('.review-bar');await click('.change-tree .file')
+ check(!el('.tree-rows'),'inline tree')
+ await click('.change-summary');await click('.changes .change-tree .file')
  await until(()=>el('.diff .added'));check(!el('.diff script')&&el('.diff').textContent.includes('+<script>two')&&el('.diff').textContent.includes('-base')&&!el('.diff').textContent.includes('-one'),'bad aggregate diff')
- if(el('.undo')){
-   await click('.undo');await click('.changes .actions button:first-child');await click('.undo');await click('.undo-confirm')
- } else await click('.keep')
+ await click('.undo');await click('.changes .actions button:first-child');await click('.undo');await click('.undo-confirm')
  await until(()=>el('.changes .file')&&!el('[title="file.txt"]'))
  check(!el('.changes select')&&el('.review-bar').textContent.includes('已更改 1 个文件'),'review did not update totals')
  await click('[title="other.txt"]');await click('.keep')
@@ -496,11 +590,7 @@ func TestChatExtensionsBrowser(t *testing.T) {
 			return nil, errors.New("unexpected RPC: " + m)
 		}
 	}, "HOME="+browserHome)
-	wantText := "base\n"
-	if runtime.GOOS == "windows" {
-		wantText = "<script>two\n"
-	}
-	for path, want := range map[string]string{"file.txt": wantText, "other.txt": "keep"} {
+	for path, want := range map[string]string{"file.txt": "base\n", "other.txt": "keep"} {
 		data, err := os.ReadFile(filepath.Join(workspace, path))
 		if err != nil || string(data) != want {
 			t.Errorf("review %s: %s %v", path, data, err)
@@ -526,39 +616,45 @@ func TestCapabilityBrowser(t *testing.T) {
  const type=text=>{box().value=text;box().dispatchEvent(new Event('input'))}
  const key=key=>box().dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}))
  function fits(s){const b=el(s).getBoundingClientRect();check(b.width>0&&b.height>0&&b.left>=0&&b.right<=innerWidth&&b.top>=0&&b.bottom<=innerHeight,'clipped '+s)}
- await until(()=>el('.connected')&&!el('.mode').disabled)
- for (const s of ['.mode','.model','.usage','.selector']) fits(s)
- type('草稿');el('.mode').click()
+ const settings=async()=>{await until(()=>el('.connected')&&!el('.model').disabled);el('.model').click();await until(()=>el('.approval'))}
+ const setting=name=>all('.setting').find(e=>e.querySelector('b').textContent===name)
+ const press=(target,key)=>target.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}))
+ await until(()=>el('.connected')&&!el('.model').disabled)
+ for (const s of ['.model','.usage','.extras','.send']) fits(s)
+ check(el('.bar').textContent.trim()==='First','expected only model name')
+ type('草稿');press(el('.model'),'ArrowDown');await until(()=>document.activeElement===el('.selector'))
+ press(document.activeElement,'ArrowDown');await until(()=>document.activeElement===setting('模式'))
+ press(document.activeElement,'Escape');await until(()=>!el('.session-options')&&document.activeElement===el('.model'))
+ await settings();setting('模式').click()
  await until(()=>el('.menu-title')?.textContent.includes('模式'))
- await until(()=>el('.usage span').textContent==='0%')
+ await until(()=>el('.usage').title.includes('0 / 100'))
  check(!el('.choosing .actions'),'mode requires confirmation')
- fits('.approval');fits('.choices')
+ fits('.choices')
  check(el('.choices').clientHeight>=20,'no room for choices')
  el('.session-options button[aria-pressed=false]').click()
- await until(()=>el('.mode span').textContent==='计划'&&!el('.mode').disabled)
+ await until(()=>!el('.session-options')&&!el('.model').disabled)
  el('.usage').click();await until(()=>el('.context-detail')?.textContent.includes('0 / 100 tokens'));fits('.context-detail')
  el('.usage').click()
  check(box().value==='草稿'&&!el('article'),'connect consumed draft')
- for (const s of ['.options','.selector','.send','.composer textarea']) fits(s)
+ for (const s of ['.model','.extras','.send','.composer textarea']) fits(s)
  if(innerWidth<=340){
    el('.top-toggle').click(); await until(()=>el('.top-actions.expanded')); fits('.top-actions'); fits('[title="新窗口"]')
    el('.top-toggle').click(); await until(()=>!el('.top-actions.expanded'))
  }
- for(const s of ['.mode','.model','.usage','.selector','.mode span','.model span']) fits(s)
+ for(const s of ['.model','.usage','.model span']) fits(s)
  check(el('.bar').scrollWidth<=el('.bar').clientWidth,'toolbar overflow')
+ await settings();check(setting('模式').textContent.includes('计划'),'mode update')
  el('.approval').click();await until(()=>el('.approval').getAttribute('aria-checked')==='false')
  el('.selector').click();await until(()=>all('.item').length===2)
  all('.item button:first-child')[1].click()
- await until(()=>el('.selector').textContent.includes('Other')&&el('.options')&&!el('.options').disabled)
- check(el('.mode span').textContent==='默认'&&el('.usage span').textContent==='上下文'&&box().value==='草稿','agent leaked session state')
+ await until(()=>el('.connected')?.textContent.includes('Other')&&!el('.model').disabled)
+ await settings();check(el('.selector').textContent.includes('Other')&&setting('模式').textContent.includes('默认')&&el('.usage').title.includes('尚未上报')&&box().value==='草稿','agent leaked session state')
  check(el('.approval').getAttribute('aria-checked')==='true','new agent did not use default approval')
  for(let i=0;i<2;i++){
-  await until(()=>el('.options')&&!el('.options').disabled)
-  if (!i) {
-   el('.options').click();await until(()=>el('.session-options b'));fits('.session-options')
-   check(all('.session-options b').map(b=>b.textContent).join(',')==='模式,模型,推理强度','config names')
-  }
-  el('.model').click();await until(()=>el('.menu-title')?.textContent.includes('模型'));fits('.session-options')
+  if (i) await settings()
+  fits('.session-options')
+  check(all('.session-options b').map(b=>b.textContent).join(',')==='Agent,模式,模型,推理强度','config names')
+  setting('模型').click();await until(()=>el('.menu-title')?.textContent.includes('模型'));fits('.session-options')
   el('[aria-pressed=false]').click()
   await until(()=>!el('.choosing .primary').disabled);el('.choosing .primary').click()
   if (!i) {
@@ -566,9 +662,9 @@ func TestCapabilityBrowser(t *testing.T) {
     check(el('.model').textContent.includes('First'),'optimistic config')
   }
  }
- await until(()=>el('.model')?.textContent.includes('Second')&&!el('.options').disabled)
+ await until(()=>el('.model')?.textContent.includes('Second')&&!el('.model').disabled)
  check(!el('.alert'),'stale error')
- check(el('.approval').getAttribute('aria-checked')==='true','model change reset approval')
+ await settings();check(el('.approval').getAttribute('aria-checked')==='true','model change reset approval');el('.model').click()
  type('/');await until(()=>all('.commands button').length===2);fits('.commands')
  check(el('.commands').getBoundingClientRect().bottom<=box().getBoundingClientRect().top,'completion covered the input')
  key('ArrowDown');key('Tab');await until(()=>box().value==='/review ')
@@ -577,7 +673,7 @@ func TestCapabilityBrowser(t *testing.T) {
  type('/review example');await until(()=>!el('.send').disabled);el('.send').click()
  await until(()=>el('.permission pre'))
  check(el('.permission pre').textContent==='requested file','permission details')
- check(el('.usage span').textContent==='25%'&&el('.usage').title.includes('100'),'usage')
+ check(el('.usage').title.includes('25 / 100'),'usage')
  check(all('article.plan').length===1&&el('article.plan').textContent.includes('1/2'),'plan updates')
  check(all('article.tool').length===1&&el('article.tool').textContent.includes('检查')&&el('article.tool .completed'),'tool update lost title')
  el('article.tool summary').click()
@@ -587,7 +683,7 @@ func TestCapabilityBrowser(t *testing.T) {
  await until(()=>el('.queue'));type('later draft')
  check(el('.permission .primary').disabled,'preselected approval')
  el('.permission input').click();await until(()=>el('.permission .chosen')&&!el('.permission .primary').disabled)
- fits('.permission .primary');el('.permission .primary').click();await until(()=>!el('.permission')&&!el('.options').disabled&&all('article.user').length===2)
+ fits('.permission .primary');el('.permission .primary').click();await until(()=>!el('.permission')&&!el('.model').disabled&&all('article.user').length===2)
  check(box().value==='later draft'&&!el('.queue')&&el('article.text').textContent==='done','queued turn did not preserve draft')
  await apla.call('test.done',{ok:true})
 })().catch(e=>apla.call('test.done',{error:String(e)}))

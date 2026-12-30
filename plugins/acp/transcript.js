@@ -1,30 +1,50 @@
 // Match whole path tokens. Never reinterpret parts of web URLs as local files.
-const positionSuffix = /(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i
+const positionSuffix = /(?::(\d+)(?::(\d+))?|#L(\d+)(?:-L?\d+)?)$/i
 const picturePath = /\.(?:png|jpe?g|webp|gif)$/i
 const documentPath = /\.(?:txt|md|markdown|rst|csv|tsv|jsonl?|ya?ml|toml|xml|go|rs|c|cpp|h|hpp|java|kt|swift|vue|css|sql|diff|patch|pdf|docx|xlsx|pptx|[mc]?jsx?|tsx?|py|rb)$/i
 function chatPath(raw, explicit = false) {
-  let path = raw.replace(positionSuffix, '')
-  if (!path || path.length > 3072 || /[\x00-\x1f<>"|?*#]/.test(path)) return ''
-  if (/^file:\/\/(?:localhost)?\//i.test(path)) return path
-  if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return ''
-  if (explicit) {
-    try { path = decodeURIComponent(path) } catch { return '' }
+  if (!raw || raw.length > 3072) return
+  const position = positionSuffix.exec(raw)
+  let path = position ? raw.slice(0,position.index) : raw
+  const localURI = /^file:\/\/(?:localhost)?\//i.test(path)
+  let name = path
+  if (explicit || localURI) {
+    try { name = decodeURIComponent(path) } catch { return }
+    if (!localURI) path = name
   }
-  if (/^(?:[a-z]:)?[\\/]{2}|(?:^|[\\/])\.[^\\/]|[\x00-\x1f<>"|?*#]/i.test(path)) return ''
-  if (!explicit && !picturePath.test(path) && !documentPath.test(path) && !/^.+[\\/]$/.test(path)) return ''
-  return path
+  if (localURI) name = name.replace(/^file:\/\/(?:localhost)?/i,'')
+  name = name.replace(/^\/?[a-z]:([\\/])/i,'$1')
+  if (!name || /^[\\/]$|[\\/]{2}|(?:^|[\\/])\.[^\\/]|[\x00-\x1f\x7f-\x9f<>"|?*#:\u202a-\u202e\u2066-\u2069]/.test(name)) return
+  if (!explicit && !localURI) {
+    if (/\s[\\/]|[\\/]\s|^(?:[\w-]+\.)+[a-z]{2,}\//i.test(name)) return
+    if (/^(?:\d+\/\d+|and\/or|i\/o|读\/写|输入\/输出)$/i.test(name)) return
+    if (!picturePath.test(name) && !documentPath.test(name) && !/[\\/]/.test(name)) return
+  }
+  const target = {path}
+  if (position) {
+    const line = Number(position[1] || position[3]), column = Number(position[2])
+    if (Number.isSafeInteger(line) && line > 0) {
+      target.line = line
+      if (Number.isSafeInteger(column) && column > 0) target.column = column
+    }
+  }
+  return target
 }
 
 function linkedText(text) {
-  if (!/[./]/.test(text)) return text
+  if (!/[./@\\]/.test(text)) return text
   const parts = []
   let at = 0
-  for (const m of text.matchAll(/[^\s<>()\[\]{}"'，。；！、（）【】“”‘’：]+/gu)) {
+  // Consume URLs intact, even when their paths contain parentheses or brackets.
+  for (const m of text.matchAll(/(?:[a-z][a-z0-9+.-]*:)?\/\/[^\s<>"'，。；！、（）【】“”‘’：]+|[^\s<>()\[\]{}"'，。；！、（）【】“”‘’：]+/giu)) {
     const label = m[0].replace(/[.,;:!]+$/, '')
-    const path = chatPath(label.replace(/^@/, ''))
-    if (!path || /[=,@]/.test(path)) continue
+    if (label.startsWith('/') && text[m.index-1] === '<') continue
+    const token = label.replace(/^@/, '')
+    if (/[=,@]/.test(token)) continue
+    const target = chatPath(token, label.startsWith('@'))
+    if (!target) continue
     if (m.index > at) parts.push(text.slice(at,m.index))
-    parts.push(h(PathLink,{path},() => label))
+    parts.push(h(PathLink,target,() => label))
     at = m.index + label.length
     if (parts.length >= 128) break
   }
@@ -34,7 +54,7 @@ function linkedText(text) {
 }
 
 const PathLink = {
-  inject:['composerHost'], props:['path'],
+  inject:['composerHost'], props:['path','line','column'],
   data:() => ({copied:false}),
   methods:{
     async copyPath(e) {
@@ -50,10 +70,14 @@ const PathLink = {
   },
   beforeUnmount() { clearTimeout(this.copyTimer) },
   render() {
-    const path = this.path
-    return h('button',{type:'button',class:['path-link',{copied:this.copied}],title:'点击用默认应用打开 · 右键复制路径\n'+path,
+    const {path,line,column} = this
+    if (picturePath.test(path)) {
+      return h(Picture,{key:path,item:{uri:path,name:path},onContextmenu:this.copyPath},this.$slots.default)
+    }
+    const directory = /[\\/]$/.test(path)
+    return h('button',{type:'button',class:['path-link',{directory,copied:this.copied}],title:(directory ? '在文件树中定位' : '在文件编辑器中打开')+' · 右键复制路径\n'+path,
       onContextmenu:this.copyPath,
-      onClick:() => this.composerHost.openDocument(path).catch(e => this.composerHost.error=e.message)},
+      onClick:() => this.composerHost.openEditor({path,line,column}).catch(e => this.composerHost.error=e.message)},
       this.$slots.default?.() || path)
   },
 }
@@ -107,8 +131,10 @@ const Picture = {
       } catch(e) { this.failure = e.message }
     },
   },
-  template:'<span class="picture"><button v-if="src" type="button" title="放大查看" @click="gallery($event.currentTarget.firstElementChild)"><img :src="src" :alt="item.name || \'图片\'" @load="composerHost.scroll"/></button>' +
-    '<span v-else class="image-state" :title="failure">{{ failure ? (item.name || "图片") + " · 预览不可用" : "加载图片…" }}</span></span>',
+  template:`<span class="picture"><button v-if="src" type="button" title="放大查看" @click="gallery($event.currentTarget.firstElementChild)">
+      <img :src="src" :alt="item.name || '图片'" @load="composerHost.scroll"/>
+      <span v-if="item.uri" class="picture-caption" :title="item.uri"><slot>{{item.name || item.uri}}</slot></span>
+    </button><span v-else class="image-state" :title="failure">{{ failure ? (item.name || "图片") + " · 预览不可用" : "加载图片…" }}</span></span>`,
 }
 
 const Resource = {
@@ -119,7 +145,7 @@ const Resource = {
     size() { const n = this.item.size; return n ? n < 1024 ? n+' B' : (n/1024).toFixed(1)+' KiB' : this.item.mimeType },
   },
   template:'<span class="resource"><Picture v-if="image" :key="item.id || path" :item="item"/>' +
-    '<span v-if="path || !image" class="resource-name"><PathLink v-if="path" :path="path">{{item.name || path}}</PathLink><span v-else>{{ item.name }}</span><small>{{size}}</small></span></span>' +
+    '<span v-if="!image" class="resource-name"><PathLink v-if="path" :path="path">{{item.name || path}}</PathLink><span v-else>{{ item.name }}</span><small>{{size}}</small></span></span>' +
     '<details v-if="item.text" class="resource-text"><summary>文件内容</summary><pre><LinkedText :text="item.text"/></pre></details>',
 }
 

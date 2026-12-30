@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"os"
@@ -14,6 +15,33 @@ import (
 
 	"github.com/solosw/AplaResearch/sdk/rpc"
 )
+
+func TestRejectPatchRegistration(t *testing.T) {
+	for _, field := range []string{"path", "method", "group", "binary", "caller", "diff", "size"} {
+		patch := map[string]any{"kind": "patch", "group": "1234567890abcdef12345678", "path": "main.go", "diff": "+hello"}
+		switch field {
+		case "path":
+			patch[field] = "../main.go"
+		case "group":
+			patch[field] = strings.Repeat("z", 24)
+		case "binary":
+			patch[field] = true
+		case "method":
+			patch[field] = "files.write"
+		case "caller":
+			patch[field] = "forged"
+		case "diff":
+			delete(patch, field)
+		case "size":
+			patch["diff"] = strings.Repeat("x", 128<<10)
+		}
+		raw, _ := json.Marshal(map[string]any{"caller": "demo", "params": patch})
+		var out strings.Builder
+		if _, err := openChanges(bufio.NewScanner(strings.NewReader("")), &out, "files.register", raw); err == nil || out.Len() != 0 {
+			t.Errorf("invalid %s reached registration", field)
+		}
+	}
+}
 
 func TestJSONText(t *testing.T) {
 	for input, want := range map[string]bool{
@@ -41,7 +69,7 @@ func TestManifest(t *testing.T) {
 		Entries                                  map[string]string
 		Sidebar                                  json.RawMessage
 	}
-	if json.Unmarshal(b, &m) != nil || m.ID != "files" || m.Name != "文件" || m.NameEn != "Files" || m.DescriptionEn == "" || !m.Editor || m.Version != "1.6.0" || !m.Persistent || len(m.Entries) != 6 || m.Sidebar != nil {
+	if json.Unmarshal(b, &m) != nil || m.ID != "files" || m.Name != "文件" || m.NameEn != "Files" || m.DescriptionEn == "" || !m.Editor || m.Version != "1.9.0" || !m.Persistent || len(m.Entries) != 6 || m.Sidebar != nil {
 		t.Fatalf("manifest: %+v", m)
 	}
 	for _, platform := range []string{"darwin", "linux", "windows"} {
@@ -77,7 +105,7 @@ func TestRPC(t *testing.T) {
 	if slices.Contains(registration.Methods, "sidebar.activate") {
 		t.Fatal("Files must not register a sidebar action")
 	}
-	for _, method := range []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search"} {
+	for _, method := range []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search", "files.changes", "files.openChanges", "files.register"} {
 		if !slices.Contains(registration.Methods, method) {
 			t.Errorf("missing %s", method)
 		}
@@ -154,7 +182,37 @@ func TestRPC(t *testing.T) {
 	if err := os.Mkdir(workspace, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if result := call("list", map[string]any{}); !reflect.DeepEqual(result["entries"], []any{}) {
+	if result := call("list", map[string]any{}); !reflect.DeepEqual(result["entries"], []any{}) || result["changes"] != true {
 		t.Fatalf("stale workspace root: %v", result)
+	}
+	if exe := gitExecutable(); exe != "" {
+		cmd := exec.CommandContext(t.Context(), exe, "init", "-q", workspace)
+		cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "PATH=" + filepath.Dir(exe)}
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+		call("list", map[string]any{"refresh": true})
+		call("create", map[string]any{"path": "src", "dir": true})
+		call("create", map[string]any{"path": "src/demo.go", "dir": false})
+		if err := os.WriteFile(filepath.Join(workspace, "src", "demo.go"), []byte("package demo\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for dir, name := range map[string]string{"": "src", "src": "demo.go"} {
+			got := call("list", map[string]any{"path": dir})
+			marks, _ := got["decorations"].(map[string]any)
+			mark, _ := marks[name].(map[string]any)
+			if mark["tone"] != "added" {
+				t.Fatal(got)
+			}
+		}
+		if result := call("changes", map[string]any{"path": "src/demo.go"}); !strings.Contains(result["diff"].(string), "+package demo") {
+			t.Fatal(result)
+		}
+		if err := os.Remove(filepath.Join(workspace, "src", "demo.go")); err != nil {
+			t.Fatal(err)
+		}
+		if result := call("list", map[string]any{"refresh": true}); result["decorations"] != nil {
+			t.Fatal("refresh kept stale decorations", result)
+		}
 	}
 }

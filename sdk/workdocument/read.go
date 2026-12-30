@@ -95,6 +95,12 @@ func relative(workspace, value string, windows bool) (string, error) {
 	return value, nil
 }
 
+// EditorPath normalizes an editor target without reading it on the desktop.
+// The workspace provider must still verify the path on the originating host.
+func EditorPath(workspace, value string, windows bool) (string, error) {
+	return relative(workspace, value, windows)
+}
+
 func imageType(ext string) bool {
 	switch ext {
 	case ".png", ".jpeg", ".jpg", ".gif", ".webp":

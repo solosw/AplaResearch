@@ -1,5 +1,9 @@
 | 时间 | 目录 | 内容 | 验证 |
 | --- | --- | --- | --- |
+| 2026-12-30 11:12 | AplaResearch/pages/、sdk/ | workspace.openEditor 仅向活动工作区唯一启用的编辑器请求 identify 并在窗口线程复核绑定。打开文件支持行列，目录在原树中展开。workspace.editorBridge 为本机子窗口提供随发起页面失效的定位地址。系统打开文档的接口不变。 | 页面到真实 Files 文件、目录定位和拒绝用例、专用地址权限检查、全仓竞态和 vet 通过。无插件源码构建 macOS arm64、Windows amd64 桌面与 Linux amd64 内核成功。 |
+| 2026-12-30 10:38 | AplaResearch/pages/、sdk/workdocument/ | 通用 workspace.openURL 在本机逐次确认 HTTP(S) 地址，确认前后检查当前页面、工作区与安装绑定。编辑器 Markdown 支持章节和相对路径，经预览链接编号交给原文件提供方，保持 WebView 不导航。 | Chrome 点击、键盘定位、真实编辑器读取、失效绑定和模拟系统授权检查通过。无插件源码构建 macOS arm64 和 Windows amd64 桌面及 Linux amd64 内核通过，macOS 解压后签名校验通过。 |
+| 2026-12-30 00:32 | AplaResearch/pages/ | WKWebView 禁用浏览器右键菜单，保留插件菜单。原生编辑器关闭折行后长行可拖动底部滚动条，Markdown 宽表格和代码块支持横向滚动。中间页 data 上限与公开注册参数对齐为 128 KiB。 | macOS 交互、横向滚动和注册限制测试通过。无插件源码构建 macOS 桌面、Windows amd64 桌面、Linux amd64 内核成功。Windows 未实机运行。 |
+| 2026-12-29 20:32 | AplaResearch/pages/ | 编辑器 list 支持可选 decorations 和 changes。可见行按需刷新，树顶和右键调用所属提供方 openChanges。同名固定编辑器可通过 registerTab 接收请求，普通动态页不开放。 | 通用编辑器模拟测试、真实安装跨插件定位与拒绝用例、全仓竞态与 vet、无插件源码构建通过。 |
 | 2026-12-29 15:40 | AplaResearch/pages/ | macOS 黑体首次解析后释放 Gio 不用的 TrueType 指令引用，同进程窗口以弱引用复用字体。go-text v0.3.5 的 glyf 是私有字段，升级时需复核其类型与指令用途。 | 两套 Heiti SC 共 74982 条映射轮廓和字宽逐项一致。独立探针中两窗口切回默认后存活堆 173.8 → 44.1 MiB。全仓竞态、vet 及脱离插件源码构建通过。 |
 | 2026-12-29 15:06 | AplaResearch/pages/ | registerPage 接受 kind=html。通过当前工作区和版本绑定的内核按需读取 dist 或 static 目录的入口及资源。WebView 延迟至 drawVue，macOS 延迟加载 WebKit，Windows 延迟注册网页回调。 | 修复回环 SSH 测试退出等待后，HTML 注册、原生编辑器、网页开关与资源隔离测试在本机和回环 SSH 连续 10 轮通过。Windows 已交叉编译，未实机运行。 |
 | 2026-12-29 14:49 | AplaResearch/pages/ | 中间页按当前绑定和原生确认授权同版本插件对等通信。页面挂载生命周期独立于初次 SSH 连接，旧通道随断线关闭，恢复后重新确认。 | 回环 SSH 联测覆盖本机与远端工作区、两种方向、授权拒绝、关闭和重连，宿主竞态测试及 vet 通过。 |

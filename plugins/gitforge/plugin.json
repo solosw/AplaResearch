@@ -1,0 +1,30 @@
+{
+  "id": "gitforge",
+  "name": "Git",
+  "nameEn": "Git",
+  "version": "1.2.0",
+  "icon": "icon.png",
+  "persistent": true,
+  "description": "切换工作区内的 Git 仓库，按作者、日期、分支和提交信息筛选历史，查看差异、暂存和提交。",
+  "descriptionEn": "Switch repositories in a workspace, filter history, review diffs, stage and commit with GitForge.",
+  "usage": "请在工作区所在主机安装 Git，打开可信仓库或包含多个仓库的文件夹，点击「Git」。点工具栏的仓库名切换仓库，点漏斗筛选历史。在「更改」中勾选文件暂存，或打开差异按代码块暂存，填写提交摘要后提交。点击「历史」查看提交记录。远程操作使用该主机已有的 Git 凭据。",
+  "usageEn": "Install Git on the workspace host. Open a trusted repository or a folder containing repositories and select Git. Use the repository picker to switch and the filter icon to narrow history. Review commits and stage files or hunks before committing. Remote operations use the Git credentials on that host.",
+  "entries": {
+    "darwin-amd64": "bin/darwin-amd64/gitforge",
+    "darwin-arm64": "bin/darwin-arm64/gitforge",
+    "linux-amd64": "bin/linux-amd64/gitforge",
+    "linux-arm64": "bin/linux-arm64/gitforge",
+    "windows-amd64": "bin/windows-amd64/gitforge.exe",
+    "windows-arm64": "bin/windows-arm64/gitforge.exe"
+  },
+  "sidebar": {
+    "buttons": [
+      {
+        "id": "gitforge",
+        "title": "Git",
+        "titleEn": "Git",
+        "region": "tab"
+      }
+    ]
+  }
+}

@@ -3,6 +3,7 @@ package pages
 import (
 	"encoding/json"
 	"image"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,6 +108,160 @@ func buildPluginArchive(t *testing.T, id string) string {
 		}
 	}
 	return testplugin.Archive(t, pkg)
+}
+
+func TestFilesChangesRegistration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the files plugin")
+	}
+	archive := buildPluginArchive(t, "files")
+	home, workspace := t.TempDir(), t.TempDir()
+	setTestHome(t, home)
+	dir := filepath.Join(home, "AplaResearch", "Plugins", "caller")
+	testplugin.Write(t, filepath.Join(dir, "tabs.exe"))
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(`{"id":"caller","name":"Caller","version":"1.0.0","entry":"tabs.exe"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := newDesktop(t.Context(), func() {})
+	defer d.Close()
+	d.setClient(desktopCore(t))
+	installTestArchive(t, d, archive)
+	for _, req := range []link.Request{
+		{Op: "enable", ID: "files", Enabled: true},
+		{Op: "enable", ID: "caller", Enabled: true},
+		{Op: "workspace.open", Path: workspace},
+	} {
+		d.manage(req)
+		completeOperation(t, d)
+		if d.warning != "" {
+			t.Fatal(d.warning)
+		}
+	}
+	w := d.active
+	wait := func(done func() bool) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for !done() {
+			select {
+			case result := <-d.done:
+				d.complete(result)
+			case <-tick.C:
+				d.ProcessHostCalls()
+			case <-deadline:
+				t.Fatal("registration stalled", w.output, d.warning)
+			}
+		}
+	}
+	key := uiKey(w, "files", "changes")
+	invoke := func(args string) string {
+		t.Helper()
+		w.selected = "caller"
+		w.params.SetText(`{"plugin":"files","id":"files","params":` + args + "}")
+		d.request("requestTab")
+		wait(func() bool { return !d.rpcBusy() })
+		return w.output
+	}
+	for _, bad := range []string{`{"kind":"changes","path":"../x"}`, `{"kind":"changes","command":"status"}`, `{"kind":"delete"}`} {
+		if out := invoke(bad); !strings.Contains(out, "相对路径") || d.uiEntry(key) != nil {
+			t.Fatal("invalid registration", out)
+		}
+	}
+	out := invoke(`{"kind":"changes","path":"src/demo.go"}`)
+	entry := d.uiEntry(key)
+	var ack struct{ Result struct{ OK bool } }
+	if json.Unmarshal([]byte(out), &ack) != nil || !ack.Result.OK || d.tool != key || entry == nil || entry.page == nil || len(entry.page.inbox) != 1 {
+		t.Fatal("registration failed", out, d.tool)
+	}
+	if data := <-entry.page.inbox; string(data) != `{"path":"src/demo.go"}` {
+		t.Fatalf("unexpected page data %s", data)
+	}
+	// A direct editor request must reuse the same view without replacing the editor.
+	editor := d.uiEntry(uiKey(w, "files", "files"))
+	d.openUI(editor)
+	done := make(chan error, 1)
+	ctx := w.bind(t.Context())
+	go func() { done <- w.client.Call(ctx, "files", "files.openChanges", map[string]string{"path": ""}, nil) }()
+	wait(func() bool { return len(done) > 0 })
+	if err := <-done; err != nil || d.tool != key || d.uiEntry(key) != entry || len(entry.page.inbox) != 1 || !editor.pinnedEditor() {
+		t.Fatal("editor failed to reuse the page", err, d.tool)
+	}
+
+	if err := os.Mkdir(filepath.Join(workspace, "src"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "src", "demo.go"), []byte("package demo\nvar example = 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	page := &pluginPage{owner: "caller", session: w, registration: &pageRegistration{ID: "links", Source: "export default {}", Methods: []string{"workspace.openEditor", "workspace.editorBridge"}}}
+	page.start(d)
+	if page.err != nil {
+		t.Fatal(page.err)
+	}
+	defer page.close()
+	endpoint := page.server.URL() + "call"
+	bridgeReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(`{"method":"workspace.editorBridge"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridgeReq.Header.Set("Origin", "http://"+bridgeReq.URL.Host)
+	bridgeReq.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(bridgeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bridge struct{ Result string }
+	err = json.NewDecoder(res.Body).Decode(&bridge)
+	res.Body.Close()
+	if err != nil || bridge.Result == "" || bridge.Result != page.server.EditorURL() {
+		t.Fatal("missing editor bridge", err)
+	}
+	jump := func(params string) *codePage {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(`{"method":"workspace.openEditor","params":`+params+"}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "http://"+req.URL.Host)
+		req.Header.Set("Content-Type", "application/json")
+		go func() {
+			res, err := http.DefaultClient.Do(req)
+			if err == nil {
+				defer res.Body.Close()
+				var reply struct {
+					Result struct{ OK bool }
+					Error  string
+				}
+				err = json.NewDecoder(res.Body).Decode(&reply)
+				if err == nil && !reply.Result.OK {
+					t.Errorf("editor request failed: %s", reply.Error)
+				}
+			}
+			done <- err
+		}()
+		wait(func() bool { return len(done) > 0 })
+		if err := <-done; err != nil || d.tool != editor.key || editor.page.editor == nil {
+			t.Fatal("editor not focused", err, d.tool)
+		}
+		p := editor.page.editor
+		wait(func() bool { d.pollCodePages(C{}); return !p.busy })
+		if p.message != "" {
+			t.Fatal(p.message)
+		}
+		return p
+	}
+	p := jump(`{"path":"src/demo.go","line":2,"column":5}`)
+	doc := p.active
+	if doc == nil || doc.name != "src/demo.go" || doc.line != 2 || doc.column != 5 {
+		t.Fatal("file or position was lost")
+	}
+	p.hidden = true
+	endpoint = bridge.Result
+	jump(`{"path":"src/"}`)
+	if p.hidden || p.tree.selected == nil || p.tree.selected.rel() != "src" || !p.tree.selected.expanded || p.active != doc {
+		t.Fatal("directory did not reveal in the same editor")
+	}
 }
 
 func TestFilesPluginEditor(t *testing.T) {
@@ -614,8 +769,19 @@ func TestFilesPluginEditor(t *testing.T) {
 		}
 	}
 	p = d.uiEntry(d.tool).page.editor
-	p.openFile(name, 0, 0)
-	await("reopen before exit", func() bool { return !p.busy })
+	if err := os.WriteFile(filepath.Join(workspace, "index.md"), []byte("[source](./demo.go)"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.openFile("index.md", 0, 0)
+	await("open Markdown", func() bool { return !p.busy })
+	draw()
+	click("layout:" + p.prefix + "markdown")
+	clickMarkdownLink(t, p, `{"index":1}`, http.StatusOK)
+	draw()
+	await("read file linked from preview", func() bool { return !p.busy })
+	if p.activePath() != name || p.page.server != nil || p.active.ed.Text() != external || len(p.docs) != 2 {
+		t.Fatalf("Markdown jump: %q %s", p.activePath(), p.message)
+	}
 	doc = p.active
 	appendText("// before exit\n")
 	p.save()
