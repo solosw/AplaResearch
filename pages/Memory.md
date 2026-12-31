@@ -1,5 +1,6 @@
 | 时间 | 目录 | 内容 | 验证 |
 | --- | --- | --- | --- |
+| 2026-12-31 17:07 | pages/vue_popup_test.go | ACP 消息框原生编辑快捷键回归覆盖全选、复制、剪切、多行粘贴、撤销和重做。仅粘贴请求读取剪贴板。 | 模拟剪贴板的 Gio 消息框和网关输入竞态测试各通过三轮，未复现弹窗。 |
 | 2026-12-31 12:49 | pages/、internal/nativevue/ | 原生 URL 补齐 pathname、hash 与 IPv6，密码输入使用密码键盘提示，移除焦点输入框后释放引用。 | 340×600 原生网关增删、粘贴、拉取和保存回归通过。原生工具折叠与释放焦点测试通过。macOS、Windows 桌面和 Linux 内核在无插件源码条件下构建成功。 |
 | 2026-12-31 12:23 | pages/、internal/nativevue/ | 原生布局声明 cellGrid，按帧绑定会话，重启时重置焦点、尺寸和选择。渲染字符网格及行内链接，支持键盘、输入法、拖选和剪贴板。 | 真实插件安装联调三轮、原生 ACP 弹窗与折叠、竞态、vet 和脱离插件源码构建通过。 |
 | 2026-12-31 02:40 | pages/、packaging/ | 源码 Vue 和 Go 控件默认原生渲染，HTML 通过工作台按钮在系统浏览器打开。Markdown 使用 Goldmark 和 Gio。Windows 文件拖放使用 OLE。移除桌面 WKWebView、WebView2 和对应打包依赖。 | TestNativeGitWorkspace 在两个临时仓库多轮通过。全仓竞态、vet、独立构建、macOS 签名及动态库、Windows ZIP 检查通过。 |

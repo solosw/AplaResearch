@@ -120,8 +120,9 @@ func TestPackage(t *testing.T) {
 	}
 	var state result
 	call("browser.poll", params, &state)
-	if state.Mode != "off" {
-		t.Fatal("expected disabled MCP")
+	// This fixture has a broken runtime. A failed launch revokes the initial permission.
+	if state.Error != "" && state.Mode != "off" || state.Error == "" && state.Mode != "control" {
+		t.Fatal("unexpected MCP mode", state.Mode, state.Error)
 	}
 	m := exec.CommandContext(ctx, start.Command, "--mcp", start.Binding)
 	m.Dir = root
@@ -132,10 +133,10 @@ func TestPackage(t *testing.T) {
 	}
 	defer client.Close()
 	list, err := client.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 10 {
+	if err != nil || len(list.Tools) != len(browserTools) {
 		t.Fatal("tools", err)
 	}
-	res, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "browser_snapshot", Arguments: fields{}})
+	res, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "browser_reload", Arguments: fields{}})
 	if err != nil || !res.IsError {
 		t.Fatal("unapproved page", err)
 	}

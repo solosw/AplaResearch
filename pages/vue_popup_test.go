@@ -196,6 +196,56 @@ func popupControls(t *testing.T, ui *nativePluginTest, size image.Point) (func()
 	return draw, click
 }
 
+func TestNativeVueACPMessageShortcuts(t *testing.T) {
+	p := acpVueMount(t, false)
+	size := image.Pt(340, 600)
+	p.Resize(size)
+	p.acpVueWait(t, "connected", func(n *nativevue.Node) bool { return strings.Contains(acpVueText(n), "已连接 Local") })
+	ui := nativePluginTest{Engine: p.Engine, t: t, wake: p.wake, theme: material.NewTheme()}
+	draw, click := popupControls(t, &ui, size)
+	click("消息")
+	draft := func(want string) {
+		t.Helper()
+		p.acpVueWait(t, "draft", func(root *nativevue.Node) bool {
+			return acpVueFind(root, "aria-label", "消息").Attr["value"] == want
+		})
+		draw()
+	}
+	press := func(name key.Name, extra key.Modifiers) {
+		t.Helper()
+		ui.router.Queue(key.Event{Name: name, Modifiers: key.ModShortcut | extra, State: key.Press})
+		draw()
+		root := p.Frame().Tree
+		if acpVueFind(root, "aria-label", "编辑操作") != nil || acpVueFind(root, "role", "dialog") != nil || acpVueFind(root, "role", "alert") != nil {
+			t.Fatal("unexpected popup during editing")
+		}
+		if ui.router.ClipboardRequested() != (name == "V") {
+			t.Fatalf("unexpected clipboard request state after %s", name)
+		}
+	}
+	const text = "待编辑的消息"
+	ui.router.Queue(key.EditEvent{Text: text})
+	draw()
+	draft(text)
+	press("A", 0)
+	for _, name := range []key.Name{"C", "X"} {
+		press(name, 0)
+		if _, data, ok := ui.router.WriteClipboard(); !ok || string(data) != text {
+			t.Fatalf("%s did not copy the selected draft", name)
+		}
+	}
+	draft("")
+	press("V", 0)
+	const pasted = "粘贴内容\n第二行"
+	ui.router.Queue(transfer.DataEvent{Type: "application/text", Open: func() io.ReadCloser { return io.NopCloser(strings.NewReader(pasted)) }})
+	draw()
+	draft(pasted)
+	press("Z", 0)
+	draft("")
+	press("Z", key.ModShift)
+	draft(pasted)
+}
+
 func TestNativeVueACPGatewayInput(t *testing.T) {
 	source := acpVueSource(t, false)
 	const base = "https://upstream.invalid/v1/messages"

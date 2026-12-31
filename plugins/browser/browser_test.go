@@ -85,8 +85,10 @@ func TestBrowserMCP(t *testing.T) {
 				res["data"] = "YWJj"
 			case "Input.insertText":
 				text, _ = cmd.Params["text"].(string)
+			case "Page.createIsolatedWorld":
+				res["executionContextId"] = 1
 			case "Runtime.evaluate":
-				res["result"] = fields{"value": text}
+				res["result"] = fields{"value": fields{"text": text, "last": 1}}
 			case "Target.getTargetInfo":
 				res["targetInfo"] = fields{"title": text, "url": "about:blank"}
 			}
@@ -132,7 +134,7 @@ func TestBrowserMCP(t *testing.T) {
 	}
 	defer client.Close()
 	tools, err := client.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 10 {
+	if err != nil || len(tools.Tools) != len(browserTools) {
 		t.Fatal(err)
 	}
 	invoke := func(name string, args fields, denied bool) *mcp.CallToolResult {
@@ -150,9 +152,8 @@ func TestBrowserMCP(t *testing.T) {
 		}
 	}
 	invoke("snapshot", fields{}, true)
-	access("read")
 	invoke("type", fields{"text": "blocked"}, true)
-	invoke("screenshot", fields{}, false)
+	invoke("screenshot", fields{}, true)
 	if _, err := exchange(c.Endpoint, request{Workspace: c.Workspace + "x", Method: "mcp", Params: action{Action: "snapshot"}}); err == nil {
 		t.Fatal("cross-workspace request succeeded")
 	}
@@ -165,6 +166,11 @@ func TestBrowserMCP(t *testing.T) {
 	if err != nil || page.Title != "你好" || page.Frame == "" {
 		t.Fatal(err, page)
 	}
+	again, err := tab.dispatch(request{Method: "browser.poll", Params: action{Width: 800, Height: 600, FrameID: page.FrameID}}, false)
+	if err != nil || again.FrameID == "" || again.Frame != "" || again.Title != "你好" {
+		t.Fatal("duplicate frame retransmitted or metadata lost", again, err)
+	}
+	invoke("screenshot", fields{}, false)
 	if r := invoke("snapshot", fields{}, false); r.Content[0].(*mcp.TextContent).Text != "你好" {
 		t.Fatal("wrong page")
 	}
@@ -173,7 +179,7 @@ func TestBrowserMCP(t *testing.T) {
 }
 
 func TestReconnectOriginalPage(t *testing.T) {
-	var discoveries, inserts, policies, sizes atomic.Int32
+	var discoveries, inserts, policies, sizes, shots atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/json/list" {
 			discoveries.Add(1)
@@ -208,6 +214,10 @@ func TestReconnectOriginalPage(t *testing.T) {
 			case "Emulation.setDeviceMetricsOverride":
 				sizes.Add(1)
 			case "Page.captureScreenshot":
+				if shots.Add(1) == 1 {
+					ws.WriteJSON(fields{"id": cmd.ID, "error": fields{"message": "Not attached to an active page"}})
+					continue
+				}
 				res["data"] = "YWJj"
 			case "Input.insertText":
 				inserts.Add(1)
@@ -233,6 +243,9 @@ func TestReconnectOriginalPage(t *testing.T) {
 	defer page.disconnect()
 	tab := &tab{page: page, mode: "control"}
 	poll := request{Method: "browser.poll", Params: action{Width: 800, Height: 600}}
+	if result, err := tab.dispatch(poll, false); err != nil || result.Status == "" || result.Frame != "" {
+		t.Fatal("temporary renderer transition caused a failure", result, err)
+	}
 	if result, err := tab.dispatch(poll, false); err != nil || result.Frame == "" {
 		t.Fatal(result, err)
 	}

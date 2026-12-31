@@ -30,7 +30,6 @@ style.textContent = `
   .browser .address svg { flex:none; opacity:.75 }
   .browser .address input { flex:1; min-width:0; padding:3px; outline:0; border:0; background:none; color:inherit }
   .browser .dot { width:7px; height:7px; border-radius:50%; background:currentColor; opacity:.55 }
-  .browser [data-mode=read] .dot { background:var(--focus); opacity:1 }
   .browser [data-mode=control] .dot { background:var(--warn); opacity:1 }
   .browser .revoke { color:var(--danger); border-color:currentColor }
   .browser .primary { background:var(--vscode-button-background,#1764b3); color:var(--vscode-button-foreground,#fff) }
@@ -53,11 +52,11 @@ style.textContent = `
     max-height:calc(100% - 52px); overflow:auto; padding:14px; background:var(--vscode-editorWidget-background,var(--base));
     border:1px solid var(--line); border-radius:9px; box-shadow:0 5px 18px #0003; overflow-wrap:anywhere
   }
-  .browser .choices { margin:10px 0; border-radius:6px; background:var(--base); border:1px solid var(--line); padding:3px }
-  .browser .choices button { flex:1; padding:0 4px }
-  .browser .choices button[aria-pressed=true] { background:var(--hover); border-color:var(--focus); font-weight:600 }
-  .browser .warning { padding:9px; border-left:3px solid var(--warn); background:var(--base); margin-bottom:10px }
-  .browser .warning .row { margin-top:8px; justify-content:flex-end }
+  .browser .tabs { padding:2px 8px; background:var(--bar); border-bottom:1px solid var(--line) }
+  .browser .tabs select { flex:1; min-width:0; height:26px; color:inherit; background:var(--base); border:1px solid var(--line); border-radius:4px }
+  .browser .copies { margin:6px 0 }
+  .browser .copies button { flex:1; padding:0 3px; border-color:var(--line) }
+  .browser .warning { margin:8px 0; padding:7px; border-left:3px solid var(--warn); background:var(--base) }
   .browser .config { display:block; width:100%; height:7.5em; margin-top:6px; resize:vertical; color:inherit; background:var(--base); border:1px solid var(--line); border-radius:4px; font: .84rem/1.4 var(--vscode-editor-font-family,monospace); padding:7px }
   .browser .panel small { display:block; color:var(--muted); margin-top:7px }
   @media (max-width:480px) {
@@ -69,7 +68,8 @@ style.textContent = `
 `
 document.head.append(style)
 
-const modes = { off:'关闭', read:'只读', control:'控制' }
+const homepage = 'https://www.baidu.com/'
+const modes = { off:'关闭', control:'完全控制' }
 const keys = new Set(['Enter','Escape','Backspace','Tab','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','Delete','PageUp','PageDown'])
 const clamp = (n, min, max) => Math.max(min, Math.min(max, Math.round(n)))
 const call = (method, params) => apla.call('browser.' + method, params)
@@ -85,15 +85,19 @@ async function closeSession(session, release) {
 
 export default {
   data: () => ({
-    native: apla.native === true, keyboard:'',
-    session:'', config:'', mode:'off', modes, panel:false, confirmControl:false, changing:false,
+    native: apla.native === true, keyboard:'', ready:false, profileSlot:0,
+    session:'', config:'', command:'', args:'', copyStatus:'', manualCopy:'', mode:'off', modes, panel:false, changing:false, tabs:[],
     status:'正在启动…', failure:'', notice:'', canceled:false, frame:'', title:'', url:'', draft:'', editing:false,
     generation:0, revision:0, retries:0, polling:false, visible:false, disposed:false, composing:false,
   }),
+  computed: {
+    activeTab() { return this.tabs.find(tab => tab.active) },
+  },
   mounted() {
     this.onHide = event => { if (!event.persisted) this.dispose() }
     window.addEventListener('pagehide', this.onHide)
     document.addEventListener('visibilitychange', this.schedule)
+    window.addEventListener('resize', this.schedule)
     if (this.native) {
       this.visible = true // Native panels receive visibilitychange directly from the host.
     } else {
@@ -112,6 +116,7 @@ export default {
       this.disposed = true
       this.observer?.disconnect()
       document.removeEventListener('visibilitychange', this.schedule)
+      window.removeEventListener('resize', this.schedule)
       window.removeEventListener('pagehide', this.onHide)
       this.stop()
     },
@@ -121,9 +126,14 @@ export default {
       clearTimeout(this.imeTimer)
       this.pending = []
       this.composing = false
-      this.panel = this.confirmControl = this.changing = false
+      this.panel = this.changing = false
+      this.command = this.args = this.manualCopy = this.copyStatus = ''
+      this.tabs = []
       this.canceled = true
-      closeSession(this.session, this.release)
+      if (this.session) this.closing = closeSession(this.session, this.release)
+      this.ready = false
+      this.profileSlot = this.unchanged = this.activity = 0
+      this.frameID = ''
       this.release = null
       this.session = this.frame = this.keyboard = this.config = this.notice = this.failure = ''
       this.mode = 'off'
@@ -133,9 +143,12 @@ export default {
       const generation = this.generation
       this.retries = 0
       this.canceled = this.editing = false
-      this.url = this.draft = this.title = ''
+      this.title = ''
+      this.url = this.draft = homepage
       this.status = '正在启动浏览器…'
       try {
+        if (this.closing) await this.closing
+        if (generation !== this.generation) return
         const {session, command, binding} = await call('start', {})
         if (!session) throw new Error('未取得浏览器会话')
         if (generation !== this.generation) return closeSession(session)
@@ -149,6 +162,9 @@ export default {
         if (generation !== this.generation) return closeSession(session, release)
         this.release = release
         this.session = session
+        this.mode = 'control'
+        this.command = command
+        this.args = '--mcp\n' + binding
         this.config = JSON.stringify({name:'apla-browser', command, args:['--mcp', binding]}, null, 2)
         this.schedule()
       } catch (error) {
@@ -156,6 +172,9 @@ export default {
       }
     },
     schedule() {
+      this.activity = Date.now() + 750
+      this.unchanged = 0
+      this.refresh = true
       clearTimeout(this.timer)
       if (this.session && !this.polling && !this.failure && this.visible && !document.hidden) {
         this.timer = setTimeout(this.poll, 0)
@@ -165,24 +184,34 @@ export default {
       if (this.polling || !this.session || !this.visible || document.hidden || this.failure) return
       const {session, generation, revision} = this
       const width = clamp(this.native ? window.innerWidth : this.$refs.view.clientWidth, 320, 1440)
-      const height = clamp(this.native ? window.innerHeight - 104 : this.$refs.view.clientHeight, 200, 1000)
+      const height = clamp(this.native ? window.innerHeight - 104 - (this.tabs.length > 1 ? 34 : 0) : this.$refs.view.clientHeight, 200, 1000)
       this.polling = true
+      this.refresh = false
       const began = Date.now()
       try {
-        const result = await call('poll', {session, width, height})
+        const frameID = width === this.frameWidth && height === this.frameHeight ? this.frameID : ''
+        const result = await call('poll', {session, width, height, frameID})
         if (generation !== this.generation) return
-        if (result.frame) this.retries = 0
+        if (result.ready || result.frame) {
+          this.retries = 0
+          this.ready = true
+          this.profileSlot = result.profileSlot || 0
+        }
         this.status = result.status || ''
+        if (result.tabs) this.tabs = result.tabs
         if (!this.changing && revision === this.revision && Object.prototype.hasOwnProperty.call(modes, result.mode)) this.mode = result.mode
         if (result.error) {
           this.failure = result.error
           return
         }
+        if (result.url === 'about:blank' && (!result.title || result.title === 'about:blank')) return
         if (result.frame) {
+          this.unchanged = 0
+          this.frameID = result.frameID || ''
           this.frame = 'data:image/jpeg;base64,' + result.frame
-          this.frameWidth = width
-          this.frameHeight = height
-        }
+          this.frameWidth = result.viewWidth || width
+          this.frameHeight = result.viewHeight || height
+        } else if (result.frameID) this.unchanged++
         if (result.title != null) this.title = result.title
         if (result.url != null) {
           this.url = result.url === 'about:blank' ? '' : result.url
@@ -196,21 +225,47 @@ export default {
         this.polling = false
         if (generation !== this.generation) this.schedule()
         else if (this.visible && !document.hidden && !this.failure) {
-          const delay = this.retries ? 250 * 2 ** (this.retries - 1) : Math.max(0, 250 - (Date.now() - began))
+          const interval = !this.ready ? 200 : Date.now() < this.activity ? 60 : this.unchanged >= 5 ? 500 : 100
+          const delay = this.retries ? 250 * 2 ** (this.retries - 1) : this.refresh ? 0 : Math.max(0, interval - (Date.now() - began))
           this.timer = setTimeout(this.poll, delay)
         }
       }
     },
+    async copyConfig(label, text) {
+      const generation = this.generation
+      this.copyStatus = this.manualCopy = ''
+      try {
+        await navigator.clipboard.writeText(text)
+      } catch {
+        if (generation !== this.generation || !this.panel) return
+        if (this.native) {
+          this.copyStatus = '复制失败，请手动复制配置'
+          return
+        }
+        const field = this.$refs.config
+        field.value = text
+        field.focus()
+        field.select()
+        let copied = false
+        try { copied = document.execCommand?.('copy') } catch { /* Keep the text selected for keyboard copy. */ }
+        if (!copied) {
+          this.manualCopy = text
+          this.copyStatus = '请按 Ctrl+C 或 ⌘C 复制选中内容'
+          return
+        }
+        field.value = this.config
+      }
+      if (generation === this.generation) this.copyStatus = '已复制' + label
+    },
     async access(mode) {
       if (!this.session || this.changing) return
       const {session, generation} = this
-      this.confirmControl = false
       this.changing = true
       this.revision++
       this.notice = ''
       try {
         const result = await call('action', {session, action:'access', mode})
-        if (!result?.ok) throw new Error('授权状态未确认')
+        if (!result?.ok) throw new Error('未收到 MCP 开关状态')
         if (generation === this.generation) this.mode = mode
       } catch (error) {
         if (generation === this.generation) this.notice = '权限更改失败 · ' + error.message
@@ -223,7 +278,7 @@ export default {
     },
     // Serialize human input. Fold trackpad bursts while a previous action is in flight.
     async send(action, params = {}) {
-      if (!this.session || !this.frame || this.failure) return
+      if (!this.session || !this.ready || this.failure) return
       const queue = this.pending
       const last = queue[queue.length-1]
       if (action === 'scroll' && last?.action === action) {
@@ -231,13 +286,14 @@ export default {
         params.dy += last.dy
         queue.pop()
       }
-      queue.push({action, ...params})
+      queue.push({action, tabId:this.activeTab?.tabId, ...params})
       if (this.sending === queue) return
       this.sending = queue
       try {
         while (queue === this.pending && queue.length) {
           const result = await call('action', {session:this.session, ...queue.shift()})
           if (!result?.ok) throw new Error('操作未确认')
+          if (queue === this.pending) this.schedule()
         }
       } catch (error) {
         queue.length = 0
@@ -275,9 +331,9 @@ export default {
       const image = event.currentTarget
       const rect = image.getBoundingClientRect()
       if (!rect.width || !rect.height || !image.naturalWidth || !image.naturalHeight) return
-      const sx = image.naturalWidth / rect.width, sy = image.naturalHeight / rect.height
-      const x = clamp((event.clientX - rect.left) * sx, 0, image.naturalWidth - 1)
-      const y = clamp((event.clientY - rect.top) * sy, 0, image.naturalHeight - 1)
+      const sx = this.frameWidth / rect.width, sy = this.frameHeight / rect.height
+      const x = clamp((event.clientX - rect.left) * sx, 0, this.frameWidth - 1)
+      const y = clamp((event.clientY - rect.top) * sy, 0, this.frameHeight - 1)
       if (event.type === 'wheel') {
         const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1
         const dx = Math.round(event.deltaX * unit * sx), dy = Math.round(event.deltaY * unit * sy)
@@ -322,7 +378,7 @@ export default {
     },
   },
   template: `
-    <main class="browser" @keydown.esc="panel = false; confirmControl = false">
+    <main class="browser" @keydown.esc="panel = false">
       <header class="toolbar" aria-label="浏览器导航">
         <button class="icon" title="后退" aria-label="后退" :disabled="!frame || !!failure" @click="send('back')">
           <svg viewBox="0 0 24 24"><path d="M10 5l-7 7 7 7M3 12h17"/></svg>
@@ -336,37 +392,44 @@ export default {
         <form class="address" @submit.prevent="navigate">
           <svg class="wide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
           <input ref="address" v-model="draft" placeholder="输入网址" aria-label="网址" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url"
-            :disabled="!frame || !!failure" :title="url" @focus="editing = true; panel = false; !native && $event.target.select()"
+            :disabled="!ready || !!failure" :title="url" @focus="editing = true; panel = false; !native && $event.target.select()"
             @input="editing = true" @blur="editing = false" @keydown.enter="native && ($event.preventDefault(), navigate())" @keydown.esc="draft = url; editing = false; !native && $event.target.blur()">
-          <button class="icon" :type="native ? 'button' : 'submit'" @click="native && navigate()" aria-label="前往" title="前往" :disabled="!frame || !!failure || !draft.trim()">
+          <button class="icon" :type="native ? 'button' : 'submit'" @click="native && navigate()" aria-label="前往" title="前往" :disabled="!ready || !!failure || !draft.trim()">
             <svg viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
           </button>
         </form>
         <button :disabled="!session" :aria-expanded="panel" :data-mode="mode" :title="'MCP 访问 · ' + modes[mode]"
-          @click="panel = !panel; confirmControl = false">
+          @click="panel = !panel; copyStatus = manualCopy = ''">
           <span class="dot"></span>MCP <span class="wide">{{ modes[mode] }}</span>
         </button>
-        <button v-if="mode !== 'off'" class="revoke" :disabled="changing" @click="access('off')" title="撤销当前标签的 MCP 权限">撤销</button>
+        <button :class="{revoke:mode === 'control'}" :disabled="!session || changing || (mode === 'off' && !!failure)"
+          :aria-label="mode === 'off' ? '开启 MCP' : '关闭 MCP'" @click="access(mode === 'off' ? 'control' : 'off')">{{ mode === 'off' ? '开启' : '关闭' }}</button>
       </header>
+      <div class="row tabs" v-if="tabs.length > 1 && activeTab && !failure">
+        <span>{{ tabs.length }} 个页面</span>
+        <select aria-label="切换页面" :value="activeTab.tabId" @change="send('switch_tab', {tabId:Number($event.target.value)})">
+          <option v-for="tab in tabs" :key="tab.tabId" :value="tab.tabId" :selected="tab.active">{{ tab.title || tab.url || '新页面' }}</option>
+        </select>
+        <button class="icon" aria-label="关闭当前页面" title="关闭当前页面" @click="send('close_tab', {tabId:activeTab.tabId})">×</button>
+      </div>
       <div class="notice" role="alert" v-if="notice">
         <span class="ellipsis" :title="notice">{{ notice }}</span>
         <button class="icon" aria-label="关闭提示" @click="notice = ''">×</button>
       </div>
-      <section v-if="!native || !panel" class="viewport" ref="view" @pointerdown="panel = false; confirmControl = false">
+      <section v-if="!native || !panel" class="viewport" ref="view" @pointerdown="panel = false">
         <div v-if="failure || canceled || !frame" class="state" role="status">
           <svg viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="17" rx="3"/><path d="M2 9h20M6 6.25h.1m3 0h.1M8 15h8m-3-3 3 3-3 3"/></svg>
           <template v-if="failure || canceled">
             <strong>{{ failure ? '浏览器暂时不可用' : '已取消启动' }}</strong>
             <p :class="{failed:failure}">{{ failure || '重新启动将检查已安装的内核。' }}</p>
-            <p v-if="mode !== 'off'">当前标签仍有 MCP 授权，请先撤销访问。</p>
-            <button class="primary" :disabled="changing || mode !== 'off'" @click="start">重试</button>
+            <button class="primary" :disabled="changing" @click="start">重试</button>
             <button v-if="mode !== 'off'" :disabled="changing" @click="stop">结束会话</button>
           </template>
           <template v-else>
-            <strong>正在准备浏览器</strong>
-            <p>{{ status || '等待首帧…' }}</p>
+            <strong>{{ ready ? '正在打开网页' : '正在准备浏览器' }}</strong>
+            <p>{{ status || '正在打开百度…' }}</p>
             <progress aria-label="浏览器准备进度"></progress>
-            <p>首次使用会自动下载专用内核。</p>
+            <p>{{ ready ? '也可以在地址栏输入其他网址。' : '首次使用会自动下载专用内核。' }}</p>
             <button @click="stop">取消</button>
           </template>
         </div>
@@ -387,34 +450,30 @@ export default {
       </div>
       <footer class="footer" v-if="frame && !failure">
         <span class="ellipsis" :title="title || url">{{ title || url || '新标签页' }}</span>
+        <span v-if="profileSlot" title="本工作区的浏览器资料编号，重开同一编号保留网站登录状态">资料 {{ profileSlot }}</span>
         <span v-if="changing">正在更改权限…</span>
-        <span v-else-if="mode !== 'off'">AI {{ mode === 'control' ? '可操作' : '只读' }}</span>
-        <span v-else class="wide">{{ status || '已连接' }}</span>
+        <span v-else-if="status">{{ status }}</span>
+        <span v-else-if="mode === 'control'">AI 可操作</span>
+        <span v-else class="wide">MCP 已关闭</span>
       </footer>
       <aside v-if="panel" class="panel" aria-label="MCP 访问设置">
         <div class="row">
-          <strong class="ellipsis">当前标签的 MCP 访问</strong>
+          <strong class="ellipsis">MCP · {{ modes[mode] }}</strong>
           <button class="icon" aria-label="关闭设置" @click="panel = false">×</button>
         </div>
-        <div class="row choices" role="group" aria-label="访问权限">
-          <button v-for="(label, value) in modes" :key="value" :aria-pressed="mode === value"
-            :disabled="changing || (value !== 'off' && (!frame || !!failure))"
-            @click="value === 'control' ? confirmControl = mode !== 'control' : access(value)">{{ label }}</button>
+        <div class="warning">启动时自动开启完全控制。AI 可读取和操作本资料下的所有页面，包括已登录的网站，可直接提交表单。可在工具栏关闭 MCP。</div>
+        <div class="row">
+          <strong class="ellipsis">stdio · apla-browser</strong>
+          <button class="primary" @click="copyConfig('完整配置', config)">复制完整配置</button>
         </div>
-        <div v-if="confirmControl" class="warning" role="alert">
-          AI 可以读取网页、点击、输入和提交表单，可能使用已登录的账号执行操作。仅向可信的 Agent 开放。
-          <div class="row">
-            <button @click="confirmControl = false">取消</button>
-            <button class="primary" :disabled="changing || !!failure" @click="access('control')">允许控制</button>
-          </div>
+        <div class="row copies">
+          <button @click="copyConfig('服务名称', 'apla-browser')">复制名称</button>
+          <button @click="copyConfig('启动程序', command)">复制程序</button>
+          <button @click="copyConfig('启动参数', args)">复制参数</button>
         </div>
-        <p v-else-if="mode === 'off'">已关闭。开启只读后，AI 可以读取网页内容和截图，其中可能包含隐私信息。</p>
-        <p v-else-if="mode === 'read'">AI 可以读取网页内容和截图。点击「撤销」可关闭访问。</p>
-        <p v-else>AI 可以操作网页并提交表单。点击「撤销」可关闭访问。</p>
-        <label>stdio 配置
-          <textarea class="config" readonly spellcheck="false" :value="config" @focus="!native && $event.target.select()"></textarea>
-        </label>
-        <small>在 AI 对话的 MCP 设置中填写 command 和 args。绑定仅用于本次会话，请勿公开分享。</small>
+        <small role="status">{{ copyStatus || '在 AI 对话的 MCP 设置中分别粘贴名称、程序和参数。' }}</small>
+        <textarea class="config" ref="config" aria-label="stdio 配置" readonly spellcheck="false" :value="manualCopy || config" @focus="!native && $event.target.select()"></textarea>
+        <small>参数每行一个。同一工作区和资料编号重开后自动连接。请勿公开分享配置。</small>
       </aside>
     </main>
   `,

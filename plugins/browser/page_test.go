@@ -24,14 +24,25 @@ func TestBrowserPanel(t *testing.T) {
 	}
 	const drive = `
 const actions=[]
-let failPoll=false
+let failPoll=false,loading=true,polls=0,mode='control',tabs=[],copied=[]
+const command='/tmp/My Agent/browser',binding='/tmp/My Agent/资料 1/mcp.json'
+Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>copied.push(text)}})
 const frame=document.createElement('canvas').toDataURL('image/jpeg').split(',')[1]
 window.apla={native,
  call:async (method,p)=>{
-  if(method==='browser.start')return {session:'fake',command:'browser',binding:'test'}
+  if(method==='browser.start')return {session:'fake',command,binding}
   if(method==='browser.poll' && failPoll){failPoll=false;throw Error('lost connection')}
-  if(method==='browser.poll')return {frame,mode:'off',url:'about:blank'}
-  if(method==='browser.action')actions.push(p)
+  if(method==='browser.poll'){
+    polls++
+    if(loading)return {ready:true,frame,mode,url:'about:blank'}
+    return {ready:true,frame:p.frameID==='same'?'':frame,frameID:'same',profileSlot:1,mode,tabs,url:'https://www.baidu.com/'}
+  }
+  if(method==='browser.action'){
+    actions.push(p)
+    if(p.action==='access')mode=p.mode
+    if(p.action==='switch_tab')tabs=tabs.map(t=>({...t,active:t.tabId===p.tabId}))
+    if(p.action==='close_tab')tabs=tabs.filter(t=>t.tabId!==p.tabId).map(t=>({...t,active:true}))
+  }
   return {ok:true}
  },keepAlive:async()=>()=>{}
 }
@@ -45,6 +56,8 @@ async function verify(){
  await new Promise(resolve=>setTimeout(resolve,50))
  if(!native)vm.visible=true
  await vm.poll();await tick()
+ check(vm.mode==='control' && vm.ready && !vm.frame && vm.draft==='https://www.baidu.com/' && !document.querySelector('.address input').disabled,'blank startup or blocked navigation')
+ loading=false;await vm.poll();await tick()
  check(document.querySelector('.frame') && !vm.failure,'no frame '+vm.failure)
  const session=vm.session
  failPoll=true;await vm.poll();await tick()
@@ -54,9 +67,12 @@ async function verify(){
  vm.draft='https://account:secret@example.invalid/';await tick()
  click('[aria-label="前往"]');await tick()
  check(!actions.length && vm.notice,'credentials allowed')
+ const before=polls
  vm.draft='localhost:5173';await tick()
  click('[aria-label="前往"]');await tick()
  check(actions[0]?.url==='http://localhost:5173/','navigation')
+ await new Promise(resolve=>setTimeout(resolve,35))
+ check(polls>before && vm.frame && vm.profileSlot===1,'late refresh or lost frame')
  if(native){
   vm.pointer({normalizedX:0.5,normalizedY:1});await tick()
   check(actions[1]?.action==='click' && actions[1].x===Math.round(vm.frameWidth/2) && actions[1].y===vm.frameHeight-1,'image click')
@@ -66,14 +82,40 @@ async function verify(){
   document.querySelector('.address input').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));await tick()
   check(actions[3]?.url==='http://localhost:5174/','address enter')
  }
- click('[data-mode]');await tick()
  const count=actions.length
- click('.choices button:last-child');await tick()
- check(actions.length===count && document.querySelector('.warning'),'unexpected control')
- click('.warning .primary');await tick();await tick()
- check(actions[count]?.mode==='control','confirmation')
- click('.revoke');await tick()
- check(actions[count+1]?.mode==='off','revoke')
+ click('[data-mode]');await tick()
+ check(vm.mode==='control' && !document.querySelector('.choices'),'not default control')
+ click('.panel .primary');await tick();await tick()
+ check(document.querySelector('.panel [role=status]').textContent==='已复制完整配置','copy status')
+ for(const button of document.querySelectorAll('.copies button')){button.click();await tick()}
+ const full=JSON.stringify({name:'apla-browser',command,args:['--mcp',binding]},null,2)
+ check(JSON.stringify(copied)===JSON.stringify([full,'apla-browser',command,'--mcp\n'+binding]),'wrong clipboard contents')
+ check(actions.length===count,'copy changed browser state')
+ if(!native){
+  Object.defineProperty(navigator,'clipboard',{value:undefined})
+  document.execCommand=op=>op==='copy' && copied.push(document.activeElement.value)>0
+  click('.copies button:last-child');await tick()
+  check(copied[4]==='--mcp\n'+binding && document.querySelector('.config').value===full,'copy fallback')
+  document.execCommand=()=>false
+  click('.copies button:last-child');await tick();await tick()
+  const field=document.querySelector('.config')
+  check(field.value.slice(field.selectionStart,field.selectionEnd)==='--mcp\n'+binding,'manual fallback selection')
+ }
+ click('[aria-label="关闭 MCP"]');await tick();await tick()
+ check(actions[count]?.mode==='off' && vm.mode==='off','disable MCP')
+ click('[aria-label="开启 MCP"]');await tick();await tick()
+ check(actions[count+1]?.mode==='control' && vm.mode==='control','restore MCP')
+ click('[aria-label="关闭设置"]');await tick()
+ tabs=[{tabId:11,title:'A',active:true},{tabId:23,title:'B',active:false}]
+ await vm.poll();await tick()
+ const select=document.querySelector('.tabs select')
+ check(select.value==='11','active tab')
+ select.value='23';select.dispatchEvent(new Event('change'));await tick()
+ await vm.poll();await tick()
+ check(actions[count+2]?.action==='switch_tab' && actions[count+2].tabId===23 && vm.activeTab.tabId===23,'switch tab')
+ click('[aria-label="关闭当前页面"]');await tick()
+ await vm.poll();await tick()
+ check(actions[count+3]?.action==='close_tab' && actions[count+3].tabId===23 && !document.querySelector('.tabs'),'close tab')
  app.unmount()
 }
 verify().then(()=>document.title='panel-ok',e=>document.title='failed: '+e.message)

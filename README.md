@@ -9,7 +9,7 @@
 | Windows | 打开「设置 → 系统 → 系统信息」，查看系统类型 | x64 选 `AplaResearch-windows-amd64.zip`，ARM64 选 `AplaResearch-windows-arm64.zip` |
 | macOS | 苹果菜单 → 关于本机 | Apple 芯片选 `AplaResearch-darwin-arm64.zip`，Intel 选 `AplaResearch-darwin-amd64.zip` |
 
-桌面包已带本机内核和两种 Linux SSH 内核，普通用户无需另下 `apla-core-*.zip`。`files.zip`（文件）、`acp.zip`（AI 对话）、`gitforge.zip`（Git）、`terminal.zip`（终端）和 `ports.zip`（端口映射）是可选插件，留到应用启动后安装。
+桌面包已带本机内核和两种 Linux SSH 内核，普通用户无需另下 `apla-core-*.zip`。`files.zip`（文件）、`acp.zip`（AI 对话）、`gitforge.zip`（Git）、`terminal.zip`（终端）、`ports.zip`（端口映射）和 `browser.zip`（浏览器）是可选插件，留到应用启动后安装。
 
 **尚未正式发版或缺少对应包时**，可使用已有的本地桌面包，或打开 [源码仓库](https://github.com/solosw/AplaResearch)，点 **Code → Download ZIP**，解压后按[从源码构建](#从源码构建)运行。源码 ZIP 不能作为桌面应用或插件直接安装。
 
@@ -31,7 +31,7 @@
 插件可以在 `plugin.json` 中用 `"dependencies": ["files"]` 声明必需的插件。桌面从官方列表下载缺少的依赖，校验后先装依赖，再装主插件。新装默认停用，首次启用时可核对要一起启用的插件。详见[声明插件依赖](doc/external-plugins.md#声明插件依赖)。
 
 1. 打开「设置 → 插件管理」，核对「当前内核」的主机和平台。要在服务器上使用同一套插件，可先在本机安装，再按下文开启 SSH 插件同步。也可以连接后单独在远端安装。
-2. 点「＋ 安装插件 → 官方插件」。桌面默认读取 `solosw/AplaResearch` 最新 Release 的 `plugins.json`。选「文件」「AI 对话」「Git」「终端」或「端口映射」，点「安装」，再打开插件卡片右侧的开关。打开工作区文件夹后，「文件」页自动显示该目录。右键工作区或点目录旁的「…」，选择「新建对话」可在右侧打开独立对话。[了解 AI 对话的默认 Agent 和切换方式](plugins/acp/README.md#第一次使用)。
+2. 点「＋ 安装插件 → 官方插件」。桌面默认读取 `solosw/AplaResearch` 最新 Release 的 `plugins.json`。选「文件」「AI 对话」「Git」「终端」「端口映射」或「浏览器」，点「安装」，再打开插件卡片右侧的开关。打开工作区文件夹后，「文件」页自动显示该目录。右键工作区或点目录旁的「…」，选择「新建对话」可在右侧打开独立对话。[了解 AI 对话的默认 Agent 和切换方式](plugins/acp/README.md#第一次使用)。
 3. 有公开的 HTTPS 下载直链时，选「远程 ZIP」并粘贴链接。已有本地插件 ZIP 时，直接将一个 ZIP 拖到「插件管理」页面，无需解压。核对预览中的插件名称、ID、版本和目标内核，再确认安装。连接 SSH 时，桌面会将插件 ZIP 上传到远端内核。
 4. 点击卡片进入插件自己的「设置」，切换到「使用指南」查看操作步骤。返回列表点「检查更新」可比较官方版本。保存工作、结束相关会话后，直接点「更新」选择官方插件或远程 ZIP。使用本地新版时，直接把 ZIP 拖到插件管理页。核对 ID 和版本后确认更新，原来的启用状态会保留。卸载要先停用，卸载后保留数据和日志。详见[安装来源、更新与卸载](doc/external-plugins.md#第一次安装插件)。
 
@@ -56,6 +56,8 @@
 文件的 Markdown 预览和 AI 回复都可以点击网页链接，核对地址并确认后由本机浏览器打开。点击章节链接可跳到对应标题。在文件预览中点击相对路径，可在编辑器中打开工作区内的目标文件。
 
 [GitForge 1.3.0](plugins/gitforge/README.md) 在工作台内支持多仓库切换、历史筛选、查看差异、整文件暂存、提交和分支操作。窄窗口用「历史」和「更改」切换。逐行暂存等操作可点「高级界面」，在新标签中选择「在浏览器中打开」。
+
+[浏览器 0.3.0](plugins/browser/README.md) 首次打开会在工作区主机下载 Chrome for Testing，按工作区和资料编号保留登录状态。**已配置 MCP 的 Agent 在浏览器启动时自动获得当前资料的完整网页控制权**，可操作已登录的页面、提交表单、上传工作区文件及执行网页脚本。只向可信 Agent 提供配置，可在浏览器工具栏关闭 MCP。
 
 ### 原生工作台与浏览器兼容模式
 

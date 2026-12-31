@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/url"
 )
@@ -16,15 +18,17 @@ func (p *browserPage) do(a action) (result, error) {
 	var r result
 	switch a.Action {
 	case "poll", "screenshot":
-		if a.Action == "poll" && (p.width != a.Width || p.height != a.Height) {
+		if a.Action == "poll" && p.dev.paused != nil {
+			r.Status = "页面已暂停调试"
+			return r, p.call("Target.getTargetInfo", fields{}, nil)
+		}
+		if a.Action == "poll" && !p.dev.viewport && (p.width != a.Width || p.height != a.Height) {
 			if a.Width < 320 || a.Height < 200 || a.Width > 1440 || a.Height > 1000 {
 				return r, errors.New("无效的浏览器尺寸")
 			}
-			if err := p.call("Emulation.setDeviceMetricsOverride", fields{"width": a.Width, "height": a.Height, "deviceScaleFactor": 1, "mobile": false}, nil); err != nil {
+			if err := p.resize(a.Width, a.Height); err != nil {
 				return r, err
 			}
-			p.width = a.Width
-			p.height = a.Height
 		}
 		var info struct{ TargetInfo struct{ URL, Title string } }
 		if err := p.call("Target.getTargetInfo", fields{}, &info); err != nil {
@@ -38,32 +42,34 @@ func (p *browserPage) do(a action) (result, error) {
 		if len(r.Title) > 1024 {
 			r.Title = r.Title[:1024]
 		}
-		for _, quality := range []int{78, 40, 15} {
+		if a.Action == "poll" && r.URL == "about:blank" && (r.Title == "" || r.Title == "about:blank") {
+			r.Status = "正在打开百度…"
+			return r, nil
+		}
+		for _, quality := range []int{74, 40, 15} {
 			var shot struct{ Data string }
 			if err := p.call("Page.captureScreenshot", fields{"format": "jpeg", "quality": quality, "captureBeyondViewport": false}, &shot); err != nil {
+				// During a cross-origin navigation the old renderer can detach before
+				// the new one is ready. Preserve the last image until the next poll.
+				if a.Action == "poll" && err.Error() == "Not attached to an active page" {
+					r.Status = "正在切换页面…"
+					return r, nil
+				}
 				return r, err
 			}
 			if len(shot.Data) < 850000 {
+				if a.Action == "poll" {
+					sum := sha256.Sum256([]byte(shot.Data))
+					r.FrameID = hex.EncodeToString(sum[:16])
+					if a.FrameID == r.FrameID {
+						return r, nil
+					}
+				}
 				r.Frame = shot.Data
 				return r, nil
 			}
 		}
 		return r, errors.New("画面过大，请缩小窗口")
-	case "snapshot":
-		// Fixed expression, no user code or form values. Coordinates refer to the
-		// current CSS viewport, just like the screenshot and Input domain.
-		var out struct {
-			Result           struct{ Value string }
-			ExceptionDetails any
-		}
-		if err := p.call("Runtime.evaluate", fields{"expression": snapshotJS, "returnByValue": true, "timeout": 1000}, &out); err != nil {
-			return r, err
-		}
-		if out.ExceptionDetails != nil || len(out.Result.Value) > 100000 {
-			return r, errors.New("读取网页失败")
-		}
-		r.Text = out.Result.Value
-		return r, nil
 	case "navigate":
 		if !validURL(a.URL) {
 			return r, errors.New("只支持不带用户凭据的 HTTP(S) 地址")
@@ -130,18 +136,10 @@ func (p *browserPage) do(a action) (result, error) {
 	return r, errors.New("未知浏览器操作")
 }
 
-const snapshotJS = `(()=>{
- const rows = [document.title.slice(0,300), location.origin, innerWidth+' × '+innerHeight]
- const targets = document.querySelectorAll('a,button,input,textarea,select,[role],[contenteditable=true]')
- for(let i=0;i<Math.min(3000,targets.length) && rows.length<160;i++){
-  const e=targets[i], b=e.getBoundingClientRect()
-  if(!b.width||!b.height||b.right<=0||b.bottom<=0||b.left>=innerWidth||b.top>=innerHeight) continue
-  const x=Math.floor((Math.max(b.left,0)+Math.min(b.right,innerWidth))/2)
-  const y=Math.floor((Math.max(b.top,0)+Math.min(b.bottom,innerHeight))/2)
-  if(!e.contains(document.elementFromPoint(x,y)))continue
-  const label=e.getAttribute('aria-label')||e.placeholder||e.labels?.[0]?.innerText||(!e.matches('input,textarea,[contenteditable]')&&e.innerText)||''
-  rows.push([x,y,e.getAttribute('role')||e.tagName,String(label).slice(0,120)].join(' '))
- }
- rows.push((document.body?.innerText||'').slice(0,6000))
- return rows.join('\n')
-})()`
+func (p *browserPage) resize(w, h int) error {
+	if err := p.call("Emulation.setDeviceMetricsOverride", fields{"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}, nil); err != nil {
+		return err
+	}
+	p.width, p.height = w, h
+	return nil
+}
