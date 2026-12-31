@@ -81,6 +81,14 @@ func TestWorkspaceHostFilter(t *testing.T) {
 	if d.tree.filter.endpoint != remote || !control(localFolder).Empty() || control(sshFolder).Empty() || !control("重新打开 /local").Empty() || control("重新打开 /remote").Empty() || !control("重新打开 /same").Empty() {
 		t.Fatal("wrong host, duplicate history, or empty filtered view")
 	}
+	click("新建工作区")
+	if !d.picker.create || d.picker.client != background.client || d.client != background.client {
+		t.Fatal("new workspace did not follow the selected SSH host")
+	}
+	d.clearPicker()
+	d.activateEndpoint("本机")
+	frame()
+	frame()
 	click(menu + " · " + first)
 	click(second)
 	if d.tree.filter.endpoint != offline || control(connect).Empty() || !control(sshFolder).Empty() || !control(localFolder).Empty() || d.busy || d.settings || d.active != local || background.ctx.Err() != nil || !d.tree.expanded[folderKey("本机", "/same")] {
@@ -115,6 +123,22 @@ func TestWorkspaceHostFilter(t *testing.T) {
 	click(connect)
 	if d.intent.endpoint != offline || d.ssh.mode != "auth" || d.client != local.client || d.busy {
 		t.Fatal("offline action did not route to SSH authentication")
+	}
+	d.cancelWorkspaceIntent()
+	d.show("apla.workspace")
+	d.prefs.Language = "en"
+	frame()
+	frame()
+	click("New workspace")
+	if d.intent.endpoint != offline || !d.intent.create || d.ssh.mode != "auth" || d.picker.client != nil {
+		t.Fatal("new workspace did not wait for SSH authentication")
+	}
+	d.starting = false
+	d.ssh.mode = "dial"
+	authenticated := desktopCore(t)
+	d.complete(response{connecting: true, client: authenticated, endpoint: offline, snapshot: &link.Snapshot{}, focusVersion: d.focusVersion})
+	if !d.picker.create || d.picker.client != authenticated || d.settings || d.intent.endpoint != "" {
+		t.Fatal("SSH authentication did not restore workspace creation on the selected host")
 	}
 }
 

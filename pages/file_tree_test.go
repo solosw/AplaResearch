@@ -21,6 +21,34 @@ import (
 	"gioui.org/widget/material"
 )
 
+func TestFileTreeSetiIcons(t *testing.T) {
+	d := &Desktop{colors: basePalette("vs-dark")}
+	for name, key := range map[string]string{
+		"main.GO": ".go", "go.mod": ".go", "types.d.ts": ".ts", "App.Vue": ".vue",
+		".gitignore": ".gitignore", "notes.md": ".md", "package.json": ".json",
+	} {
+		n := fileNode{treeEntry: treeEntry{Name: name}}
+		icon, dark := n.icon(d, d.colors.Muted)
+		want := setiIcons[key]
+		if icon == nil || icon != want.icon || dark != rgb(want.dark) {
+			t.Errorf("wrong icon for %s", name)
+		}
+		d.colors.Surface = rgb(0xffffff)
+		if lightIcon, light := n.icon(d, d.colors.Muted); lightIcon != icon || light != rgb(want.light) {
+			t.Errorf("wrong light icon for %s", name)
+		}
+		d.colors.Surface = rgb(0)
+	}
+	unknown := fileNode{treeEntry: treeEntry{Name: "project.go.bak"}}
+	if icon, _ := unknown.icon(d, d.colors.Muted); icon != treeFileIcon {
+		t.Error("unexpected icon for unknown extension")
+	}
+	folder := fileNode{treeEntry: treeEntry{Name: "src.ts", Dir: true}}
+	if icon, _ := folder.icon(d, d.colors.Muted); icon != folderIcon {
+		t.Error("folder rendered as source file")
+	}
+}
+
 func TestFileTreeReconcile(t *testing.T) {
 	root := &fileNode{treeEntry: treeEntry{Dir: true}, expanded: true}
 	tr := fileTree{root: root, selected: root}
@@ -137,6 +165,114 @@ func fileTreeProvider(t *testing.T) (*codePage, func(string, string, string, cha
 		}
 	}
 	return p, reply
+}
+
+func TestFileTreeDragMove(t *testing.T) {
+	p, reply := fileTreeProvider(t)
+	d, tree := p.d, &p.tree
+	tree.refresh(p)
+	reply("list", `{"path":""}`, `{"entries":[{"name":"src","dir":true},{"name":"out","dir":true},{"name":"a.md"}],"upload":true}`, p.completed)
+	src, out, file := tree.rows()[0], tree.rows()[1], tree.rows()[2]
+	tree.clipboard, tree.cut = out, true
+	p.openFile("a.md", 0, 0)
+	reply("read", `{"path":"a.md"}`, `{"text":"hello","revision":"1"}`, p.completed)
+	var ops op.Ops
+	var router input.Router
+	draw := func() {
+		ops.Reset()
+		d.Layout(C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 2, PxPerSp: 2}, Constraints: layout.Exact(image.Pt(2800, 1400))})
+		router.Frame(&ops)
+	}
+	drag := func(from, to string) {
+		t.Helper()
+		draw()
+		var start, end, area image.Rectangle
+		for _, item := range router.AppendSemantics(nil) {
+			if item.Desc.Label == treeDragLabel {
+				area = item.Desc.Bounds
+			}
+		}
+		for _, item := range router.AppendSemantics(nil) {
+			if !item.Desc.Bounds.In(area) {
+				continue
+			}
+			switch item.Desc.Description {
+			case from:
+				start = item.Desc.Bounds
+			case to:
+				end = item.Desc.Bounds
+			}
+		}
+		if to == "" {
+			end = image.Rect(area.Min.X+4, area.Max.Y-36, area.Max.X-4, area.Max.Y-4)
+		}
+		if start.Empty() || end.Empty() {
+			t.Fatalf("missing rows for %s -> %s in %v, got %v and %v", from, to, area, start, end)
+		}
+		send := func(kind pointer.Kind, bounds image.Rectangle, buttons pointer.Buttons) {
+			pt := bounds.Min.Add(bounds.Max).Div(2)
+			router.Queue(pointer.Event{Kind: kind, Source: pointer.Mouse, Position: f32.Pt(float32(pt.X), float32(pt.Y)), Buttons: buttons})
+			draw()
+		}
+		send(pointer.Press, start, pointer.ButtonPrimary)
+		send(pointer.Move, end, pointer.ButtonPrimary)
+		send(pointer.Release, end, 0)
+	}
+	drag("a.md", "src")
+	reply("paste", `{"cut":true,"destination":"src","path":"a.md"}`, `{"path":"src/a.md"}`, p.completed)
+	reply("list", `{"path":"src"}`, `{"entries":[{"name":"a.md"}]}`, p.completed)
+	if p.activePath() != "src/a.md" || tree.selected != file || !src.expanded || tree.clipboard != out || !tree.cut || !tree.upload {
+		t.Fatal("move lost the document, selection, clipboard or root capabilities")
+	}
+	drag("src", "out")
+	reply("paste", `{"cut":true,"destination":"out","path":"src"}`, `{"path":"out/src"}`, p.completed)
+	reply("list", `{"path":"out"}`, `{"entries":[{"name":"src","dir":true}]}`, p.completed)
+	if p.activePath() != "out/src/a.md" || tree.selected != src {
+		t.Fatal("moving a folder lost the open document")
+	}
+	drag("out", "out/src")
+	if p.busy || d.drag.pending != nil {
+		t.Fatal("moved a folder into its own child")
+	}
+	drag("out/src/a.md", "")
+	reply("paste", `{"cut":true,"destination":"","path":"out/src/a.md"}`, `{"path":"a.md"}`, p.completed)
+	reply("list", `{"path":""}`, `{"entries":[{"name":"out","dir":true},{"name":"a.md"}],"upload":true}`, p.completed)
+	if p.activePath() != "a.md" || tree.selected != file {
+		t.Fatal("blank area did not move file back to the root")
+	}
+	p.active.ed.SetText("unsaved")
+	tree.paste(p, src, file)
+	if p.busy || p.message == "" || file.parent != tree.root {
+		t.Fatal("move did not guard unsaved document")
+	}
+}
+
+func TestFileTreeMenuCapabilities(t *testing.T) {
+	p, reply := fileTreeProvider(t)
+	p.tree.refresh(p)
+	reply("list", `{"path":""}`, `{"entries":[{"name":"a.txt"}],"upload":true}`, p.completed)
+	has := func(id string) bool {
+		return slices.ContainsFunc(p.tree.actions(C{}, p.d, p), func(a contextAction) bool { return a.id == p.prefix+"tree:"+id && a.run != nil })
+	}
+	if !has("upload") || !has("reveal") || has("external") {
+		t.Fatal("missing local folder actions")
+	}
+	p.tree.selected = p.tree.rows()[0]
+	if has("upload") || !has("reveal") || !has("external") {
+		t.Fatal("missing file actions")
+	}
+	p.page.session.endpoint = sshPrefix + "host"
+	if has("reveal") || !has("external") {
+		t.Fatal("remote path must not be revealed locally")
+	}
+	p.tree.selected = p.tree.root
+	if !has("upload") {
+		t.Fatal("missing remote upload action")
+	}
+	p.tree.upload = false
+	if has("upload") {
+		t.Fatal("upload offered by a legacy editor")
+	}
 }
 
 func TestFileTreeRevealDirectory(t *testing.T) {

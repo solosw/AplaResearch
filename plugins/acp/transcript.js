@@ -59,9 +59,9 @@ const PathLink = {
   methods:{
     async copyPath(e) {
       if (window.getSelection()?.toString()) return
-      e.preventDefault()
+      e.preventDefault(); e.stopPropagation()
       try {
-        await navigator.clipboard.writeText(this.path)
+        await copyChatText(this.path)
         this.copied=true
         clearTimeout(this.copyTimer)
         this.copyTimer=setTimeout(()=>this.copied=false,1300)
@@ -137,8 +137,28 @@ const Picture = {
     </button><span v-else class="image-state" :title="failure">{{ failure ? (item.name || "图片") + " · 预览不可用" : "加载图片…" }}</span></span>`,
 }
 
+// Gio has no built-in details interaction. Mount the body only on expansion
+// so hidden agent output cannot occupy layout space or receive clicks.
+const NativeDisclosure = {
+  props:['title','initial','plain'],
+  data() { return {opened:!!this.initial} },
+  render() {
+    const label = this.$slots.summary?.() || this.title
+    if (!apla.native) return h('details',{open:this.initial},[
+      h('summary',{class:{plain:this.plain}},label), this.$slots.default?.(),
+    ])
+    const toggle = this.plain ? h('div',{class:'fold-label'},label) : h('button',{
+      class:'fold-label', type:'button', 'aria-label':this.title, 'aria-expanded':this.opened,
+      onClick:() => this.opened=!this.opened,
+    },[label,h('span',{class:'fold-arrow'},this.opened ? '⌃' : '⌄')])
+    return h('div',{class:'native-disclosure',onReveal:() => this.opened=true},[
+      toggle, this.opened && !this.plain ? this.$slots.default?.() : null,
+    ])
+  },
+}
+
 const Resource = {
-  components:{PathLink,Picture,LinkedText}, props:['item'],
+  components:{PathLink,Picture,LinkedText,NativeDisclosure}, props:['item'],
   computed:{
     path() { return this.item.uri || '' },
     image() { return this.item.id || picturePath.test(this.path) },
@@ -146,7 +166,7 @@ const Resource = {
   },
   template:'<span class="resource"><Picture v-if="image" :key="item.id || path" :item="item"/>' +
     '<span v-if="!image" class="resource-name"><PathLink v-if="path" :path="path">{{item.name || path}}</PathLink><span v-else>{{ item.name }}</span><small>{{size}}</small></span></span>' +
-    '<details v-if="item.text" class="resource-text"><summary>文件内容</summary><pre><LinkedText :text="item.text"/></pre></details>',
+    '<NativeDisclosure v-if="item.text" class="resource-text" title="文件内容"><pre><LinkedText :text="item.text"/></pre></NativeDisclosure>',
 }
 
 const Gallery = {

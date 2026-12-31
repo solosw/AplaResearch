@@ -248,7 +248,7 @@ func (d *Desktop) Layout(g C) {
 		return dim
 	}))
 	d.finishDrag(g, toastHeight)
-	d.finishVue(g, toastHeight)
+	d.finishVue()
 }
 
 func (d *Desktop) setClient(client *link.Client) {

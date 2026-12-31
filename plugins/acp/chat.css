@@ -33,7 +33,7 @@ header { min-height: 32px; flex: none; color: var(--dim); gap: 3px; font-weight:
 .top-toggle, .top-actions span { display: none }
 .top-toggle .icon { stroke-width: 3 }
 .top-actions .icon-btn { width: 25px }
-.title, .item span, .tool span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left }
+.title, .item span, .tool summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left }
 .title { margin: 0 4px; min-width: 0; font-weight: max(600, var(--vscode-font-weight, 400)) }
 .feed { flex: 1; overflow-y: auto; min-height: 0; position: relative; padding: 4px clamp(9px,3.4vw,24px) 16px; overscroll-behavior: contain; scrollbar-width: thin; overflow-wrap: anywhere }
 .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: var(--dim); padding-bottom: 5vh }
@@ -197,6 +197,24 @@ button.send:hover:not(:disabled), button.primary:hover:not(:disabled) { backgrou
 .menu > button, .item button:first-child { justify-content: flex-start; width: 100%; min-width: 0 }
 small { font-size: calc(12rem / 14); color: var(--dim) }
 .menu small { display: block; padding: 6px }
+.menu.chat-edit {
+  position: fixed; inset: auto; z-index: 12; width: min(204px, calc(100vw - 8px));
+  max-height: calc(100vh - 8px); user-select: none; font-size: calc(13rem / 14);
+}
+.chat-edit > button { padding: 4px 9px; border-radius: 5px; min-height: 28px }
+.chat-edit > button.divider { margin-top: 5px; position: relative }
+.chat-edit > button.divider::before { content: ''; position: absolute; inset: -3px 5px auto; border-top: 1px solid var(--thin) }
+.chat-edit kbd { margin-left: auto; font: inherit; font-size: .9em; opacity: .7 }
+.chat-edit-notice { position: fixed; z-index: 13; left: 50%; top: 40px; transform: translateX(-50%); padding: 6px 12px; max-width: 95vw; width: max-content; pointer-events: none; box-shadow: 0 3px 12px #0002 }
+.chat-find { display: flex; align-items: center; gap: 2px; padding: 3px 5px; margin: 2px 4px; flex: none }
+.chat-find input { flex: 1; min-width: 0; padding: 3px 5px; color: var(--input-ink); background: var(--input); border-radius: 5px; outline-color: var(--focus) }
+.chat-find button:first-of-type { transform: rotate(180deg) }
+.chat-find small { margin: 0 3px; font-variant-numeric: tabular-nums }
+.feed article.find-match { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px }
+.feed article.find-match .clipped { max-height: none; mask-image: none }
+::highlight(chat-find) { background: var(--vscode-editor-findMatchBackground, #e6a21266) }
+.feed article { -webkit-user-select: text; user-select: text }
+.feed .md-bar, .fold-user { -webkit-user-select: none; user-select: none }
 .menu.session-options, .menu.commands { width: min(340px,100%) }
 .session-options.choosing { display: flex; flex-direction: column; overflow: hidden; padding: 6px; border-radius: 12px }
 .choosing .choices { min-height: 0; overflow-y: auto; scrollbar-width: thin; padding: 3px 0 }
@@ -226,7 +244,9 @@ h2 { justify-content: space-between; font-size: calc(15rem / 14); margin: 0 0 13
 label { display: block; margin-bottom: 11px; color: var(--dim); font-size: calc(12rem / 14) }
 .dialog input, .dialog textarea { display: block; margin-top: 4px; width: 100%; border-radius: 7px; background: var(--input); border: 1px solid var(--input-border); padding: 7px 9px; font-size: calc(13rem / 14); color: var(--input-ink) }
 .actions { margin-top: 14px; justify-content: flex-end; flex-wrap: wrap }
-.permission::backdrop { background: #16161738 }
+.permission::backdrop, .agent-removal::backdrop { background: #16161738 }
+.agent-removal ul { max-height: 30vh; overflow: auto; padding-left: 20px }
+.agent-removal .remove-agent { color: var(--vscode-errorForeground, #c34242) }
 .permission[open] { display: flex; flex-direction: column; width: min(410px, calc(100vw - 20px)); max-height: calc(100vh - 20px); color: var(--ink); overflow: hidden; overflow-wrap: anywhere; padding: 13px; box-shadow: 0 8px 30px #0002 }
 .permission h2 { flex: none; justify-content: flex-start; margin-bottom: 8px; font-size: 1rem }
 .permission h2:focus { outline: none }
@@ -252,6 +272,46 @@ label { display: block; margin-bottom: 11px; color: var(--dim); font-size: calc(
 .placement select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer }
 .folder, .dialog, .bar, .composer, .actions, .item { min-width: 0; overflow-wrap: anywhere }
 .shade { grid-template-columns: minmax(0,1fr) }
+.gateway::backdrop { background: color-mix(in srgb, var(--vscode-editor-background) 65%, transparent) }
+.dialog.gateway[open] {
+  display: flex; flex-direction: column; width: min(480px, calc(100vw - 16px)); max-width: none;
+  max-height: calc(100vh - 16px); padding: clamp(9px, 3vw, 16px); gap: 10px; scrollbar-width: thin;
+}
+.gateway h2, .gateway .actions { margin: 0; flex: none }
+.gateway .actions { padding-top: 8px; border-top: 1px solid var(--thin) }
+.gateway .actions button { min-width: 60px }
+.gateway-body { overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; padding: 3px; min-height: min(76px, 34vh) }
+.gateway fieldset { border: none; padding: 0; margin: 0; min-width: 0 }
+.gateway label { margin: 10px 0 0; min-width: 0 }
+.gateway .gateway-check { display: flex; align-items: center; gap: 7px; cursor: pointer; color: var(--ink) }
+.gateway .gateway-check:first-child { margin: 0; font-size: inherit; font-weight: max(500, var(--vscode-font-weight,400)) }
+.gateway .gateway-check input { flex: none; width: auto; margin: 0; accent-color: var(--focus) }
+.gateway small { display: block; margin-top: 4px; font-size: calc(11.5rem / 14) }
+.gateway .tabs { display: flex; align-items: center; gap: 8px; margin: 10px 0 }
+.gateway-row, .gateway-model { display: flex; align-items: center; gap: 6px; min-width: 0 }
+.gateway-row { margin-top: 8px }
+.gateway .gateway-row :is(input, select) { min-width: 0; margin: 0; flex: 1 }
+.gateway-row button { font-size: calc(12rem / 14); background: var(--fill); border: 1px solid var(--thin) }
+.gateway-caption { justify-content: space-between; border-top: 1px solid var(--thin); padding-top: 10px; flex-wrap: wrap }
+.gateway-models { border: 1px solid var(--thin); border-radius: 8px; margin-top: 6px; padding: 5px }
+.gateway .gateway-models input[type=search] { min-width: 0; margin: 0 }
+.gateway-list { max-height: min(31vh, 220px); overflow-y: auto; scrollbar-width: thin; padding: 4px 0 0 }
+.gateway-model { padding: 4px; border-radius: 5px }
+.gateway-model:hover { background: var(--hover) }
+.gateway .gateway-model .gateway-check { margin: 0; font-size: calc(12rem / 14); font-weight: inherit; flex: 1 }
+.gateway .gateway-model .model-chat { flex: none; font-size: calc(11.5rem / 14); color: var(--dim) }
+.gateway-list input[type=checkbox]:focus-visible { outline-offset: 0 }
+.gateway-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px; margin-top: 12px; border-radius: 9px; border: 1px solid var(--thin); background: var(--fill) }
+.gateway-modes button { color: var(--dim); padding: 4px; font-size: calc(12rem / 14) }
+.gateway-modes button[aria-pressed=true] { background: var(--vscode-button-background); color: var(--vscode-button-foreground) }
+.gateway-protocols { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 196px),1fr)); gap: 0 9px }
+.gateway select { display: block; font: inherit; width: 100%; min-width: 0; margin-top: 4px; color: var(--input-ink); background: var(--input); border: 1px solid var(--input-border); padding: 7px 4px; border-radius: 7px; outline-color: var(--focus) }
+.gateway [role=alert], .gateway .gateway-warning { flex: none; color: var(--vscode-errorForeground, var(--ink)); font-size: calc(12rem / 14) }
+.gateway [role=alert] { max-height: 20vh; overflow: auto }
+@media (max-height: 240px) {
+  .dialog.gateway[open] { display: block; padding: 6px; max-height: calc(100vh - 6px) }
+  .gateway .actions { margin-top: 8px }
+}
 .dialog.extensions, .dialog.changes { width: min(100%,640px); padding: clamp(8px,3vw,16px) }
 .extensions fieldset { margin: 10px 0 0; padding: 0; border: none; min-width: 0 }
 .extensions .tabs, .extension-row > div, .changes .changes-total, .subagent summary { display: flex; align-items: center; gap: 5px }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"image"
 	"net"
 	"reflect"
 	"slices"
@@ -283,10 +282,7 @@ func (d *Desktop) display(e *desktopEndpoint, w *workspaceSession) {
 					if page.editor != nil {
 						page.editor.suspendEditor()
 					}
-					if page.visible {
-						page.view.show("", image.Rectangle{})
-					}
-					page.drawn, page.visible = false, false
+					page.hideVue()
 				}
 			}
 			for _, group := range d.active.groups {

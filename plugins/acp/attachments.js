@@ -48,7 +48,7 @@ const AttachmentPicker = {
   template: `<button type="button" @click.stop="composerHost.insertReference()" :disabled="composerHost.attachmentRefs.length>=6">
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8 M8 17h6"/></svg>引用文件或文件夹<span>@</span>
   </button>
-  <button type="button" @click.stop="composerHost.chooseImages()" :disabled="composerHost.attaching || composerHost.attachmentImages.length>=4">
+  <button v-if="!apla.native" type="button" @click.stop="composerHost.chooseImages()" :disabled="composerHost.attaching || composerHost.attachmentImages.length>=4">
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3z M3 17l5-5 4 4 4-6 5 6 M9 8a1 1 0 1 0 0 .01"/></svg>添加图片<span>PNG / JPEG</span>
   </button>`,
 }
@@ -125,6 +125,7 @@ const attachments = {
       this.$refs.input.closest('.composer').querySelector('.attachment-input').click()
     },
     pasteImages(event) {
+      if (event.clipboardData?.getData('text/plain')) return
       const files = Array.from(event.clipboardData?.files || []).filter(f => f.type.startsWith('image/'))
       if (files.length) { event.preventDefault(); this.addImages(files) }
     },

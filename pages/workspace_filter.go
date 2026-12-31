@@ -129,10 +129,12 @@ func (d *Desktop) emptyWorkspaceFilter() W {
 	return inset(8, 6, d.label(d.tr("暂无打开的文件夹", "No folders open"), 13, d.color("sideBar.foreground", d.colors.Muted), false))
 }
 
-func (d *Desktop) pickFilteredFolder() {
+func (d *Desktop) pickFilteredFolder() { d.pickFilteredWorkspace(false) }
+
+func (d *Desktop) pickFilteredWorkspace(create bool) {
 	endpoint := d.tree.filter.endpoint
 	if endpoint == "" || endpoint == d.endpoint && d.endpointClient(endpoint) != nil {
-		d.pickFolder()
+		d.startFolderPicker(create)
 		return
 	}
 	index := -2
@@ -147,5 +149,8 @@ func (d *Desktop) pickFilteredFolder() {
 		}
 	}
 	d.chooseWorkspaceTarget()
-	d.selectWorkspaceTarget(endpoint, index)
+	if d.picker.targets != nil {
+		d.picker.create = create
+		d.selectWorkspaceTarget(endpoint, index)
+	}
 }

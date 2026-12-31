@@ -22,8 +22,9 @@ import (
 )
 
 // Open the same directory locally and over SSH via the center terminal selector.
-// No WebView runs timers during the idle interval.
+// No browser runs timers during the idle interval.
 func TestTerminalAcrossSSH(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	dir := os.Getenv("APLA_TERMINAL_DIR")
 	if dir == "" {
 		t.Skip("set APLA_TERMINAL_DIR to run with a packaged terminal")
@@ -247,6 +248,7 @@ func TestTerminalAcrossSSH(t *testing.T) {
 }
 
 func TestSSHPageRecovery(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	for _, scenario := range []string{"resume", "fingerprint", "root", "workspace", "disabled", "version", "old core", "expired", "window closed", "no lease"} {
 		t.Run(scenario, func(t *testing.T) {
 			connectionHome(t)

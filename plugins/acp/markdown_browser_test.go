@@ -62,7 +62,7 @@ async function run(){
   links[5].click()
   await until(()=>host.error.includes('模拟拒绝'),'opener error not surfaced '+host.error)
   await until(async()=>await count()===5,'missing or duplicate opens')
-  check(location.href===initial && !window.injected,'webview navigation')
+  check(location.href===initial && !window.injected,'unexpected page navigation')
 }
 setTimeout(()=>run().then(()=>apla.call('test.done',{ok:true})).catch(e=>apla.call('test.done',{error:String(e)})))
 `

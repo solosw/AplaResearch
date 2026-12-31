@@ -245,6 +245,14 @@ func TestReadLimitsAndSearch(t *testing.T) {
 		if _, err := execute(root, "files.read", params{Path: name}); err == nil {
 			t.Error(name)
 		}
+		if result, err := execute(root, "files.read", params{Path: name, ExternalFallback: true}); err != nil || !result.(map[string]bool)["external"] {
+			t.Fatalf("missing fallback for %q: %v %v", name, result, err)
+		}
+	}
+	for _, name := range []string{"src", "missing", "../unsafe"} {
+		if _, err := execute(root, "files.read", params{Path: name, ExternalFallback: true}); err == nil {
+			t.Fatalf("unsafe fallback for %q", name)
+		}
 	}
 	if doc, err := execute(root, "files.read", params{Path: "exact"}); err != nil || len(doc.(document).Text) != maxText {
 		t.Fatal(err)
@@ -277,6 +285,9 @@ func TestHardLink(t *testing.T) {
 	}
 	if err := os.Link(outside, filepath.Join(root.Name(), "alias")); err != nil {
 		t.Skip(err)
+	}
+	if _, err := execute(root, "files.read", params{Path: "alias", ExternalFallback: true}); err == nil {
+		t.Error("offered external open for a hard link")
 	}
 	if _, err := execute(root, "files.read", params{Path: "alias"}); err == nil {
 		t.Error("read external hard link on", runtime.GOOS)

@@ -13,8 +13,16 @@ import (
 	"github.com/solosw/AplaResearch/sdk"
 )
 
+//go:embed seti.css
+var setiCSS string
+
 //go:embed changes.js
-var changesJS string
+var changesPage string
+
+var changesJS = func() string {
+	css, _ := json.Marshal(setiCSS)
+	return "const setiCSS = " + string(css) + ";\n" + changesPage
+}()
 
 // Keep externally supplied patches separate from the workspace Git view.
 // These pages receive data only and have no filesystem or Git methods.

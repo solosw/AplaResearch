@@ -1,5 +1,5 @@
 const style = document.createElement('style')
-style.textContent = `
+style.textContent = setiCSS + `
 * { box-sizing: border-box }
 .changes {
   --line: var(--vscode-panel-border, color-mix(in srgb, currentColor 14%, transparent));
@@ -26,8 +26,22 @@ header strong { font-size: 1rem }
 .count { font-variant-numeric: tabular-nums; padding: 0 .5em; border-radius: 1em; background: color-mix(in srgb, currentColor 9%, transparent) }
 .refresh { margin-left: auto; gap: .35rem; padding: .25rem .45rem; border-radius: 4px }
 .refresh svg { width: 1.15rem; height: 1.15rem }
+.tabs { flex: none; display: flex; overflow-x: auto; scrollbar-width: thin; border-bottom: 1px solid var(--line) }
+.tab { display: flex; align-items: center; flex: none; max-width: min(18rem, 85%); border-right: 1px solid var(--line); color: var(--muted) }
+.tab.active { color: inherit; box-shadow: inset 0 2px var(--accent); background: var(--vscode-tab-activeBackground, transparent) }
+.tab-path { padding: .55rem .5rem .55rem .75rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.tab-close { flex: none; margin-right: .35rem; width: 1.4rem; height: 1.4rem; border-radius: 4px; font-size: 1.1rem }
 .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: clamp(14rem, 29%, 23rem) minmax(0, 1fr) }
 nav { overflow: auto; padding: .35rem 0; border-right: 1px solid var(--line); background: var(--vscode-sideBar-background, transparent); color: var(--vscode-sideBar-foreground, inherit) }
+.file::before, .tab-path::before {
+  content: ''; display: inline-block; width: 16px; height: 16px; flex: none;
+  background-color: var(--seti-dark, var(--muted));
+  --document: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%2016%2016'%3E%3Cpath%20fill%3D'none'%20stroke%3D'black'%20stroke-linejoin%3D'round'%20d%3D'M3%201.5h6l4%204v9H3zM9%201.5v4h4'%2F%3E%3C%2Fsvg%3E");
+  -webkit-mask: var(--seti, var(--document)) center / contain no-repeat;
+  mask: var(--seti, var(--document)) center / contain no-repeat;
+}
+.tab-path::before { vertical-align: middle; margin-right: .35rem }
+:is(.vscode-light, .vscode-high-contrast-light) :is(.file, .tab-path)::before { background-color: var(--seti-light, var(--muted)) }
 .file { width: 100%; padding: .45rem .8rem; text-align: left; border-left: 3px solid transparent }
 .file[aria-current] { background: var(--vscode-list-inactiveSelectionBackground, color-mix(in srgb, var(--accent) 13%, transparent)); color: var(--vscode-list-inactiveSelectionForeground, inherit); border-left-color: var(--accent) }
 .name { min-width: 0; flex: 1 }
@@ -113,10 +127,20 @@ function parsePatch(patch) {
 
 export default {
   data: () => ({
-    files: [], selected: null, patch: null, limit: 0, loading: true, truncated: false,
+    files: [], tabs: [], selected: null, patch: null, limit: 0, loading: true, truncated: false,
     snapshot: typeof snapshotMode !== 'undefined' && snapshotMode, caller: '',
     error: '', patchError: '', notice: '', takeError: '', version: 0, taking: false, timer: null,
   }),
+  computed: {
+    duplicateNames() {
+      const seen = new Set(), duplicates = new Set()
+      for (const {name} of this.tabs) {
+        if (seen.has(name)) duplicates.add(name)
+        seen.add(name)
+      }
+      return duplicates
+    },
+  },
   mounted() {
     this.timer = setInterval(this.receive, 1200)
     this.receive(true)
@@ -130,31 +154,58 @@ export default {
   },
   methods: {
     async receive(initial) {
-      if (this.taking || (initial !== true && document.hidden)) return
+      if (this.taking || (initial !== true && (document.hidden || this.loading))) return
       this.taking = true
-      let target
+      const targets = []
       try {
-        // A reused tab can receive several requests while it is hidden.
+        // Keep every requested path, even when several arrive while hidden.
         for (let i = 0; i < 16; i++) {
           const data = await apla.call('files.take', {})
           if (this.timer === null || !data) break
-          target = data
+          targets.push(data)
         }
         this.takeError = ''
       } catch (err) { this.takeError = err.message }
       finally { this.taking = false }
-      if (this.timer === null || (initial !== true && !target)) return
-      if (!this.snapshot) return this.refresh(target?.path)
+      if (this.timer === null || (initial !== true && !targets.length)) return
+      if (!this.snapshot) return this.refresh(targets)
       this.loading = false
-      if (!target) { this.error = '请从来源插件重新打开差异快照'; return }
+      if (!targets.length) { this.error = '请从来源插件重新打开差异快照'; return }
       this.error = ''
-      this.caller = target.caller
-      this.selected = { path: target.path }
-      this.limit = 800
-      this.version++
-      this.patch = parsePatch(target)
+      for (const target of targets) {
+        const tab = this.openTab(target.path)
+        tab.data = target
+      }
+      return this.select({path: targets.at(-1).path})
     },
-    async refresh(path) {
+    openTab(path) {
+      let tab = this.tabs.find(t => t.path === path)
+      if (!tab) {
+        this.tabs.push({path, name: path.split('/').pop(), data: null, top: 0, left: 0, limit: 800})
+        tab = this.tabs.at(-1)
+      }
+      return tab
+    },
+    rememberPosition() {
+      const view = this.$refs.patch
+      if (!view) return
+      const tab = this.tabs.find(t => t.path === this.selected?.path)
+      if (tab) Object.assign(tab, {top: view.scrollTop, left: view.scrollLeft, limit: this.limit})
+    },
+    activate(tab) {
+      return this.select(this.snapshot ? {path: tab.path} : this.files.find(f => f.path === tab.path))
+    },
+    closeTab(tab) {
+      const index = this.tabs.indexOf(tab)
+      this.tabs.splice(index, 1)
+      if (tab.path !== this.selected?.path) return
+      if (this.tabs.length) return this.activate(this.tabs[index] || this.tabs.at(-1))
+      this.version++
+      this.selected = this.patch = null
+      this.patchError = ''
+    },
+    async refresh(targets = []) {
+      this.rememberPosition()
       const version = ++this.version
       this.loading = true
       this.error = this.notice = ''
@@ -164,10 +215,16 @@ export default {
         this.loading = false
         this.files = result.files.map(describe)
         this.truncated = result.truncated
-        const next = this.files.find(f => f.path === (path ?? this.selected?.path))
+        const byPath = new Map(this.files.map(file => [file.path, file]))
+        this.tabs = this.tabs.filter(tab => byPath.has(tab.path))
+        for (const tab of this.tabs) tab.data = null
+        for (const {path} of targets) if (byPath.has(path)) this.openTab(path)
+        const path = targets.at(-1)?.path
+        const next = byPath.get(path || this.selected?.path)
         if (path && !next) this.notice = '变更列表中未找到 ' + path
         this.selected = null
-        if (next || (!path && this.files.length)) this.select(next || this.files[0])
+        if (next) return this.select(next)
+        if (!path && this.files.length) return this.select(byPath.get(this.tabs[0]?.path) || this.files[0])
       } catch (err) {
         if (version !== this.version) return
         this.loading = false
@@ -175,17 +232,28 @@ export default {
       }
     },
     async select(file) {
+      this.rememberPosition()
+      const tab = this.openTab(file.path)
       const version = ++this.version
       this.selected = file
       this.patch = null
-      this.limit = 800
+      this.limit = tab.limit
       this.patchError = this.notice = ''
       await this.$nextTick()
       if (version !== this.version) return
       this.$refs.list?.querySelector('[aria-current]')?.scrollIntoView({block: 'nearest'})
+      this.$refs.tabs?.querySelector('.active')?.scrollIntoView({block: 'nearest', inline: 'nearest'})
       try {
-        const patch = await apla.call('files.changes', {path: file.path})
-        if (version === this.version) this.patch = parsePatch(patch)
+        // Store only raw patches in inactive tabs; expand rows for the visible file.
+        if (!tab.data && !this.snapshot) {
+          const data = await apla.call('files.changes', {path: file.path})
+          if (version !== this.version) return
+          tab.data = data
+        }
+        if (this.snapshot) this.caller = tab.data.caller
+        this.patch = parsePatch(tab.data)
+        await this.$nextTick()
+        if (version === this.version) this.$refs.patch?.scrollTo(tab.left, tab.top)
       } catch (err) {
         if (version === this.version) this.patchError = err.message
       }
@@ -207,6 +275,14 @@ export default {
       </button>
       </template>
     </header>
+    <div v-if="tabs.length && !loading && !error" class="tabs" ref="tabs" role="group" aria-label="已打开的变更文件">
+      <div v-for="tab in tabs" :key="tab.path" class="tab" :class="{active: tab.path === selected?.path}">
+        <button class="tab-path" :data-file="tab.name" :title="tab.path" :aria-pressed="tab.path === selected?.path" @click="activate(tab)">
+          {{ duplicateNames.has(tab.name) ? tab.path : tab.name }}
+        </button>
+        <button class="tab-close" :aria-label="'关闭 ' + tab.path" @click="closeTab(tab)">×</button>
+      </div>
+    </div>
     <div class="notice" v-if="takeError || notice" role="status">{{ takeError || notice }}</div>
     <div class="empty" v-if="loading" role="status">正在读取变更…</div>
     <div class="empty" v-else-if="error" role="alert">{{ error }}</div>
@@ -214,7 +290,7 @@ export default {
     <div class="workspace" :class="{snapshot}" v-else>
       <nav v-if="!snapshot" ref="list" aria-label="变更文件">
         <div class="notice" v-if="truncated">仅显示部分变更</div>
-        <button class="file" v-for="file in files" :key="file.path" :aria-current="file === selected ? 'true' : null"
+        <button class="file" :data-file="file.name" v-for="file in files" :key="file.path" :aria-current="file === selected ? 'true' : null"
           :title="file.path + '  ' + file.stage" @click="select(file)">
           <span class="name"><b>{{ file.name }}</b><small>{{ file.dir }}</small></span>
           <span class="status" :class="file.tone">{{ file.label }}</span>
@@ -233,7 +309,7 @@ export default {
         <template v-else>
           <div class="notice" v-if="patch.binary">二进制文件，无法显示文本差异</div>
           <div class="notice" v-if="patch.truncated">差异已截断，仅统计显示的部分</div>
-          <div class="patch" :key="version" v-if="patch.rows.length" tabindex="0" :style="{'--digits': patch.digits}">
+          <div class="patch" ref="patch" :key="version" v-if="patch.rows.length" tabindex="0" :style="{'--digits': patch.digits}">
             <div class="lines">
               <div class="row" v-for="(row, i) in patch.rows.slice(0, limit)" :key="i" :class="row.kind">
                 <span class="numbers" v-if="row.left !== undefined" aria-hidden="true"><span>{{ row.left }}</span><span>{{ row.right }}</span></span>{{ row.text }}
@@ -244,7 +320,7 @@ export default {
           <div class="empty" v-else-if="!patch.binary">没有文本差异</div>
         </template>
       </section>
-      <div class="empty" v-else>选择文件查看差异</div>
+      <div class="empty" v-else>{{ snapshot ? '从来源插件打开文件差异' : '选择文件查看差异' }}</div>
     </div>
   </main>`,
 }

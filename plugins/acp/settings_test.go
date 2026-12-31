@@ -71,7 +71,7 @@ func TestSettingsPage(t *testing.T) {
 			Methods                          []string
 			Background                       bool
 		}
-		if err != nil || json.Unmarshal(raw, &page) != nil || page.ID != "preferences" || page.Background || page.Region != "settings" || page.Entry != "settings.js" || page.Title != map[string]string{"en": "Agent settings", "zh-CN": "Agent 设置"}[lang] || !slices.Equal(page.Methods, []string{"chat.info", "chat.save"}) || !strings.Contains(page.Source, settingsJS) {
+		if err != nil || json.Unmarshal(raw, &page) != nil || page.ID != "preferences" || page.Background || page.Region != "settings" || page.Entry != "settings.js" || page.Title != map[string]string{"en": "Agent settings", "zh-CN": "Agent 设置"}[lang] || !slices.Equal(page.Methods, []string{"chat.info", "chat.save", "chat.deleteAgents"}) || !strings.Contains(page.Source, settingsJS) {
 			t.Fatal("unexpected page", lang, err)
 		}
 		if err := vuepage.Validate(page.Source, page.Methods); err != nil {
@@ -89,6 +89,112 @@ func TestSettingsPage(t *testing.T) {
 	if _, err := os.Stat(configFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("loading settings modified profiles", err)
 	}
+}
+
+func TestDeleteProfiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	workspace := t.TempDir()
+	t.Setenv("APLA_WORKSPACE", workspace)
+	customDefault := profile{defaultAgent.Name, "custom-solcode", []string{"--acp"}}
+	one := profile{"One", "agent-one", []string{"a", "b"}}
+	two := profile{"Two", "agent-two", nil}
+	later := profile{"Later", "agent-three", nil}
+	for _, p := range []profile{customDefault, one, two, later} {
+		if err := saveProfile(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func(folder string, targets ...profile) error {
+		raw, _ := json.Marshal(params{Folder: folder, Agents: targets})
+		_, err := settingsRPC("chat.deleteAgents", raw)
+		return err
+	}
+	before, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := two
+	stale.Command = "old-command"
+	for _, bad := range [][]profile{nil, {one, defaultAgent}, {customDefault}, {one, stale}, {one, one}, {{Name: "missing"}}} {
+		if remove(workspace, bad...) == nil {
+			t.Fatalf("accepted invalid deletion: %v", bad)
+		}
+	}
+	if remove(t.TempDir(), one) == nil {
+		t.Fatal("accepted cross-workspace request")
+	}
+	if after, err := os.ReadFile(configFile); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("rejected deletion changed profiles", err)
+	}
+	if err := remove(workspace, one, two); err != nil {
+		t.Fatal(err)
+	}
+	list, err := profiles()
+	if err != nil || len(list) != 2 || !list[0].matches(customDefault) || !list[1].matches(later) {
+		t.Fatal("deleted a profile outside the confirmed set", list, err)
+	}
+	if err := remove(workspace, later); err != nil {
+		t.Fatal(err)
+	}
+	list, err = profiles()
+	if err != nil || len(list) != 1 || !list[0].matches(customDefault) {
+		t.Fatal("lost customized default", list, err)
+	}
+}
+
+func TestDeleteAgentsBrowser(t *testing.T) {
+	browser := os.Getenv("APLA_VUE_BROWSER")
+	if browser == "" {
+		t.Skip("set APLA_VUE_BROWSER to run")
+	}
+	t.Chdir(t.TempDir())
+	workspace := t.TempDir()
+	t.Setenv("APLA_WORKSPACE", workspace)
+	for _, name := range []string{"Custom one", "Custom two"} {
+		if err := saveProfile(profile{name, "my-cli", []string{"--acp"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const exercise = `
+const previous = attachments.mounted
+let host
+attachments.mounted = function(){ host=this; previous.call(this) }
+;(async()=>{
+ const el=s=>document.querySelector(s)
+ const check=(ok,msg)=>{if(!ok)throw Error(msg)}
+ const wait=async fn=>{for(let i=0;i<300;i++){if(fn())return;await new Promise(r=>setTimeout(r,15))}throw Error(fn.toString()+' '+document.body.innerText)}
+ await wait(()=>host?.workspace && !host.pending)
+ host.selected='Custom one'; host.connected='Custom one'; host.thread='test-thread'; host.draft='保留草稿'
+ await host.$nextTick(); el('.model').click(); await wait(()=>el('.selector')); el('.selector').click()
+ await wait(()=>el('.clear-agents'))
+ check(!el('[title="删除 SolCode"]') && el('[title="删除 Custom one"]'),'wrong delete actions')
+ el('[title="删除 Custom one"]').click();await wait(()=>el('.agent-removal[open]'))
+ check(el('.agent-removal ul').textContent==='Custom one','wrong profile')
+ el('.agent-removal button').click();await wait(()=>!el('.agent-removal'))
+ check(host.agents.length===3,'cancel removed a profile')
+ el('.clear-agents').click(); await wait(()=>el('.agent-removal[open]'))
+ check(el('.agent-removal ul').textContent==='Custom oneCustom two','wrong clear targets')
+ el('.agent-removal .remove-agent').click(); await wait(()=>!el('.agent-removal'))
+ check(host.agents.length===1 && host.agents[0].name==='SolCode' && !el('.clear-agents'),'clear failed')
+ check(host.thread==='test-thread' && host.selected==='Custom one' && host.connected==='Custom one' && host.draft==='保留草稿' && !el('.send').disabled,'live chat disrupted')
+ host.dead=true;await host.$nextTick();check(el('.send').disabled,'deleted profile available for reconnect')
+ await apla.call('test.done',{ok:true})
+})().catch(e=>apla.call('test.done',{error:String(e)}))
+`
+	runChatBrowser(t, browser, "335,540", source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
+		switch m {
+		case "chat.info":
+			info, err := (&chat{workspace: workspace}).call(t.Context(), m, params{})
+			if err != nil {
+				return nil, err
+			}
+			delete(info.(map[string]any), "preferred")
+			return json.Marshal(info)
+		case "chat.deleteAgents":
+			return settingsRPC(m, raw)
+		}
+		return json.RawMessage("{}"), nil
+	})
 }
 
 func TestSettingsBrowser(t *testing.T) {
@@ -113,10 +219,10 @@ func TestSettingsBrowser(t *testing.T) {
  }
  const fits=()=>document.documentElement.scrollWidth<=innerWidth&&el('.primary').getBoundingClientRect().bottom<=Math.min(innerHeight,330)
  check(fits(),'layout '+[innerWidth,innerHeight,document.documentElement.scrollWidth,el('.primary').getBoundingClientRect().bottom])
- check(document.querySelectorAll('.profile').length===1 && el('[name=name]').value==='OpenCode' && el('textarea').value==='acp','default agent')
+ check(document.querySelectorAll('.profile').length===1 && el('[name=name]').value==='SolCode' && el('[name=command]').value==='solcode' && el('textarea').value==='--acp','default agent')
  input('command','demo-cli');el('.add').click();await wait(()=>!el('[name=name]').value)
  const missing='apla-uninstalled-settings-fixture-394873'
- input('name','OpenCode');input('command',missing);await wait(()=>el('footer [role=alert]'))
+ input('name','SolCode');input('command',missing);await wait(()=>el('footer [role=alert]'))
  check(el('.primary').disabled,'duplicate name')
  input('name','Local agent');input('args','--password\nexample');await wait(()=>!el('.primary').disabled)
  el('.primary').click();await wait(()=>el('footer [role=alert]')?.innerText.includes(en?'password':'密码'))
@@ -130,9 +236,20 @@ func TestSettingsBrowser(t *testing.T) {
  check(fits(),'copy action clipped')
  el('footer button[type=button]').click();await wait(()=>el('[name=name]').value==='Local agent')
  el('.profile:nth-child(1)').click();await wait(()=>el('[name=command]').value==='demo-cli')
- el('footer button[type=button]').click();await wait(()=>el('[name=command]').value==='opencode')
+ el('footer button[type=button]').click();await wait(()=>el('[name=command]').value==='solcode')
  input('command','updated-cli');await wait(()=>!el('.primary').disabled);el('.primary').click()
  await wait(()=>el('.profile[aria-current=true] small').textContent==='updated-cli')
+ check(!el('footer .remove-agent'),'default can be removed')
+ el('.clear-agents').click();await wait(()=>el('.agent-removal[open]'))
+ check(el('.agent-removal ul').textContent==='Local agent','protected default in clear list')
+ el('.agent-removal button').click();await wait(()=>!el('.agent-removal'))
+ check(document.querySelectorAll('.profile').length===2,'cancelled clear removed profiles')
+ input('name','Disposable');await wait(()=>!el('.primary').disabled);el('.primary').click()
+ await wait(()=>el('.profile[aria-current=true] b')?.textContent==='Disposable')
+ el('footer .remove-agent').click();await wait(()=>el('.agent-removal[open]'))
+ check(el('.agent-removal li').textContent==='Disposable','wrong removal target')
+ el('.agent-removal .remove-agent').click();await wait(()=>!el('.agent-removal'))
+ check(document.querySelectorAll('.profile').length===2 && el('[name=name]').value==='SolCode','wrong selection after removal')
  await apla.call('test.done',{ok:true,width:innerWidth,height:innerHeight})
 })().catch(e=>apla.call('test.done',{error:String(e)}))
 `
@@ -150,7 +267,7 @@ func TestSettingsBrowser(t *testing.T) {
 					done <- string(raw)
 					return json.RawMessage("true"), nil
 				}
-				if m == "chat.save" {
+				if m == "chat.save" || m == "chat.deleteAgents" {
 					var p params
 					if json.Unmarshal(raw, &p) != nil || p.Folder != workspace {
 						t.Error("missing workspace")

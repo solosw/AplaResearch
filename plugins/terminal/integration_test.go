@@ -239,6 +239,9 @@ func TestPackagedTerminalBrowser(t *testing.T) {
 		Methods                   []string
 	}
 	host := func(_ context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
+		if method == "apla.layout.get" {
+			return json.RawMessage(`{"goPage":false}`), nil
+		}
 		if method != "apla.layout.registerPage" {
 			t.Errorf("unexpected callback %q", method)
 		}

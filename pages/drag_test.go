@@ -156,6 +156,45 @@ func TestDropProvider(t *testing.T) {
 	}
 }
 
+func TestSystemDropPaths(t *testing.T) {
+	d := &Desktop{}
+	w := &workspaceSession{path: t.TempDir(), endpoint: "本机"}
+	inside := filepath.Join(w.path, "a.txt")
+	other := t.TempDir()
+	external := []string{filepath.Join(other, "a.txt"), filepath.Join(other, "b.png")}
+	for _, tc := range []struct {
+		files                       []string
+		canUpload, upload, rejected bool
+	}{
+		{[]string{inside}, true, false, false},
+		{external, true, true, false},
+		{external, false, false, true},
+		{[]string{inside, external[0]}, true, false, true},
+		{[]string{"../a.txt"}, true, false, true},
+		{[]string{w.path + "/../a.txt"}, true, false, true},
+	} {
+		paths, upload, problem := d.systemDropPaths(w, tc.files, tc.canUpload)
+		if upload != tc.upload || (problem != "") != tc.rejected {
+			t.Fatalf("%+v yielded upload=%v problem=%q", tc, upload, problem)
+		}
+		if upload || tc.rejected {
+			if len(paths) != 0 {
+				t.Fatal("absolute path disclosed to editor", paths)
+			}
+		} else if !slices.Equal(paths, []string{"a.txt"}) {
+			t.Fatal(paths)
+		}
+	}
+	// The same absolute path on a different machine is never a workspace reference.
+	w.endpoint = sshPrefix + "remote"
+	for _, enabled := range []bool{true, false} {
+		paths, upload, problem := d.systemDropPaths(w, []string{inside}, enabled)
+		if len(paths) != 0 || upload != enabled || (problem == "") != enabled {
+			t.Fatal(paths, upload, problem)
+		}
+	}
+}
+
 func TestDragRegions(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	d := newDesktop(t.Context(), func() {})
@@ -210,6 +249,7 @@ func TestDragRegions(t *testing.T) {
 }
 
 func TestDragVueRegions(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	setTestHome(t, t.TempDir())
 	d := newDesktop(t.Context(), func() {})
 	defer d.Close()

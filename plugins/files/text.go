@@ -33,9 +33,6 @@ func load(dir *os.Root, name string, info os.FileInfo) ([]byte, error) {
 	if !info.Mode().IsRegular() || !safeEntry(info) {
 		return nil, errors.New("请选择普通文件")
 	}
-	if info.Size() > int64(maxText+len(bom)) {
-		return nil, errLarge
-	}
 	f, err := dir.OpenFile(name, readFlags, 0)
 	if err != nil {
 		return nil, err
@@ -47,6 +44,10 @@ func load(dir *os.Root, name string, info os.FileInfo) ([]byte, error) {
 	}
 	if !os.SameFile(info, current) || !safeOpened(f, current) {
 		return nil, errConflict
+	}
+	// Only classify a file as too large after verifying access and identity.
+	if current.Size() > int64(maxText+len(bom)) {
+		return nil, errLarge
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(maxText+len(bom)+1)))
 	if err != nil {

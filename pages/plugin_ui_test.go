@@ -218,6 +218,7 @@ func TestPluginUIValidation(t *testing.T) {
 }
 
 func TestPluginUIMultiplePages(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	home := t.TempDir()
 	setTestHome(t, home)
 	wake := make(chan struct{}, 1)

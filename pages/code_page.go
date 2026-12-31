@@ -40,7 +40,7 @@ type codePage struct {
 	active, discard        *codeDocument
 	busy, mutating, hidden bool
 	completed              chan func()
-	markdownJump           chan func()
+	markdown               *markdownPreview
 	dropped                []string
 }
 
@@ -112,13 +112,7 @@ func (d *Desktop) pollCodePages(g C) {
 			complete()
 		default:
 		}
-		if !p.busy {
-			select {
-			case jump := <-p.markdownJump:
-				jump()
-			default:
-			}
-		}
+		p.pollMarkdown(g)
 		for !p.busy && len(p.dropped) > 0 {
 			p.openFile(p.dropped[0], 0, 0)
 			p.dropped = p.dropped[1:]
@@ -235,10 +229,14 @@ func (p *codePage) selectDoc(doc *codeDocument, line, column int) {
 }
 
 func (p *codePage) openFile(name string, line, column int) {
-	p.openFileAt(name, line, column, nil)
+	p.openFileAt(name, line, column, false, nil)
 }
 
-func (p *codePage) openFileAt(name string, line, column int, prepare func(*codeDocument) bool) {
+func (p *codePage) openTreeFile(name string) {
+	p.openFileAt(name, 0, 0, true, nil)
+}
+
+func (p *codePage) openFileAt(name string, line, column int, external bool, prepare func(*codeDocument) bool) {
 	if !treePath(name) || p.busy {
 		return
 	}
@@ -250,8 +248,19 @@ func (p *codePage) openFileAt(name string, line, column int, prepare func(*codeD
 			return
 		}
 	}
-	var file struct{ Text, Revision string }
-	p.request("read", map[string]string{"path": name}, &file, func() {
+	var file struct {
+		Text, Revision string
+		External       bool
+	}
+	params := map[string]any{"path": name}
+	if external {
+		params["externalFallback"] = true
+	}
+	p.request("read", params, &file, func() {
+		if external && file.External {
+			p.openExternal(name)
+			return
+		}
 		if file.Revision == "" || len(file.Text) > 512<<10 || strings.ContainsRune(file.Text, 0) {
 			p.message = p.d.tr("插件返回的文件内容或版本无效", "Invalid file contents or version from plugin")
 			return

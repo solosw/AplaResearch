@@ -13,20 +13,27 @@ import (
 	"time"
 )
 
-func TestOpenCodeProfiles(t *testing.T) {
+func TestSolCodeProfiles(t *testing.T) {
 	t.Chdir(t.TempDir())
 	info, err := (&chat{}).call(t.Context(), "chat.info", params{})
-	if err != nil || info.(map[string]any)["preferred"] != "OpenCode" {
+	if err != nil || info.(map[string]any)["preferred"] != "SolCode" {
 		t.Fatal(info, err)
 	}
 	list, err := profiles()
-	if err != nil || len(list) != 1 || !list[0].matches(profile{"OpenCode", "opencode", []string{"acp"}}) {
+	if err != nil || len(list) != 1 || !list[0].matches(profile{"SolCode", "solcode", []string{"--acp"}}) {
 		t.Fatal(list, err)
 	}
-	if _, err := os.Stat("opencode"); !os.IsNotExist(err) {
-		t.Fatal("reading settings must not install OpenCode", err)
+	want, err := agentPath("solcode")
+	if err != nil {
+		want, err = solCodePath()
 	}
-	legacy := []profile{{"Claude Code", "claude-agent-acp", nil}, {"Codex", "my-codex", []string{"custom"}}, {"Gemini CLI", "gemini", []string{"--acp"}}, defaultAgent, {"Local", "my-agent", nil}}
+	if got, lookupErr := defaultAgent.executable(); err != nil || lookupErr != nil || got != want {
+		t.Fatal("wrong SolCode executable", got, want, err, lookupErr)
+	}
+	if _, err := os.Stat("solcode"); !os.IsNotExist(err) {
+		t.Fatal("reading settings must not install SolCode", err)
+	}
+	legacy := []profile{{"Claude Code", "claude-agent-acp", nil}, {"Codex", "my-codex", []string{"custom"}}, {"Gemini CLI", "gemini", []string{"--acp"}}, {"OpenCode", "opencode", []string{"acp"}}, {"Local", "my-agent", nil}}
 	data, err := json.Marshal(legacy)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +61,46 @@ func TestOpenCodeProfiles(t *testing.T) {
 	}
 }
 
-func TestOpenCodeConnect(t *testing.T) {
+func TestSolCodeMigration(t *testing.T) {
+	t.Chdir(t.TempDir())
+	work := t.TempDir()
+	old := profile{"OpenCode", "opencode", []string{"acp"}}
+	other := profile{"Other", "other", nil}
+	sol := profile{"SolCode", "custom-solcode", []string{"--acp", "--standalone"}}
+	log, _, err := beginTurn(work, params{Text: "old chat", Agent: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.close()
+	for _, tc := range []struct{ from, want []profile }{
+		{[]profile{old, other}, []profile{defaultAgent, other}},
+		{[]profile{old, other, sol}, []profile{sol, other}},
+		{[]profile{{"OpenCode", "custom", old.Args}}, []profile{{"OpenCode", "custom", old.Args}}},
+	} {
+		data, err := json.Marshal(tc.from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configFile, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := profiles()
+		if err != nil || len(got) != len(tc.want) {
+			t.Fatal(got, err)
+		}
+		for i, want := range tc.want {
+			if !got[i].matches(want) {
+				t.Fatal(got, tc.want)
+			}
+		}
+	}
+	record, err := readChat(work, log.id, 0)
+	if err != nil || record.(map[string]any)["agent"] != old.Name || record.(map[string]any)["messages"].([]event)[0].Text != "old chat" {
+		t.Fatal(record, err)
+	}
+}
+
+func TestSolCodeConnect(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix test peer wrapper")
 	}
@@ -67,15 +113,12 @@ func TestOpenCodeConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path, err := openCodePath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	path := filepath.Join(t.TempDir(), "solcode")
+	if err := saveProfile(profile{defaultAgent.Name, path, defaultAgent.Args}); err != nil {
 		t.Fatal(err)
 	}
 	wrapper := fmt.Sprintf(`#!/bin/sh
-[ "$#" = 1 ] && [ "$1" = acp ] && [ "$OPENCODE_DISABLE_AUTOUPDATE" = 1 ] || exit 1
+[ "$#" = 1 ] && [ "$1" = --acp ] || exit 1
 exec %q '-test.run=^TestChatPeer$' -- %q
 `, peer, filepath.Base(workspace))
 	if err = os.WriteFile(path, []byte(wrapper), 0700); err != nil {
@@ -85,7 +128,7 @@ exec %q '-test.run=^TestChatPeer$' -- %q
 	defer c.close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if _, err = c.call(ctx, "chat.connect", params{Agent: profile{Name: "OpenCode"}}); err != nil {
+	if _, err = c.call(ctx, "chat.connect", params{Agent: profile{Name: "SolCode"}}); err != nil {
 		t.Fatal(err)
 	}
 	for after := 0; ctx.Err() == nil; {
@@ -336,9 +379,26 @@ func TestWindowIsolation(t *testing.T) {
 		t.Fatal(msg)
 	}
 	a.close()
+	beta, _, err := configuredAgent("Beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.call(ctx, "chat.deleteAgents", params{Folder: a.workspace, Agents: []profile{beta}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := configuredAgent("Beta"); err == nil {
+		t.Fatal("removed profile remained available to new connections")
+	}
 	send(b, "again")
 	if msg := receive(b, "done"); msg != "done:end_turn;" {
 		t.Fatal(msg)
+	}
+	b.mu.Lock()
+	thread := b.running.thread
+	b.mu.Unlock()
+	record, err := readChat(b.workspace, thread, 0)
+	if err != nil || record.(map[string]any)["agent"] != "Beta" || record.(map[string]any)["revision"] != 2 {
+		t.Fatal("removing a profile changed history or broke a live session", record, err)
 	}
 	if _, err := b.submit(params{Agent: profile{Name: "Alpha"}, Text: "switch"}); err == nil {
 		t.Fatal("changed live agent")
@@ -600,6 +660,34 @@ func TestSuspendedReplyBacklog(t *testing.T) {
 	messages := got.(map[string]any)["messages"].([]event)
 	if len(messages) != 2 || messages[1].Text != "startmiddleend" || s.busy || s.dead {
 		t.Fatal("background transcript was lost", len(messages))
+	}
+}
+
+func TestPollReleasesBacklog(t *testing.T) {
+	s := &session{changed: make(chan struct{})}
+	c := chat{running: s}
+	for range 10000 {
+		s.add(event{Kind: "tool", Text: "read"})
+	}
+	after := 0
+	for len(s.events) > 0 {
+		result, err := c.poll(t.Context(), after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := result.(map[string]any)["after"].(int)
+		if next == after && len(s.events) > 0 {
+			t.Fatal("poll did not advance")
+		}
+		after = next
+	}
+	if s.events != nil || s.bytes != 0 || s.base != 10000 || s.delivered != after {
+		t.Fatalf("drained backlog: capacity %d, bytes %d, cursor %d", cap(s.events), s.bytes, s.base)
+	}
+	s.add(event{Kind: "text", Text: "next"})
+	result, err := c.poll(t.Context(), after)
+	if err != nil || result.(map[string]any)["after"] != after+1 {
+		t.Fatal("failed to resume after draining backlog", err)
 	}
 }
 

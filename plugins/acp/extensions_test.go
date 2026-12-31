@@ -182,7 +182,7 @@ func TestExtensionsNativePromptAndSkillInvocation(t *testing.T) {
 
 func TestPromptModeAndSkillCatalog(t *testing.T) {
 	workspace, _ := extensionFixture(t)
-	extensionFixtureFile(t, workspace, ".agents/skills/auto/SKILL.md", "---\ndescription: auto description\n---\nsecret body")
+	extensionFixtureFile(t, workspace, ".solcode/skills/auto/SKILL.md", "---\ndescription: auto description\n---\nsecret body")
 	extensionFixtureFile(t, workspace, ".agents/skills/manual/SKILL.md", "---\ndisable-model-invocation: true\n---\nmanual only")
 	cfg, err := saveExtensions(workspace, "Demo", `{"override":true,"prompt":"standing","skillCatalog":true}`)
 	if err != nil {

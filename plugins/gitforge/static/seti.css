@@ -1,0 +1,103 @@
+/*! Seti UI file icons (adapted paths and colors)
+https://github.com/jesseweed/seti-ui
+
+Copyright (c) 2014 Jesse Weed
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+/* javascript */
+.cursor-pointer:is([title$=".js" i], [title$=".mjs" i], [title$=".cjs" i], [title$=".jsx" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M11.4%2010h2.7v7.6c0%203.4-1.6%204.6-4.3%204.6-.6%200-1.5-.1-2-.3l.3-2.2c.4.2.9.3%201.4.3%201.1%200%201.9-.5%201.9-2.4V10zm5.1%209.2c.7.4%201.9.8%203%20.8%201.3%200%201.9-.5%201.9-1.3s-.6-1.2-2-1.7c-2-.7-3.3-1.8-3.3-3.6%200-2.1%201.7-3.6%204.6-3.6%201.4%200%202.4.3%203.1.6l-.6%202.2c-.5-.2-1.3-.6-2.5-.6s-1.8.5-1.8%201.2c0%20.8.7%201.1%202.2%201.7%202.1.8%203.1%201.9%203.1%203.6%200%202-1.6%203.7-4.9%203.7-1.4%200-2.7-.4-3.4-.7l.6-2.3z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #cbcb41;
+  --seti-light: #8a760b;
+}
+/* typescript */
+.cursor-pointer:is([title$=".ts" i], [title$=".tsx" i], [title$=".cts" i], [title$=".mts" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M15.6%2011.8h-3.4V22H9.7V11.8H6.3V10h9.2v1.8zm7.7%207.1c0-.5-.2-.8-.5-1.1-.3-.3-.9-.5-1.7-.8-1.4-.4-2.5-.9-3.3-1.5-.7-.6-1.1-1.3-1.1-2.3%200-1%20.4-1.8%201.3-2.4.8-.6%201.9-.9%203.2-.9%201.3%200%202.4.4%203.2%201.1.8.7%201.2%201.6%201.2%202.6h-2.3c0-.6-.2-1-.6-1.4-.4-.3-.9-.5-1.6-.5-.6%200-1.1.1-1.5.4-.4.3-.5.7-.5%201.1%200%20.4.2.7.6%201%20.4.3%201%20.5%202%20.8%201.3.4%202.3.9%203%201.5.7.6%201%201.4%201%202.4s-.4%201.9-1.2%202.4c-.8.6-1.9.9-3.2.9-1.3%200-2.5-.3-3.4-1s-1.5-1.6-1.4-2.9h2.4c0%20.7.2%201.2.7%201.6.4.3%201.1.5%201.8.5s1.2-.1%201.5-.4c.2-.3.4-.7.4-1.1z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #519aba;
+  --seti-light: #326b8a;
+}
+/* vue */
+.cursor-pointer:is([title$=".vue" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'235%20135%20730%20730'%3E%3Cpath%20d%3D'M600%20495.9l159.1-275.4h-84.4L600%20349.7l-74.6-129.2h-84.5zM793.7%20220.5L600%20555.9%20406.3%20220.5H277l323%20559%20323-559z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #8dc149;
+  --seti-light: #538623;
+}
+/* markdown */
+.cursor-pointer:is([title$=".md" i], [title$=".mdx" i], [title$=".markdown" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M20.7%206.7v9.9h3.8c-2.9%203-5.8%205.9-8.7%208.8-2.7-2.8-5.6-5.8-8.4-8.7h3.5V6.6c1.3.9%204.4%203.1%205%203.1.6%200%203.6-2.2%204.8-3z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #519aba;
+  --seti-light: #326b8a;
+}
+/* html */
+.cursor-pointer:is([title$=".html" i], [title$=".htm" i], [title$=".xhtml" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M8%2015l6-5.6V12l-4.5%204%204.5%204v2.6L8%2017v-2zm16%202.1l-6%205.6V20l4.6-4-4.6-4V9.3l6%205.6v2.2z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #e37933;
+  --seti-light: #b55318;
+}
+/* css */
+.cursor-pointer:is([title$=".css" i], [title$=".scss" i], [title$=".less" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M10.3%2023.3l.8-4H8.6v-2.1h3l.5-2.5H9.5v-2.1h3.1l.8-3.9h2.8l-.8%203.9h2.8l.8-3.9h2.8l-.8%203.9h2.5v2.1h-2.9l-.6%202.5h2.6v2.1h-3l-.8%204H16l.8-4H14l-.8%204h-2.9zm6.9-6.1l.5-2.5h-2.8l-.5%202.5h2.8z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #519aba;
+  --seti-light: #326b8a;
+}
+/* json */
+.cursor-pointer:is([title$=".json" i], [title$=".jsonc" i], [title$=".json5" i], [title$=".jsonl" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M7.5%2015.1c1.5%200%201.7-.8%201.7-1.5%200-.6-.1-1.1-.1-1.7S9%2010.7%209%2010.2c0-2.1%201.3-3%203.4-3h.8v1.9h-.4c-1%200-1.3.6-1.3%201.6%200%20.4.1.8.1%201.3%200%20.4.1.9.1%201.5%200%201.7-.7%202.3-1.9%202.6%201.2.3%201.9.9%201.9%202.6%200%20.6-.1%201.1-.1%201.5%200%20.4-.1.9-.1%201.2%200%201%20.3%201.6%201.3%201.6h.4v1.9h-.8c-2%200-3.3-.8-3.3-3%200-.6%200-1.1.1-1.7.1-.6.1-1.2.1-1.7%200-.6-.2-1.5-1.7-1.5l-.1-1.9zm17%201.7c-1.5%200-1.7.9-1.7%201.5s.1%201.1.1%201.7c.1.6.1%201.2.1%201.7%200%202.2-1.4%203-3.4%203h-.8V23h.4c1%200%201.3-.6%201.3-1.6%200-.4%200-.8-.1-1.2%200-.5-.1-1-.1-1.5%200-1.7.7-2.3%201.9-2.6-1.2-.3-1.9-.9-1.9-2.6%200-.6.1-1.1.1-1.5.1-.5.1-.9.1-1.3%200-1-.4-1.5-1.3-1.6h-.4V7.2h.8c2.1%200%203.4.9%203.4%203%200%20.6-.1%201.1-.1%201.7-.1.6-.1%201.2-.1%201.7%200%20.7.2%201.5%201.7%201.5v1.7z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #cbcb41;
+  --seti-light: #8a760b;
+}
+/* git */
+.cursor-pointer:is([title$=".gitignore" i], [title$=".gitattributes" i], [title$=".gitmodules" i], [title$=".gitconfig" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M7%2016.2v-.3c.1-.5.4-.7.7-1.1l4.8-4.8.2-.2s.1%200%20.1.1l1.8%201.8c.1.1.1.2%200%20.3-.1.6.1%201.2.6%201.5.2.1.2.2.2.4v4.4c0%20.2-.1.3-.2.4-.5.3-.8.9-.6%201.5.2.6.7%201%201.3%201%20.6%200%201.1-.4%201.3-.9.2-.6%200-1.2-.5-1.6-.2-.1-.2-.2-.2-.4v-4.5h.1l1.6%201.6c.1.1.1.2.1.2v.6c.1.8.8%201.3%201.6%201.2.8-.1%201.4-.9%201.2-1.7-.1-.7-.9-1.2-1.6-1.1-.1%200-.2%200-.4-.1l-1.7-1.7c-.1-.1-.1-.2-.1-.3.2-.9-.7-1.8-1.6-1.6-.1%200-.3%200-.3-.1-.6-.6-1.2-1.2-1.8-1.7-.1-.1-.1-.2%200-.3.5-.4.9-.9%201.3-1.3.6-.6%201.2-.6%201.8%200l7.6%207.6c.6.6.6%201.2%200%201.8L17%2024.2c-.3.3-.6.7-1.1.8h-.2c-.2-.1-.5-.2-.7-.4-.6-.6-1.3-1.2-1.9-1.9l-5.5-5.5c-.1-.3-.5-.6-.6-1z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #e37933;
+  --seti-light: #b55318;
+}
+/* python */
+.cursor-pointer:is([title$=".py" i], [title$=".pyi" i], [title$=".pyw" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'5%205%2022%2022'%3E%3Cpath%20d%3D'M15.6%2015.5h-2c-1.4%200-2.3.9-2.3%202.3v1.8c0%20.2-.1.3-.3.3h-.9c-.9%200-1.6-.4-2-1.2-.3-.6-.5-1.2-.5-1.8-.1-1.1-.1-2.2.3-3.3.3-.9.9-1.6%201.9-1.8h5.8c.1%200%20.3%200%20.3-.1v-.5s-.2-.1-.3-.1h-3.4c-.3%200-.4-.1-.4-.4V9.4c0-.7.3-1.2.9-1.4.5-.2%201-.4%201.5-.5%201.2-.2%202.4-.2%203.6.1.5.1%201%20.3%201.4.6.4.4.7.8.6%201.4v3.6c0%201.4-.8%202.2-2.2%202.2-.7.1-1.4.1-2%20.1zm-2.8-6c0%20.4.3.8.8.8.4%200%20.8-.4.8-.8s-.4-.7-.8-.8c-.5%200-.8.4-.8.8zm3.6%207h2c1.4%200%202.3-.9%202.3-2.3v-1.8c0-.2.1-.3.3-.3h.9c.9%200%201.6.4%202%201.2.3.6.5%201.2.5%201.8.1%201.1.1%202.2-.3%203.3-.3.9-.9%201.6-1.9%201.8h-5.8c-.1%200-.3%200-.3.1v.5s.2.1.3.1h3.4c.3%200%20.4.1.4.4v1.3c0%20.7-.3%201.2-.9%201.4-.5.2-1%20.4-1.5.5-1.2.2-2.4.2-3.6-.1-.5-.1-1-.3-1.4-.6-.4-.4-.7-.8-.6-1.4v-3.6c0-1.4.8-2.2%202.2-2.2.7-.1%201.4-.1%202-.1zm2.8%206c0-.4-.3-.8-.8-.8-.4%200-.8.4-.8.8s.4.7.8.8c.5%200%20.8-.4.8-.8z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #519aba;
+  --seti-light: #326b8a;
+}
+/* go2 */
+.cursor-pointer:is([title$=".go" i], [title="go.mod" i], [title$="/go.mod" i], [title="go.sum" i], [title$="/go.sum" i], [title="go.work" i], [title$="/go.work" i]) > span[title] + svg[aria-hidden="true"] {
+  --seti-stroke: transparent;
+  --seti: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'-1%209%20218%20218'%3E%3Cpath%20d%3D'M20.2%20103.1c-.4%200-.5-.2-.3-.5l2.1-2.7c.2-.3.7-.5%201.1-.5h35.7c.4%200%20.5.3.3.6l-1.7%202.6c-.2.3-.7.6-1%20.6zm-15.1%209.2c-.4%200-.5-.2-.3-.5l2.1-2.7c.2-.3.7-.5%201.1-.5h45.6c.4%200%20.6.3.5.6l-.8%202.4c-.1.4-.5.6-.9.6zm24.2%209.2c-.4%200-.5-.3-.3-.6l1.4-2.5c.2-.3.6-.6%201-.6h20c.4%200%20.6.3.6.7l-.2%202.4c0%20.4-.4.7-.7.7zM133.1%20101.3c-6.3%201.6-10.6%202.8-16.8%204.4-1.5.4-1.6.5-2.9-1-1.5-1.7-2.6-2.8-4.7-3.8-6.3-3.1-12.4-2.2-18.1%201.5-6.8%204.4-10.3%2010.9-10.2%2019%20.1%208%205.6%2014.6%2013.5%2015.7%206.8.9%2012.5-1.5%2017-6.6.9-1.1%201.7-2.3%202.7-3.7h-19.3c-2.1%200-2.6-1.3-1.9-3%201.3-3.1%203.7-8.3%205.1-10.9.3-.6%201-1.6%202.5-1.6h36.4c-.2%202.7-.2%205.4-.6%208.1-1.1%207.2-3.8%2013.8-8.2%2019.6-7.2%209.5-16.6%2015.4-28.5%2017-9.8%201.3-18.9-.6-26.9-6.6-7.4-5.6-11.6-13-12.7-22.2-1.3-10.9%201.9-20.7%208.5-29.3%207.1-9.3%2016.5-15.2%2028-17.3%209.4-1.7%2018.4-.6%2026.5%204.9%205.3%203.5%209.1%208.3%2011.6%2014.1.6.9.2%201.4-1%201.7zM166.2%20156.6c-9.1-.2-17.4-2.8-24.4-8.8-5.9-5.1-9.6-11.6-10.8-19.3-1.8-11.3%201.3-21.3%208.1-30.2%207.3-9.6%2016.1-14.6%2028-16.7%2010.2-1.8%2019.8-.8%2028.5%205.1%207.9%205.4%2012.8%2012.7%2014.1%2022.3%201.7%2013.5-2.2%2024.5-11.5%2033.9-6.6%206.7-14.7%2010.9-24%2012.8-2.7.5-5.4.6-8%20.9zm23.8-40.4c-.1-1.3-.1-2.3-.3-3.3-1.8-9.9-10.9-15.5-20.4-13.3-9.3%202.1-15.3%208-17.5%2017.4-1.8%207.8%202%2015.7%209.2%2018.9%205.5%202.4%2011%202.1%2016.3-.6%207.9-4.1%2012.2-10.5%2012.7-19.1z'%2F%3E%3C%2Fsvg%3E");
+  --seti-dark: #519aba;
+  --seti-light: #326b8a;
+}
+/* FileRow: only the file glyph immediately after the status badge. */
+.cursor-pointer[title] > span[title] + svg[aria-hidden="true"] {
+  stroke: var(--seti-stroke, currentColor);
+  background-color: var(--seti-dark, transparent);
+  -webkit-mask: var(--seti, none) center / contain no-repeat;
+  mask: var(--seti, none) center / contain no-repeat;
+}
+html[data-theme="light"] .cursor-pointer[title] > span[title] + svg[aria-hidden="true"] {
+  background-color: var(--seti-light, transparent);
+}

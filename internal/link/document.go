@@ -7,7 +7,7 @@ import (
 )
 
 // DocumentCopy is a desktop-only operation. Its result must never be returned
-// to the requesting plugin or WebView.
+// to the requesting plugin or page.
 func (c *Client) DocumentCopy(ctx context.Context, id, version, path string) ([]byte, error) {
 	workspace, ok := WorkspaceFromContext(ctx)
 	if !ok || workspace == "" || id == "" || version == "" {

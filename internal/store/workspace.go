@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"aplaresearch/internal/link"
 	"aplaresearch/internal/state"
 )
 
@@ -183,6 +184,38 @@ func (s *Store) workspacePath(path string) (string, error) {
 		return "", errors.New("请选择绝对目录路径或以 ~/ 开头的路径")
 	}
 	return filepath.Clean(path), nil
+}
+
+// CreateWorkspaceFolder only accepts an existing parent selected in the browser.
+// Pin the directory before creating its child. Mkdir fails on any existing entry.
+func (s *Store) CreateWorkspaceFolder(parent, name string) (string, error) {
+	if !filepath.IsAbs(parent) || parent != filepath.Clean(parent) || !link.ValidWorkspaceName(name) || !filepath.IsLocal(name) {
+		return "", errors.New("无效的工作区目录或名称")
+	}
+	path, err := s.workspacePath(filepath.Join(parent, name))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(parent)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("父目录必须为实际目录")
+	}
+	dir, err := os.OpenRoot(parent)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	current, err := dir.Stat(".")
+	if err != nil || !os.SameFile(info, current) {
+		return "", errors.New("父目录已更改，请重新选择")
+	}
+	if err := dir.Mkdir(name, 0700); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // Browse lists one level on the core host without changing the workspace.

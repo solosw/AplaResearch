@@ -1,6 +1,7 @@
 package pages
 
 import (
+	"bytes"
 	"encoding/json"
 	"image"
 	"net/http"
@@ -111,6 +112,7 @@ func buildPluginArchive(t *testing.T, id string) string {
 }
 
 func TestFilesChangesRegistration(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	if testing.Short() {
 		t.Skip("builds the files plugin")
 	}
@@ -776,7 +778,8 @@ func TestFilesPluginEditor(t *testing.T) {
 	await("open Markdown", func() bool { return !p.busy })
 	draw()
 	click("layout:" + p.prefix + "markdown")
-	clickMarkdownLink(t, p, `{"index":1}`, http.StatusOK)
+	await("parse Markdown", func() bool { return p.markdown != nil && p.markdown.content != nil })
+	p.markdown.clicked = p.markdown.content.blocks[0].runs[0].link
 	draw()
 	await("read file linked from preview", func() bool { return !p.busy })
 	if p.activePath() != name || p.page.server != nil || p.active.ed.Text() != external || len(p.docs) != 2 {
@@ -792,5 +795,30 @@ func TestFilesPluginEditor(t *testing.T) {
 	checkDisk(external + "// before exit\n// last edit\n")
 	if doc.saving != nil || doc.dirty {
 		t.Fatal("shutdown did not drain pending writes")
+	}
+	if !p.tree.upload {
+		t.Fatal("missing upload capability")
+	}
+	data := bytes.Repeat([]byte{0, 254, 255}, 300000)
+	src := filepath.Join(t.TempDir(), "upload.bin")
+	if err := os.WriteFile(src, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openUploadSource(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := sendUpload(w.bind(w.ctx), w, p.page.owner, "", f); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(workspace, "upload.bin")); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("binary upload got %d bytes: %v", len(got), err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := sendUpload(w.bind(w.ctx), w, p.page.owner, "", f); err == nil {
+		t.Fatal("overwrote an existing file")
 	}
 }

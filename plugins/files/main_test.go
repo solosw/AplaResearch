@@ -69,7 +69,7 @@ func TestManifest(t *testing.T) {
 		Entries                                  map[string]string
 		Sidebar                                  json.RawMessage
 	}
-	if json.Unmarshal(b, &m) != nil || m.ID != "files" || m.Name != "文件" || m.NameEn != "Files" || m.DescriptionEn == "" || !m.Editor || m.Version != "1.9.0" || !m.Persistent || len(m.Entries) != 6 || m.Sidebar != nil {
+	if json.Unmarshal(b, &m) != nil || m.ID != "files" || m.Name != "文件" || m.NameEn != "Files" || m.DescriptionEn == "" || !m.Editor || m.Version != "1.11.0" || !m.Persistent || len(m.Entries) != 6 || m.Sidebar != nil {
 		t.Fatalf("manifest: %+v", m)
 	}
 	for _, platform := range []string{"darwin", "linux", "windows"} {
@@ -105,7 +105,7 @@ func TestRPC(t *testing.T) {
 	if slices.Contains(registration.Methods, "sidebar.activate") {
 		t.Fatal("Files must not register a sidebar action")
 	}
-	for _, method := range []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search", "files.changes", "files.openChanges", "files.register"} {
+	for _, method := range []string{"files.list", "files.identify", "files.read", "files.write", "files.upload", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search", "files.changes", "files.openChanges", "files.register"} {
 		if !slices.Contains(registration.Methods, method) {
 			t.Errorf("missing %s", method)
 		}
@@ -172,6 +172,9 @@ func TestRPC(t *testing.T) {
 	if err := proc.Call(t.Context(), "files.read", path, nil, nil); err == nil || !strings.Contains(err.Error(), "1 MiB") {
 		t.Fatalf("oversized RPC reply: %v", err)
 	}
+	if result := call("read", map[string]any{"path": "b", "externalFallback": true}); result["external"] != true || len(result) != 1 {
+		t.Fatalf("oversized RPC fallback: %v", result)
+	}
 	var remote *rpc.RemoteError
 	if err := proc.Call(t.Context(), "files.read", nil, nil, nil); !errors.As(err, &remote) || strings.Contains(err.Error(), "1 MiB") {
 		t.Fatalf("previous request's path leaked: %v", err)
@@ -182,9 +185,30 @@ func TestRPC(t *testing.T) {
 	if err := os.Mkdir(workspace, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if result := call("list", map[string]any{}); !reflect.DeepEqual(result["entries"], []any{}) || result["changes"] != true {
+	if result := call("list", map[string]any{}); !reflect.DeepEqual(result["entries"], []any{}) || result["changes"] != true || result["upload"] != true {
 		t.Fatalf("stale workspace root: %v", result)
 	}
+	t.Run("upload across workers", func(t *testing.T) {
+		args := map[string]any{"destination": "", "name": "跨进程.bin", "data": []byte{0, 255}}
+		var first struct{ Token string }
+		if err := proc.Call(t.Context(), "files.upload", args, &first, nil); err != nil {
+			t.Fatal(err)
+		}
+		args["token"] = first.Token
+		args["offset"] = 2
+		args["data"] = []byte{1}
+		args["final"] = true
+		var result struct{ Path string }
+		if err := rpc.Call(t.Context(), bin, data, log, workspace, "files.upload", args, &result); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(workspace, result.Path)); err != nil || string(b) != "\x00\xff\x01" || result.Path != args["name"] {
+			t.Fatalf("uploaded %q: %x, %v", result.Path, b, err)
+		}
+		if err := os.Remove(filepath.Join(workspace, result.Path)); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if exe := gitExecutable(); exe != "" {
 		cmd := exec.CommandContext(t.Context(), exe, "init", "-q", workspace)
 		cmd.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "PATH=" + filepath.Dir(exe)}

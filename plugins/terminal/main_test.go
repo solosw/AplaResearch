@@ -24,8 +24,8 @@ func TestTerminalManifest(t *testing.T) {
 		Version, GroupMethod, NameEn string
 		Sidebar                      json.RawMessage
 	}
-	if json.Unmarshal(data, &manifest) != nil || manifest.Version != "1.4.1" || manifest.Sidebar != nil || manifest.GroupMethod != "terminal.open" || manifest.NameEn != "Terminal" {
-		t.Fatal("expected grouped terminal 1.4.1 without a sidebar")
+	if json.Unmarshal(data, &manifest) != nil || manifest.Version != "1.7.0" || manifest.Sidebar != nil || manifest.GroupMethod != "terminal.open" || manifest.NameEn != "Terminal" {
+		t.Fatal("expected grouped terminal 1.7.0 without a sidebar")
 	}
 }
 
@@ -34,13 +34,16 @@ func TestTerminalAssetValidation(t *testing.T) {
 	load := func() (string, error) { return loadModule(dir) }
 	checkRejected := func(asset, reason string) {
 		t.Helper()
-		req := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"terminal.open","params":{}}`)
+		req := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"terminal.open","params":{}}
+{"jsonrpc":"2.0","id":"layout","result":{"goPage":false}}`)
 		var out bytes.Buffer
 		if err := serve(req, &out, dir, load); err != nil {
 			t.Fatal(err)
 		}
 		var reply struct{ Error struct{ Message string } }
-		if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+		dec := json.NewDecoder(&out)
+		checkLayoutQuery(t, dec)
+		if err := dec.Decode(&reply); err != nil {
 			t.Fatal(err)
 		}
 		msg := reply.Error.Message
@@ -70,18 +73,57 @@ func TestTerminalAssetValidation(t *testing.T) {
 	}
 }
 
+func checkLayoutQuery(t *testing.T, dec *json.Decoder) {
+	t.Helper()
+	var query struct {
+		JSONRPC, ID, Method string
+		Params              json.RawMessage
+	}
+	if dec.Decode(&query) != nil || query.JSONRPC != "2.0" || query.ID != "layout" || query.Method != "apla.layout.get" || string(query.Params) != "{}" {
+		t.Fatal("expected layout query before registration")
+	}
+}
+
+func TestTerminalLayoutResponse(t *testing.T) {
+	for _, tc := range []struct {
+		response string
+		web      bool
+	}{
+		{`{"jsonrpc":"2.0","id":"layout","error":{"code":-32601,"message":"Method not found"}}`, true},
+		{`{"jsonrpc":"2.0","id":"another","result":{"goPage":true}}`, false},
+		{`{"jsonrpc":"2.0","id":"layout","error":{"code":-32000,"message":"Workspace closed"}}`, false},
+	} {
+		req := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"terminal.open","params":{}}` + "\n" + tc.response)
+		var out bytes.Buffer
+		loaded := false
+		err := serve(req, &out, t.TempDir(), func() (string, error) { loaded = true; return "", errors.New("web assets missing") })
+		if err != nil || loaded != tc.web {
+			t.Fatal(tc.response, err)
+		}
+		dec := json.NewDecoder(&out)
+		checkLayoutQuery(t, dec)
+		var reply struct{ Error *struct{ Message string } }
+		if dec.Decode(&reply) != nil || reply.Error == nil || reply.Error.Message == "" {
+			t.Fatal(out.String())
+		}
+	}
+}
+
 func TestTerminalTabs(t *testing.T) {
 	workspace := t.TempDir()
 	var in, out bytes.Buffer
 	enc := json.NewEncoder(&in)
 	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "plugin.initialize"})
-	for _, id := range []int{2, 3} {
-		enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": "terminal.open", "params": struct{}{}})
+	layouts := []map[string]bool{{"goPage": true, "cellGrid": true}, {"goPage": true}, {"cellGrid": true}, {"goPage": true, "cellGrid": true}}
+	for i, layout := range layouts {
+		enc.Encode(map[string]any{"jsonrpc": "2.0", "id": i + 2, "method": "terminal.open", "params": struct{}{}})
+		enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "layout", "result": layout})
 		enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "tab", "result": map[string]bool{"ok": true}})
 	}
-	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "terminal.open", "params": map[string]string{"folder": t.TempDir()}})
-	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 5, "method": "sidebar.activate"})
-	if err := serve(&in, &out, workspace, func() (string, error) { return pageJS, nil }); err != nil {
+	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 6, "method": "terminal.open", "params": map[string]string{"folder": t.TempDir()}})
+	enc.Encode(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "sidebar.activate"})
+	loads := 0
+	if err := serve(&in, &out, workspace, func() (string, error) { loads++; return pageJS, nil }); err != nil {
 		t.Fatal(err)
 	}
 	dec := json.NewDecoder(&out)
@@ -90,23 +132,42 @@ func TestTerminalTabs(t *testing.T) {
 		t.Fatal("invalid methods")
 	}
 	var previous string
-	for range 2 {
+	if loads != 2 {
+		t.Fatalf("web assets loaded %d times, want 2", loads)
+	}
+	for _, layout := range layouts {
+		checkLayoutQuery(t, dec)
 		var callback struct {
 			Method string
-			Params struct {
-				ID, Title, Source, Region string
-				Open, Background          bool
-				Methods                   []string
-			}
+			Params json.RawMessage
+		}
+		var page struct {
+			ID, Title, Region           string
+			Open, Background            bool
+			Methods                     []string
+			GoPage, Entry, Source, Kind json.RawMessage
 		}
 		var result struct{ Result struct{ OK bool } }
-		if dec.Decode(&callback) != nil || dec.Decode(&result) != nil || callback.Method != "apla.layout.registerPage" ||
-			callback.Params.ID == previous || callback.Params.Region != "tab" || !callback.Params.Open || callback.Params.Source != pageJS ||
-			!strings.HasPrefix(callback.Params.ID, "shell-") || !sessionID.MatchString(strings.TrimPrefix(callback.Params.ID, "shell-")) ||
-			callback.Params.Title != filepath.Base(shellExecutable()) || !callback.Params.Background || !slices.Equal(callback.Params.Methods, append(slices.Clone(methods), "terminal.badge")) || !result.Result.OK {
+		if dec.Decode(&callback) != nil || json.Unmarshal(callback.Params, &page) != nil || dec.Decode(&result) != nil ||
+			callback.Method != "apla.layout.registerPage" || page.ID == previous || page.Region != "tab" || !page.Open ||
+			!strings.HasPrefix(page.ID, "shell-") || !sessionID.MatchString(strings.TrimPrefix(page.ID, "shell-")) ||
+			page.Title != filepath.Base(shellExecutable()) || !page.Background || !result.Result.OK {
 			t.Fatal("expected a fresh, selected terminal tab")
 		}
-		previous = callback.Params.ID
+		if layout["goPage"] && layout["cellGrid"] {
+			want := []string{"terminal.panel", "terminal.panel.poll", "terminal.ping", "terminal.close", "terminal.badge"}
+			cfg, _ := json.Marshal(panelConfig)
+			if !slices.Equal(page.Methods, want) || string(page.Kind) != `"go"` || !bytes.Equal(page.GoPage, cfg) || page.Entry != nil || page.Source != nil {
+				t.Fatal("expected pure Go controls without web assets")
+			}
+		} else {
+			want := []string{"terminal.start", "terminal.poll", "terminal.input", "terminal.resize", "terminal.ping", "terminal.close", "terminal.badge"}
+			var source string
+			if !slices.Equal(page.Methods, want) || page.Kind != nil || page.GoPage != nil || string(page.Entry) != `"page.js"` || json.Unmarshal(page.Source, &source) != nil || source != pageJS {
+				t.Fatal("expected browser page registration")
+			}
+		}
+		previous = page.ID
 	}
 	var denied struct{ Error *struct{ Code int } }
 	if dec.Decode(&denied) != nil || denied.Error == nil || denied.Error.Code != -32602 {
@@ -206,13 +267,25 @@ func TestShellLifecycle(t *testing.T) {
 	if err := s.Resize(93, 29); err != nil {
 		t.Fatal(err)
 	}
+	// Wait for the interactive shell to start before submitting the command.
+	// Its startup can flush input already queued in the slave's line discipline.
+	ready := make(chan struct{})
 	out := make(chan string, 1)
 	go func() {
-		data, _ := io.ReadAll(io.LimitReader(s, 64<<10))
-		out <- string(data)
+		var buf bytes.Buffer
+		if _, err := io.CopyN(&buf, s, 1); err == nil {
+			close(ready)
+			_, _ = io.Copy(&buf, io.LimitReader(s, 64<<10))
+		}
+		out <- buf.String()
 	}()
 	wait := make(chan error, 1)
 	go func() { wait <- s.Wait() }()
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shell did not display a prompt")
+	}
 	command := "stty size; printf 'apla-%s\\n' ok; exit 0\r"
 	if runtime.GOOS == "windows" {
 		command = "echo apla-^ok & exit 0\r"

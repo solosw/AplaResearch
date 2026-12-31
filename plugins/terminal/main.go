@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/solosw/AplaResearch/sdk/gopage"
 )
 
 //go:embed page.js
@@ -21,7 +23,8 @@ var pageJS string
 //go:embed build.json
 var buildJSON []byte
 
-var methods = []string{"terminal.start", "terminal.poll", "terminal.input", "terminal.resize", "terminal.ping", "terminal.close"}
+var webMethods = []string{"terminal.start", "terminal.poll", "terminal.input", "terminal.resize", "terminal.ping", "terminal.close"}
+var methods = slices.Concat(webMethods, []string{panelConfig.Method, panelConfig.Poll})
 
 type params struct {
 	Folder     string
@@ -29,6 +32,7 @@ type params struct {
 	Cols, Rows int
 	After      int64
 	Data       []byte
+	Panel      *gopage.Request `json:",omitempty"`
 }
 
 func main() {
@@ -85,13 +89,38 @@ func loadModule(dir string) (string, error) {
 }
 
 func register(in *bufio.Scanner, out *json.Encoder, load func() (string, error)) error {
-	source, err := load()
-	if err != nil {
+	// Layout belongs to the requesting desktop, even when multiple desktops
+	// share the same remote plugin. Ask on every open before touching web assets.
+	if err := out.Encode(map[string]any{"jsonrpc": "2.0", "id": "layout", "method": "apla.layout.get", "params": struct{}{}}); err != nil {
 		return err
 	}
+	var layout struct {
+		JSONRPC, ID string
+		Result      struct{ GoPage, CellGrid bool }
+		Error       *struct {
+			Code    int
+			Message string
+		}
+	}
+	if !in.Scan() || json.Unmarshal(in.Bytes(), &layout) != nil || layout.JSONRPC != "2.0" || layout.ID != "layout" {
+		return errors.New("终端布局查询响应无效")
+	}
+	if layout.Error != nil && layout.Error.Code != -32601 {
+		return errors.New(layout.Error.Message)
+	}
 	page := map[string]any{
-		"id": "shell-" + rand.Text(), "title": filepath.Base(shellExecutable()), "region": "tab", "open": true,
-		"entry": "page.js", "source": source, "methods": append(slices.Clone(methods), "terminal.badge"), "background": true,
+		"id": "shell-" + rand.Text(), "title": filepath.Base(shellExecutable()), "region": "tab", "open": true, "background": true,
+	}
+	if layout.Error == nil && layout.Result.GoPage && layout.Result.CellGrid {
+		page["kind"], page["goPage"] = "go", panelConfig
+		page["methods"] = []string{panelConfig.Method, panelConfig.Poll, panelConfig.Ping, panelConfig.Close, "terminal.badge"}
+	} else {
+		source, err := load()
+		if err != nil {
+			return err
+		}
+		page["entry"], page["source"] = "page.js", source
+		page["methods"] = append(slices.Clone(webMethods), "terminal.badge")
 	}
 	if err := out.Encode(map[string]any{"jsonrpc": "2.0", "id": "tab", "method": "apla.layout.registerPage", "params": page}); err != nil {
 		return err
@@ -145,7 +174,17 @@ func serve(r io.Reader, w io.Writer, workspace string, load func() (string, erro
 				err = register(in, out, load)
 				result = map[string]bool{"ok": true}
 			}
-		case json.Unmarshal(req.Params, &p) != nil || p.Folder != "" && p.Folder != workspace:
+		case req.Method == panelConfig.Method || req.Method == panelConfig.Poll:
+			var event struct {
+				gopage.Request
+				Folder string
+			}
+			if json.Unmarshal(req.Params, &event) != nil || event.Folder != "" && event.Folder != workspace || !validPanelEvent(req.Method, event.Request) {
+				code, err = -32602, errors.New("无效的终端操作或工作区")
+			} else {
+				result, err = handlePanel(workspace, req.Method, event.Request)
+			}
+		case json.Unmarshal(req.Params, &p) != nil || p.Panel != nil || p.Folder != "" && p.Folder != workspace:
 			code, err = -32602, errors.New("无效的参数或工作区")
 		case !validParams(req.Method, p):
 			code, err = -32602, errors.New("无效的终端参数")

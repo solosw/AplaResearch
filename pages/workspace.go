@@ -112,7 +112,7 @@ func Workspace() Page {
 		if d.picker.targets != nil {
 			return d.workspaceTargets(g)
 		}
-		if d.picker.client != nil && (d.endpoint != "本机" || nativeFolder == nil) {
+		if d.picker.client != nil && (d.picker.create || d.endpoint != "本机" || nativeFolder == nil) {
 			return d.directoryBrowser(g)
 		}
 		available := !d.disconnected && !d.busy && d.picker.client == nil
@@ -139,9 +139,10 @@ func Workspace() Page {
 				g.Constraints.Min.X = g.Constraints.Max.X
 				center := func(w W) layout.FlexChild { return fixed(func(g C) D { return layout.Center.Layout(g, w) }) }
 				open := d.action("workspace:open", d.tr("打开文件夹", "Open folder"), true, available, d.pickFolder)
-				actions := row(8, fixed(open), fixed(remote))
-				if g.Constraints.Max.X < g.Sp(250) {
-					actions = col(8, center(open), center(remote))
+				create := d.action("workspace:create", d.tr("新建工作区", "New workspace"), false, available, func() { d.startFolderPicker(true) })
+				actions := row(8, fixed(open), fixed(create), fixed(remote))
+				if g.Constraints.Max.X < g.Sp(370) {
+					actions = col(8, center(open), center(create), center(remote))
 				}
 				rows := []layout.FlexChild{center(glyph(toolIcons["apla.workspace"], 44, d.colors.Accent)), center(d.sub(hint)), center(actions)}
 				if d.workspace != "" && d.prefs.HideLeft {

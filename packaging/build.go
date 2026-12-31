@@ -162,9 +162,6 @@ func (t target) buildApp(dir string) error {
 	if err := copyFile("packaging/editor-licenses.txt", filepath.Join(filepath.Dir(cores), "editor-licenses.txt")); err != nil {
 		return err
 	}
-	if t.goos == "windows" {
-		return copyFile("packaging/webview2-licenses.txt", filepath.Join(dir, "webview2-licenses.txt"))
-	}
 	if t.goos == "darwin" {
 		if err := copyFile("packaging/Info.plist", filepath.Join(dir, "Contents", "Info.plist")); err != nil {
 			return err

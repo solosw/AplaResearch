@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -97,20 +98,37 @@ func TestProcessPool(t *testing.T) {
 	a, b := launch(t, exe, data, dir), launch(t, exe, data, dir)
 	other := launch(t, exe, data, checkout(t, "two"))
 	req := map[string]any{"id": "gitforge", "kind": "button", "folder": dir}
-	registered := false
-	err := a.Call(t.Context(), "sidebar.activate", req, nil, func(_ context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
-		var page struct {
-			Entry, Kind string
-			Methods     []string
+	if err := vuepage.Validate(pageJS, nativeMethods); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method                  string
+		args                    any
+		id, entry, kind, source string
+		methods                 []string
+	}{
+		{"sidebar.activate", req, "gitforge", "page.js", "vue", pageJS, nativeMethods},
+		{"gitforge.advanced", struct{}{}, "gitforge-advanced", "static/index.html", "html", "", pageMethods},
+	} {
+		registered := false
+		err := a.Call(t.Context(), tc.method, tc.args, nil, func(_ context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+			var page struct {
+				ID, Entry, Kind, Source, Region string
+				Open                            bool
+				Methods                         []string
+			}
+			if name != "apla.layout.registerPage" || json.Unmarshal(raw, &page) != nil || !page.Open || page.Region != "tab" || page.ID != tc.id || page.Entry != tc.entry || page.Kind != tc.kind || page.Source != tc.source || !slices.Equal(page.Methods, tc.methods) {
+				return nil, errors.New("bad page")
+			}
+			registered = true
+			return json.RawMessage(`{"ok":true}`), nil
+		})
+		if err != nil || !registered {
+			t.Fatalf("%s registration: %v", tc.method, err)
 		}
-		if name != "apla.layout.registerPage" || json.Unmarshal(raw, &page) != nil || page.Entry != "static/index.html" || page.Kind != "html" || len(page.Methods) != len(pageMethods) {
-			return nil, errors.New("bad page")
-		}
-		registered = true
-		return json.RawMessage(`{"ok":true}`), nil
-	})
-	if err != nil || !registered {
-		t.Fatalf("registration: %v", err)
+	}
+	if err := a.Call(t.Context(), "gitforge.advanced", map[string]string{"entry": "other.html"}, nil, nil); err == nil {
+		t.Fatal("accepted entry override")
 	}
 	text := strings.Repeat("测试行-", 51000)
 	if e := os.WriteFile(filepath.Join(dir, "one.txt"), []byte(text+"\n"), 0644); e != nil {
@@ -204,6 +222,13 @@ func testBrowser(t *testing.T, browser, exe, data, name string) {
        expand().click()
      }
      await wait(()=>visible(stage()) && text().includes('NAME.txt'), 'open')
+     const row = stage().closest('div.cursor-pointer[title]')
+     const fileIcon = row.querySelector('span[title] + svg[aria-hidden="true"]')
+     const originalPath = row.title
+     if (!fileIcon || getComputedStyle(fileIcon).maskImage !== 'none') throw Error('unknown file icon')
+     row.title = 'src/MAIN.GO'
+     if (!getComputedStyle(fileIcon).maskImage.includes('data:image/svg+xml')) throw Error('Seti file icon')
+     row.title = originalPath
      const view = i => document.querySelectorAll('nav[aria-label="Git 视图"] button')[i]
      const summary = () => query('input[placeholder="提交摘要"]')
      const historyRow = () => [...document.querySelectorAll('[role="row"]')].find(r => r.innerText.includes('initial-NAME'))
@@ -360,8 +385,6 @@ func testBrowser(t *testing.T, browser, exe, data, name string) {
 	}
 	defer page.Close()
 	page.SetTheme(vuepage.NewTheme("vs", map[string]string{"editor.background": "#ffffff"}))
-	ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
-	defer cancel()
 	size := "1350,860"
 	if name == "bravo" {
 		size = "940,690"
@@ -370,7 +393,28 @@ func testBrowser(t *testing.T, browser, exe, data, name string) {
 	} else if name == "short" {
 		size = "480,470"
 	}
-	cmd := exec.CommandContext(ctx, browser, "--headless", "--window-size="+size, "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", page.URL())
+	runBrowser(t, browser, size, page.URL(), report, &calls)
+	if secondary != "" {
+		if got := git(t, secondary, "diff", "--cached", "--name-only"); got != "second.txt" {
+			t.Fatalf("wrong staging target: %s", got)
+		}
+		if got := git(t, secondary, "log", "-1", "--format=%s"); got != "another-author" {
+			t.Fatalf("secondary history changed: %s", got)
+		}
+	}
+	if got := git(t, dir, "log", "-1", "--format=%s"); got != "commit-"+name {
+		t.Fatal(got)
+	}
+	if got := git(t, dir, "status", "--porcelain"); got != "" {
+		t.Fatal(got)
+	}
+}
+
+func runBrowser(t *testing.T, browser, size, url string, report <-chan string, calls *atomic.Uint32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, browser, "--headless", "--window-size="+size, "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", url)
 	if e := cmd.Start(); e != nil {
 		t.Fatal(e)
 	}
@@ -388,18 +432,86 @@ func testBrowser(t *testing.T, browser, exe, data, name string) {
 	case <-ctx.Done():
 		t.Fatalf("no browser report after %d calls", calls.Load())
 	}
-	if secondary != "" {
-		if got := git(t, secondary, "diff", "--cached", "--name-only"); got != "second.txt" {
-			t.Fatalf("wrong staging target: %s", got)
-		}
-		if got := git(t, secondary, "log", "-1", "--format=%s"); got != "another-author" {
-			t.Fatalf("secondary history changed: %s", got)
+}
+
+func TestSourcePage(t *testing.T) {
+	browser := os.Getenv("APLA_VUE_BROWSER")
+	if browser == "" {
+		t.Skip("set APLA_VUE_BROWSER to Chromium")
+	}
+	root := t.TempDir()
+	a, b := filepath.Join(root, "alpha"), filepath.Join(root, "bravo")
+	for _, p := range []string{a, b} {
+		if err := os.Rename(checkout(t, filepath.Base(p)), p); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if got := git(t, dir, "log", "-1", "--format=%s"); got != "commit-"+name {
+	git(t, a, "branch", "other")
+	proc := launch(t, buildPlugin(t), t.TempDir(), root)
+	report := make(chan string, 1)
+	var calls atomic.Uint32
+	const drive = `
+;(async()=>{
+ const find=s=>document.querySelector(s)
+ const button=text=>[...document.querySelectorAll('button')].find(b=>b.offsetWidth && b.textContent.trim()===text)
+ const wait=async(test,label)=>{for(let i=0;i<180;i++){if(!find('.notice .error') && test()) return;await new Promise(r=>setTimeout(r,30))}throw Error(label)}
+ const click=async text=>{await wait(()=>button(text)&&!button(text).disabled,text);button(text).click()}
+ const input=(name,value)=>{const e=find('input[placeholder="'+name+'"]');e.value=value;e.dispatchEvent(new Event('input'))}
+ const summary=()=>find('[placeholder="提交摘要"]')
+ let error=''
+ try{
+   await wait(()=>button('alpha.txt'),'file')
+   if(document.documentElement.scrollWidth>innerWidth)throw Error('narrow layout')
+   input('提交摘要','原生提交')
+   find('[aria-label="切换仓库"]').click()
+   await click('bravo')
+   await wait(()=>button('bravo.txt'),'second repository')
+   if(summary().value) throw Error('draft leaked')
+   find('[aria-label="切换仓库"]').click()
+   await click('alpha')
+   await wait(()=>button('alpha.txt')&&summary().value==='原生提交','restored draft')
+   await click('alpha.txt')
+   await wait(()=>document.body.innerText.includes('sample-alpha'),'diff')
+   await click('暂存'); await click('取消暂存'); await click('暂存')
+   await click('提交'); await click('取消'); await click('提交'); await click('确认提交')
+   await wait(()=>summary() && !summary().value && document.body.innerText.includes('工作区干净'),'commit')
+   find('[aria-label="筛选历史"]').click()
+   await wait(()=>find('[placeholder="提交信息关键词"]'),'filter')
+   input('提交信息关键词','原生');input('作者姓名或邮箱','GitForge');input('本地分支名，留空显示全部','main')
+   await click('应用');await wait(()=>button('原生提交') && !button('initial-alpha'),'filtered history')
+   await click('原生提交');await click('alpha.txt')
+   await wait(()=>document.body.innerText.includes('sample-alpha'),'commit diff')
+   find('[aria-label="筛选历史"]').click();await click('清空');await wait(()=>button('initial-alpha'),'reset filter')
+   find('[aria-label="切换分支"]').click();await click('other');await click('确认切换分支')
+   await wait(()=>find('[aria-label="切换分支"]').textContent.includes('other'),'checkout')
+   find('[aria-label="推送"]').click();await wait(()=>button('确认推送'),'confirm push');await click('取消')
+ }catch(e){error=String(e)+' / '+document.body.innerText.slice(0,450)}
+ await apla.call('gitforge.report',{error})
+})()
+`
+	page, err := vuepage.Open(pageJS+drive, append(nativeMethods, "gitforge.report"), func(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
+		calls.Add(1)
+		if method == "gitforge.report" {
+			var r struct{ Error string }
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return nil, err
+			}
+			report <- r.Error
+			return json.RawMessage("true"), nil
+		}
+		var result json.RawMessage
+		err := proc.Call(ctx, method, raw, &result, nil)
+		return result, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer page.Close()
+	runBrowser(t, browser, "480,650", page.URL(), report, &calls)
+	if got := git(t, a, "log", "main", "-1", "--format=%s"); got != "原生提交" {
 		t.Fatal(got)
 	}
-	if got := git(t, dir, "status", "--porcelain"); got != "" {
+	if got := git(t, b, "status", "--porcelain"); got != "?? bravo.txt" {
 		t.Fatal(got)
 	}
 }

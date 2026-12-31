@@ -143,18 +143,18 @@ func testHTMLPage(t *testing.T, remote bool) {
 	}
 	code := register(`{"id":"src","title":"Editor","kind":"editor","open":true}`)
 	frame()
-	if code.page.editor == nil || code.page.view != nil || code.page.server != nil {
+	if code.page.editor == nil || code.page.native != nil || code.page.server != nil {
 		t.Fatal("native editor should have no page server or view")
 	}
 	panel := register(`{"id":"panel","title":"Panel","kind":"html","entry":"dist/panel/index.html","methods":["where"]}`)
 	p := panel.page
 	frame()
-	if p.server != nil || p.view != nil {
-		t.Fatal("registration alone started a WebView")
+	if p.server != nil || p.native != nil {
+		t.Fatal("registration alone started a server")
 	}
 	d.openUI(panel)
 	frame()
-	if p.view == nil || p.server == nil || code.page.view != nil {
+	if p.native != nil || p.server == nil || code.page.native != nil {
 		t.Fatal("web resources did not follow the visible page", p.err)
 	}
 	address := p.server.URL()
@@ -177,7 +177,7 @@ func testHTMLPage(t *testing.T, remote bool) {
 	get("plugin.json", 404, "")
 	options := register(`{"id":"options","title":"Settings","kind":"html","region":"settings","source":"<p>options</p>","open":true}`)
 	frame()
-	if options.page.server == nil || options.page.server == p.server || options.page.view == nil {
+	if options.page.server == nil || options.page.server == p.server || options.page.native != nil {
 		t.Fatal("settings did not have a separate page")
 	}
 	d.openUI(panel)
@@ -190,7 +190,7 @@ func testHTMLPage(t *testing.T, remote bool) {
 	p.binding.Store(binding)
 	get("assets/main.js", 200, "apla.call")
 	d.unregisterUI(w, "demo", "panel")
-	if p.view != nil || p.server != nil {
-		t.Fatal("unregistered panel kept its WebView")
+	if p.native != nil || p.server != nil {
+		t.Fatal("unregistered panel kept its server")
 	}
 }

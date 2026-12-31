@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestOpenCodeInstallBrowser(t *testing.T) {
+func TestSolCodeInstallBrowser(t *testing.T) {
 	browser := os.Getenv("APLA_VUE_BROWSER")
 	if browser == "" {
 		t.Skip("set APLA_VUE_BROWSER to run")
@@ -22,25 +22,25 @@ const call=apla.call
 const until=async f=>{for(let i=0;i<300;i++){if(f())return;await new Promise(r=>setTimeout(r,15))}throw Error(String(f)+' '+document.body.innerText)}
 globalThis.apla={...apla,async call(method,p){
  switch(method){
- case 'chat.info':return {workspace:'/work',preferred:'OpenCode',agents:[{name:'OpenCode',command:'opencode',args:['acp'],managed:true}]}
+ case 'chat.info':return {workspace:'/work',preferred:'SolCode',agents:[{name:'SolCode',command:'solcode',args:['--acp'],managed:true}]}
  case 'chat.extensions':case 'chat.state':case 'chat.changes':return {}
- case 'chat.connect':if(p.agent.name!=='OpenCode')throw Error('wrong agent');connections++;return {after:0}
+ case 'chat.connect':if(p.agent.name!=='SolCode')throw Error('wrong agent');connections++;return {after:0}
  case 'chat.poll':
-   if(connections===2)return {after:1,events:[{kind:'ready',text:'OpenCode'}]}
-   if(!p.after)return {after:1,busy:true,events:[{kind:'install',text:'正在下载 OpenCode…'}]}
+   if(connections===2)return {after:1,events:[{kind:'ready',text:'SolCode'}]}
+   if(!p.after)return {after:1,busy:true,events:[{kind:'install',text:'正在下载 SolCode…'}]}
    return new Promise(resolve=>release=resolve)
  case 'chat.reset':resets++;release?.({after:1,events:[]});return true
  default:return call(method,p)
  }
 }}
 ;(async()=>{
- await until(()=>release && document.querySelector('.progress')?.textContent.includes('正在下载 OpenCode'))
+ await until(()=>release && document.querySelector('.progress')?.textContent.includes('正在下载 SolCode'))
  document.querySelector('.connect').click()
  await until(()=>resets===1&&!document.querySelector('.progress')&&!document.querySelector('.connect')?.disabled)
  document.querySelector('.model').click();await until(()=>document.querySelector('.selector'))
- if(connections!==1 || !document.querySelector('.selector').textContent.includes('OpenCode'))throw Error('offline settings')
+ if(connections!==1 || !document.querySelector('.selector').textContent.includes('SolCode'))throw Error('offline settings')
  document.querySelector('.session-options button:last-child').click()
- await until(()=>document.querySelector('.connected')?.textContent.includes('OpenCode'))
+ await until(()=>document.querySelector('.connected')?.textContent.includes('SolCode'))
  if(document.querySelector('.progress')||connections!==2)throw Error('incorrect retry state')
  await apla.call('test.done',{ok:true})
 })().catch(e=>apla.call('test.done',{error:String(e)}))
@@ -68,6 +68,7 @@ globalThis.apla={...apla,async call(method,p){
  case 'chat.connect': return {after:0}
  case 'chat.extensions':case 'chat.changes':case 'chat.state':return {}
  case 'chat.send': return {after:p.after,thread:'test',revision:++sends}
+ case 'chat.queue': check(p.action==='add'&&p.text==='queued','wrong queue');return true
  case 'chat.cancel':
    check(p.thread==='test'&&p.revision===1,'wrong turn')
    cancels++
@@ -96,6 +97,62 @@ globalThis.apla={...apla,async call(method,p){
  rejectCancel(Error('late cancel error'));await new Promise(r=>setTimeout(r,60))
  check(host.busy&&!host.stopping&&!host.error&&sends===2,'stale cancellation changed next turn')
  finish([{kind:'done',text:'end_turn'}]);await until(()=>!host.busy)
+ await apla.call('test.done',{ok:true})
+})().catch(e=>apla.call('test.done',{error:String(e)}))
+`
+	runChatBrowser(t, browser, "340,550", source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, m string, _ json.RawMessage) (json.RawMessage, error) {
+		return nil, errors.New("unexpected method: " + m)
+	})
+}
+
+func TestBackgroundQueueBrowser(t *testing.T) {
+	browser := os.Getenv("APLA_VUE_BROWSER")
+	if browser == "" {
+		t.Skip("set APLA_VUE_BROWSER to run")
+	}
+	const exercise = `
+let host, finish, accept, request, sends=0
+const mount=attachments.mounted
+attachments.mounted=function(){host=this;mount.call(this)}
+const check=(ok,msg)=>{if(!ok)throw Error(msg+' '+document.body.innerText)}
+const until=async f=>{for(let i=0;i<300;i++){if(f())return;await new Promise(r=>setTimeout(r,15))}check(false,String(f))}
+const call=apla.call
+globalThis.apla={...apla,async call(method,p){
+ switch(method){
+ case 'chat.info': return {workspace:'/one',preferred:'Local',agents:[{name:'Local'}]}
+ case 'chat.connect': return {after:0}
+ case 'chat.extensions':case 'chat.changes':case 'chat.state':return {}
+ case 'chat.send': return {after:p.after,thread:'test',revision:++sends}
+ case 'chat.queue':request=p;return new Promise(resolve=>accept=resolve)
+ case 'chat.poll':
+   if(!sends)return {after:1,events:[{kind:'ready',text:'Local'}]}
+   if(!p.refresh)return {after:p.after,events:[]}
+   return new Promise(resolve=>{finish=(events,busy=false)=>{finish=null;resolve({events,busy,after:p.after+events.length})}})
+ default:return call(method,p)
+ }
+}}
+;(async()=>{
+ await until(()=>host?.connected&&!host.pending)
+ host.autoApprove=false
+ host.draft='first';await host.send();await until(()=>finish)
+ host.draft='queued';host.attachmentRefs=['a.txt'];host.attachmentImages=[{mimeType:'image/png',data:'AA=='}]
+ const write=host.send();await until(()=>accept)
+ check(request.action==='add'&&request.folder==='/one'&&request.thread==='test'&&request.revision===1&&!request.autoApprove,'queue binding')
+ check(request.references[0]==='a.txt'&&request.images[0].data==='AA==','queued attachments')
+ host.draft='next draft';host.attachmentRefs=['b.txt']
+ Object.defineProperty(document,'hidden',{value:true,configurable:true})
+ window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))
+ finish([{kind:'done',text:'end_turn'}]);await until(()=>finish)
+ check(host.busy&&sends===1,'idle raced with queue write')
+ accept(true);await write
+ const queued={kind:'queued',queueId:request.queueId,revision:2}
+ finish([queued,{kind:'text',text:'next reply'},{kind:'done',text:'end_turn'}])
+ await until(()=>finish);finish([])
+ await until(()=>!host.busy)
+ host.receive(queued)
+ check(!host.queue.length&&host.revision===2&&sends===1,'prompt replayed')
+ check(host.messages.map(m=>m.text).join('|')==='first|queued|next reply'&&host.messages[1].references[0]==='a.txt','transcript order')
+ check(host.draft==='next draft'&&host.attachmentRefs[0]==='b.txt','draft clobbered')
  await apla.call('test.done',{ok:true})
 })().catch(e=>apla.call('test.done',{error:String(e)}))
 `
@@ -249,7 +306,7 @@ attachments.mounted=function(){host=this;mount.call(this)}
 `
 	var mu sync.Mutex
 	connections, configured := 0, false
-	runChatBrowser(t, browser, "320,550", source("standalone-window", "")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
+	runChatBrowser(t, browser, "320,550", source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		var p params
@@ -346,7 +403,7 @@ attachments.mounted = function(){ host=this; mount.call(this) }
 		reviewWrite(t, root, b, strings.Repeat("two\n", 5))
 		reviewWrite(t, root, c, "unchanged\nnew\nnew\n")
 	})
-	runChatBrowser(t, browser, "636,720", source("standalone-window", "")+exercise, func(ctx context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
+	runChatBrowser(t, browser, "636,720", source("acp-workbench-chat-right", "right")+exercise, func(ctx context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 		var p params
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -535,13 +592,15 @@ func TestChatExtensionsBrowser(t *testing.T) {
  await click('[title=刷新文件变更]');await until(()=>!el('[title=刷新文件变更]').disabled)
  check(!el('.changes .file')&&!el('.review-bar'),'reviewed files reappeared')
  await click('[title=关闭文件变更]');await click('[title=对话历史]');await click('.record')
- await until(()=>el('article.subagent')?.textContent.includes('restored'))
- check(all('article.subagent').length===1 && el('article.plan').textContent.includes('1/1'),'history state missing')
+ await until(()=>!el('.records')&&!el('[title=对话历史]').disabled)
+ check(all('article.subagent').length===2,'opening history replaced the active session')
  check(el('#error').hidden,'Vue runtime error')
  await apla.call('test.done',{ok:true})
 })().catch(e=>apla.call('test.done',{error:String(e)}))
 `
-	runChatBrowser(t, browser, "360,650", source("standalone-window", "")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
+	const other = "1234567890abcdef1234567890abcdef"
+	opened := make(chan params, 1)
+	call := func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 		var p params
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
@@ -564,7 +623,7 @@ func TestChatExtensionsBrowser(t *testing.T) {
 			}
 			return json.Marshal(map[string]any{"thread": thread, "revision": 2, "after": 2})
 		case "chat.poll":
-			if p.Thread == "other" {
+			if p.Thread == other {
 				return json.RawMessage(`{"busy":false,"after":1,"events":[{"kind":"ready","text":"Demo"}]}`), nil
 			}
 			if p.Thread == "" {
@@ -581,7 +640,15 @@ func TestChatExtensionsBrowser(t *testing.T) {
 			}
 			return json.Marshal(result)
 		case "chat.history":
-			return json.RawMessage(`[{"id":"other","title":"older","agent":"Demo","updated":1700000000000}]`), nil
+			return json.Marshal([]map[string]any{{"id": other, "title": "older", "agent": "Demo", "updated": 1700000000000}})
+		case "chat.open":
+			opened <- p
+			return json.RawMessage("true"), nil
+		case "chat.state":
+			if p.ID != other {
+				t.Error("wrong history page", p.ID)
+			}
+			return json.RawMessage(`{"title":"older"}`), nil
 		case "chat.read":
 			return json.RawMessage(`{"title":"older","agent":"Demo","revision":1,"messages":[{"kind":"user","text":"check"},{"kind":"subagent","id":"a","text":"Worker","detail":"re"},{"kind":"subagent","id":"a","detail":"stored"},{"kind":"plan","entries":[{"content":"do","status":"completed"}]}]}`), nil
 		case "chat.reset":
@@ -589,7 +656,25 @@ func TestChatExtensionsBrowser(t *testing.T) {
 		default:
 			return nil, errors.New("unexpected RPC: " + m)
 		}
-	}, "HOME="+browserHome)
+	}
+	runChatBrowser(t, browser, "360,650", source("acp-workbench-chat-right", "right")+exercise, call, "HOME="+browserHome)
+	if len(opened) != 1 {
+		t.Fatal("missing history page request")
+	}
+	request := <-opened
+	if request.ID != other || request.Thread != thread {
+		t.Fatal("wrong history page request", request)
+	}
+	const restored = `
+const observer = new MutationObserver(() => {
+ if (!document.querySelector('article.subagent')?.textContent.includes('restored')) return
+ observer.disconnect()
+ const ok = document.querySelectorAll('article.subagent').length===1 && document.querySelector('article.plan')?.textContent.includes('1/1') && document.querySelector('#error').hidden
+ apla.call('test.done',{ok})
+})
+observer.observe(document.body,{childList:true,subtree:true,characterData:true})
+`
+	runChatBrowser(t, browser, "360,650", source("acp-workbench-chat-"+request.ID, "tab")+restored, call, "HOME="+browserHome)
 	for path, want := range map[string]string{"file.txt": "base\n", "other.txt": "keep"} {
 		data, err := os.ReadFile(filepath.Join(workspace, path))
 		if err != nil || string(data) != want {
@@ -678,9 +763,9 @@ func TestCapabilityBrowser(t *testing.T) {
  check(all('article.tool').length===1&&el('article.tool').textContent.includes('检查')&&el('article.tool .completed'),'tool update lost title')
  el('article.tool summary').click()
  check(el('article.tool pre').textContent.includes('+ <script>')&&!el('article.tool script'),'unsafe diff')
- type('next');key('Enter');await until(()=>el('.queue')?.textContent.includes('next'))
+ type('next');key('Enter');await until(()=>el('.queue')?.textContent.includes('next')&&!el('.queue [title=移回输入框]').disabled)
  el('.queue [title=移回输入框]').click();await until(()=>!el('.queue')&&box().value==='next');key('Enter')
- await until(()=>el('.queue'));type('later draft')
+ await until(()=>el('.queue')&&!el('.queue [title=移回输入框]').disabled);type('later draft')
  check(el('.permission .primary').disabled,'preselected approval')
  el('.permission input').click();await until(()=>el('.permission .chosen')&&!el('.permission .primary').disabled)
  fits('.permission .primary');el('.permission .primary').click();await until(()=>!el('.permission')&&!el('.model').disabled&&all('article.user').length===2)
@@ -693,6 +778,7 @@ func TestCapabilityBrowser(t *testing.T) {
 			var mu sync.Mutex
 			var connected string
 			var authorized bool
+			var queued int
 			var cursor int
 			runChatBrowser(t, browser, size, source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 				mu.Lock()
@@ -723,15 +809,20 @@ func TestCapabilityBrowser(t *testing.T) {
 					if p.After != cursor || p.ID != "model" || p.Value != "second" || connected != "Other" {
 						t.Error("invalid setting", p)
 					}
+				case "chat.queue":
+					if p.Thread != "demo" || p.Revision != 1 || authorized || cursor != 4 {
+						t.Error("wrong queue target", p)
+					}
+					if p.Action == "remove" && p.QueueID == queued && queued == 1 {
+						queued = 0
+					} else if p.Action == "add" && queued == 0 && p.Text == "next" && p.AutoApprove {
+						queued = p.QueueID
+					} else {
+						t.Error("wrong queue operation", p)
+					}
 				case "chat.send":
 					if !p.AutoApprove {
 						t.Error("approval missing from prompt")
-					}
-					if cursor == 5 {
-						if !authorized || p.Thread != "demo" || p.Revision != 1 || p.Text != "next" || p.After != cursor {
-							t.Error("wrong queued message", p)
-						}
-						return json.RawMessage(`{"after":5,"thread":"demo","revision":2}`), nil
 					}
 					if p.After != cursor || p.Text != "/review example" || p.Agent.Name != connected {
 						t.Error("wrong prompt", p)
@@ -779,7 +870,11 @@ func TestCapabilityBrowser(t *testing.T) {
 						if !authorized {
 							return json.RawMessage(`{"busy":true,"after":4,"events":[]}`), nil
 						}
-						events = `[{"kind":"text","text":"done"},{"kind":"done","text":"end_turn"}]`
+						if queued != 2 {
+							t.Error("second prompt not queued")
+						}
+						busy = true
+						events = `[{"kind":"text","text":"done"},{"kind":"done","text":"end_turn"},{"kind":"queued","queueId":2,"revision":2}]`
 					default:
 						return nil, errors.New("unexpected poll")
 					}

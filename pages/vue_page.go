@@ -7,6 +7,7 @@ import (
 	"image"
 	"io"
 	"net/url"
+	"os"
 	"os/exec"
 	"path"
 	"runtime"
@@ -15,16 +16,19 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"aplaresearch/internal/nativevue"
 	"gioui.org/app"
-	"gioui.org/io/input"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/semantic"
 	"gioui.org/layout"
+	"github.com/solosw/AplaResearch/sdk/gopage"
 	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 // A page supplies its own source or names a packaged HTML entry. Only the
 // bound core reads package files, including in an SSH workspace.
 type pageRegistration struct {
+	GoPage     *gopage.Config  `json:"goPage,omitempty"`
 	Background bool            `json:"background,omitempty"`
 	SSHMethod  string          `json:"sshMethod,omitempty"`
 	Region     UIRegion        `json:"region,omitempty"`
@@ -39,8 +43,17 @@ type pageRegistration struct {
 	Data       json.RawMessage `json:"data,omitempty"`
 }
 
+// A renderer publishes immutable frames from its page worker. Only the window
+// goroutine owns the Gio controls, geometry and visibility transitions.
+type nativeMount struct {
+	*nativevue.Engine
+	view   nativevue.View
+	size   image.Point
+	hidden atomic.Bool
+}
+
 type pluginPage struct {
-	view           *vueView
+	native         *nativeMount
 	drawn, visible bool
 	editor         *codePage
 	badge          *tabBadge
@@ -57,7 +70,7 @@ type pluginPage struct {
 
 func (p *pluginPage) matches(next *pageRegistration) bool {
 	old := p.registration
-	return next != nil && old.Kind == next.Kind && old.Source == next.Source && old.Entry == next.Entry &&
+	return next != nil && (old.GoPage == next.GoPage || old.GoPage != nil && next.GoPage != nil && *old.GoPage == *next.GoPage) && old.Kind == next.Kind && old.Source == next.Source && old.Entry == next.Entry &&
 		old.Background == next.Background && old.SSHMethod == next.SSHMethod && slices.Equal(old.Methods, next.Methods)
 }
 
@@ -69,9 +82,12 @@ func (p *pluginPage) close() {
 		p.cancelMount()
 		p.cancelMount = nil
 	}
-	if p.view != nil {
-		p.view.close()
-		p.view = nil
+	if p.native != nil {
+		p.native.Close()
+		p.native = nil
+	}
+	if p.editor != nil {
+		p.editor.closePreview()
 	}
 	p.drawn, p.visible, p.closing = false, false, false
 	if p.server != nil {
@@ -91,6 +107,9 @@ func (d *Desktop) closeWorkers(match func(*pluginPage) bool) func() {
 			if p != nil && p.server != nil && match(p) && p.server.KeepingAlive() {
 				p.closing = true
 				closing = append(closing, p.server)
+				if p.native != nil {
+					p.native.Close()
+				}
 				p.server.Close()
 			}
 		}
@@ -102,7 +121,7 @@ func (d *Desktop) closeWorkers(match func(*pluginPage) bool) func() {
 	}
 }
 
-// Each HTTP request snapshots one connection. A new mount gets its own
+// Each page request snapshots one connection. A new mount gets its own
 // pointer so delayed cleanup from a closed bridge cannot follow a reconnect.
 type pageBinding struct {
 	bound context.Context
@@ -131,8 +150,10 @@ func (p *pluginPage) bindServer(w *workspaceSession, resume bool) {
 	})
 }
 
+func nativePagesEnabled() bool { return os.Getenv("APLA_NATIVE_VUE") != "0" }
+
 func (p *pluginPage) start(d *Desktop) {
-	// Never resolve the owner or workspace from the browser's request body.
+	// Never resolve the owner or workspace from the page request body.
 	w, owner := p.session, p.owner
 	// A retained page can bind to a new workspace after SSH reconnect.
 	// Each peer also observes the workspace that authorized it.
@@ -225,7 +246,12 @@ func (p *pluginPage) start(d *Desktop) {
 		return result, err
 	}
 	reg := p.registration
-	if reg.Kind == "html" {
+	native := reg.GoPage != nil || reg.Kind != "html" && reg.Source != "" && nativePagesEnabled()
+	if reg.GoPage != nil {
+		p.server, p.err = vuepage.OpenControls(reg.Methods, call)
+	} else if native {
+		p.server, p.err = vuepage.OpenNative(reg.Source, reg.Methods, call)
+	} else if reg.Kind == "html" {
 		var load func(context.Context, string) ([]byte, error)
 		if reg.Source == "" {
 			entry := reg.Entry
@@ -265,6 +291,24 @@ func (p *pluginPage) start(d *Desktop) {
 			binding.Store(&pageBinding{bound: bound})
 		}
 		p.server.SetTheme(d.vue.theme)
+		if native {
+			n := new(nativeMount)
+			wake := func() {
+				if !n.hidden.Load() {
+					d.invalidate()
+				}
+			}
+			if reg.GoPage != nil {
+				badgeMethod := ""
+				if badge != nil && slices.Contains(reg.Methods, owner+".badge") {
+					badgeMethod = owner + ".badge"
+				}
+				n.Engine = nativevue.StartControls(mount, p.server, *reg.GoPage, badgeMethod, wake)
+			} else {
+				n.Engine = nativevue.Start(mount, p.server, reg.Source, wake)
+			}
+			p.native, p.visible = n, true
+		}
 	}
 }
 
@@ -295,33 +339,57 @@ func (p *pluginPage) draw(g C, d *Desktop, e *uiEntry) D {
 }
 
 func (p *pluginPage) drawVue(g C, d *Desktop, e *uiEntry) D {
+	var frame *nativevue.Frame
+	if n := p.native; n != nil {
+		if !p.visible {
+			p.visible = true
+			n.hidden.Store(false)
+			n.Visible(true)
+		}
+		size := image.Pt(int(g.Metric.PxToDp(g.Constraints.Max.X)), int(g.Metric.PxToDp(g.Constraints.Max.Y)))
+		if size != n.size {
+			n.size = size
+			n.Resize(size)
+		}
+		frame = n.Frame()
+		if frame != nil && frame.Err != nil {
+			p.close()
+			// Keep long script errors and stack traces from pushing Retry off screen.
+			message, _, _ := strings.Cut(frame.Err.Error(), "\n")
+			for i := range message {
+				if i >= 160 {
+					message = message[:i] + "…"
+					break
+				}
+			}
+			p.err = errors.New(strings.Clone(message))
+		}
+	}
 	if p.err != nil {
 		return col(10, fixed(d.sub(d.tr("页面启动失败，", "Page failed to start. ")+p.err.Error())), fixed(d.action("vue-retry:"+e.key, d.tr("重试", "Retry"), false, true, p.close)))(g)
-	}
-	if p.view == nil {
-		p.view = new(vueView)
 	}
 	p.drawn = true
 	semantic.LabelOp(vueLabel + string(e.region)).Add(g.Ops)
 	semantic.DescriptionOp(e.label()).Add(g.Ops)
-	if d.vue.window != nil {
-		p.view.event(d.vue.host, d.vue.window)
-	}
-	if p.view.available() {
-		return D{Size: g.Constraints.Max}
+	if n := p.native; n != nil {
+		if frame == nil {
+			return layout.Center.Layout(g, d.sub(d.tr("正在加载…", "Loading…")))
+		}
+		if text := n.TakeClipboard(); text != nil && g.Enabled() {
+			g.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(*text))})
+		}
+		n.view.Fallback = desktopFonts().fallback
+		return n.view.LayoutFrame(g, d.Theme, frame, func(ev nativevue.Event) { n.SendFrame(frame, ev) })
 	}
 	open := d.action("vue-open:"+e.key, d.tr("在浏览器中打开", "Open in browser"), true, true, func() {
 		if err := openBrowser(p.server.URL()); err != nil {
 			d.notify(d.tr("无法启动系统浏览器，请检查默认浏览器设置。", "Could not open the browser. Check your default browser settings."), true)
 		}
 	})
-	if message := p.view.failure(); message != "" {
-		return layout.Center.Layout(g, col(6, fixed(open), fixed(d.sub(message))))
-	}
 	if e.region != UITab {
 		return layout.Center.Layout(g, open)
 	}
-	return layout.Center.Layout(g, col(12, fixed(d.title(e.Title)), fixed(d.sub(d.tr("当前平台使用浏览器显示此页面。", "This page opens in your browser on this platform."))), fixed(open)))
+	return layout.Center.Layout(g, col(12, fixed(d.title(e.Title)), fixed(d.sub(d.tr("此页面使用系统浏览器，使用期间请保留这个标签。", "Keep this tab open while using this page in your browser."))), fixed(open)))
 }
 
 // vuepage.Open creates one HTTP server and one random URL per plugin page.
@@ -332,6 +400,9 @@ func localPage(address string) bool {
 }
 
 func openBrowser(address string) error {
+	if !localPage(address) {
+		return errors.New("invalid local page URL")
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -351,10 +422,8 @@ func openBrowser(address string) error {
 const vueLabel = "Vue 插件页面"
 
 type vueDisplay struct {
-	host   *app.Window
-	window app.ViewEvent
-	theme  vuepage.Theme
-	font   vuepage.Font
+	theme vuepage.Theme
+	font  vuepage.Font
 }
 
 func (d *Desktop) syncVueTheme(kind string, colors map[string]string) {
@@ -372,19 +441,8 @@ func (d *Desktop) syncVueTheme(kind string, colors map[string]string) {
 	}
 }
 
-// A native view belongs to one page. Hiding it preserves the JavaScript state
-// when another page is selected in the same part of the workbench.
 func (d *Desktop) ViewEvent(host *app.Window, event app.ViewEvent) {
-	d.vue.host, d.vue.window = host, event
 	d.drag.native.event(host, event, d.queueNativeDrag)
-	// Hidden workspace views still belong to this native window.
-	for _, w := range d.allSessions() {
-		for _, e := range w.ui {
-			if e.page != nil && e.page.view != nil {
-				e.page.view.event(host, event)
-			}
-		}
-	}
 }
 
 func (d *Desktop) pageVisible(e *uiEntry) bool {
@@ -412,48 +470,31 @@ func (d *Desktop) pageVisible(e *uiEntry) bool {
 	return false
 }
 
-// Read final clipped rectangles in one pass, after Gio has applied splitter offsets.
-func vueBounds(g C) map[UIRegion]image.Rectangle {
-	var router input.Router
-	router.Frame(g.Ops)
-	bounds := make(map[UIRegion]image.Rectangle, 3)
-	for _, node := range router.AppendSemantics(nil) {
-		if region, ok := strings.CutPrefix(node.Desc.Label, vueLabel); ok && node.Desc.Description != "" {
-			bounds[UIRegion(region)] = node.Desc.Bounds
-		}
+func (p *pluginPage) hideVue() {
+	p.drawn = false
+	if !p.visible {
+		return
 	}
-	return bounds
+	p.visible = false
+	if n := p.native; n != nil {
+		n.hidden.Store(true)
+		n.TakeClipboard()
+		n.Visible(false)
+	}
 }
 
-func (d *Desktop) finishVue(g C, toastHeight int) {
+func (d *Desktop) finishVue() {
 	if d.active == nil {
 		return
 	}
-	var bounds map[UIRegion]image.Rectangle
 	for _, e := range d.active.ui {
 		p := e.page
-		if p == nil || p.view == nil {
+		if p == nil || p.native == nil {
 			continue
 		}
-		drawn := p.drawn
+		if p.visible && (!p.drawn || !d.pageVisible(e)) {
+			p.hideVue()
+		}
 		p.drawn = false
-		if !p.view.available() {
-			continue
-		}
-		group := d.groupFor(e)
-		if !drawn || p.server == nil || !d.pageVisible(e) || (group != nil && group.menu.visible) {
-			if p.visible {
-				p.view.show("", image.Rectangle{})
-				p.visible = false
-			}
-			continue
-		}
-		if bounds == nil {
-			bounds = vueBounds(g)
-		}
-		rect := bounds[e.region]
-		rect.Max.Y = min(rect.Max.Y, g.Constraints.Max.Y-toastHeight)
-		p.view.place(g, p.server.DragURL(), rect)
-		p.visible = !rect.Empty()
 	}
 }

@@ -9,6 +9,60 @@ import (
 	"testing"
 )
 
+func TestCreateWorkspaceFolder(t *testing.T) {
+	s := openStore(t)
+	parent := t.TempDir()
+	for _, name := range []string{"", " ", ".", "..", "nested/name", "../escape", "/absolute", "..\\escape", "C:other", "name ", "a\x00b", "a\nb", "\xff"} {
+		if _, err := s.CreateWorkspaceFolder(parent, name); err == nil {
+			t.Errorf("accepted invalid name %q", name)
+		}
+	}
+	for _, bad := range []string{"", ".", "~", filepath.Join(parent, "missing"), parent + string(filepath.Separator) + ".."} {
+		if _, err := s.CreateWorkspaceFolder(bad, "child"); err == nil {
+			t.Errorf("accepted invalid parent %q", bad)
+		}
+	}
+	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
+	const name = "新项目 1"
+	path, err := s.CreateWorkspaceFolder(parent, name)
+	if err != nil || path != filepath.Join(parent, name) {
+		t.Fatal(path, err)
+	}
+	if _, err := s.CreateWorkspaceFolder(parent, name); !os.IsExist(err) {
+		t.Fatal("existing folder:", err)
+	}
+	file := filepath.Join(parent, "existing")
+	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateWorkspaceFolder(parent, "existing"); !os.IsExist(err) {
+		t.Fatal("existing file:", err)
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "keep" {
+		t.Fatal("file changed", err)
+	}
+	if current, recent, err := s.Workspaces(); err != nil || current != "" || len(recent) != 0 {
+		t.Fatal("creation must not switch a disconnected session", current, recent, err)
+	}
+	t.Run("symlink", func(t *testing.T) {
+		alias := filepath.Join(parent, "alias")
+		if err := os.Symlink(path, alias); err != nil {
+			t.Skip(err)
+		}
+		if _, err := s.CreateWorkspaceFolder(parent, "alias"); !os.IsExist(err) {
+			t.Fatal("existing symlink:", err)
+		}
+		if _, err := s.CreateWorkspaceFolder(alias, "child"); err == nil {
+			t.Fatal("followed symlink parent")
+		}
+		if _, err := os.Stat(filepath.Join(path, "child")); !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestDesktopDefault(t *testing.T) {
 	s := openStore(t)
 	home := filepath.Dir(s.Root)

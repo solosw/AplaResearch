@@ -39,6 +39,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"plugin.initialize"}' '{"jsonrpc
 | `sdk` | 插件服务端、宿主反调、标识校验 |
 | `rpc` | 启动插件、调用方法及测试协议交互 |
 | `pluginworker`、`workerlock` | 后台进程、心跳、退出与版本锁 |
+| [`gopage`](gopage/page.go) | [纯 Go 控件页](../doc/internal-plugins.md#注册纯-go-控件页)的注册配置、事件和画面结构，桌面以 `vuepage.OpenControls` 绑定方法与保活 |
 | `vuepage`、`theme` | `Open` 挂载 Vue 组件，`OpenHTML` 加载独立 HTML，均支持主题和页面桥接 |
 | `webasset` | [HTML 构建产物](../doc/internal-plugins.md#加载编译后的-html-页面)的公开路径、文件大小和 MIME 类型校验 |
 | `sshchannel` | 已登录会话中插件对等通道的端点、一次性票据和流确认格式 |

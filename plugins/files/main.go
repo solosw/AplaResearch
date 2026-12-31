@@ -16,7 +16,7 @@ import (
 
 const maxMessage = 1 << 20
 
-var methods = []string{"files.list", "files.identify", "files.read", "files.write", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search", "files.changes", "files.openChanges", "files.register"}
+var methods = []string{"files.list", "files.identify", "files.read", "files.write", "files.upload", "files.create", "files.copy", "files.paste", "files.rename", "files.delete", "files.search", "files.changes", "files.openChanges", "files.register"}
 
 type params struct {
 	Path, To, Revision, Query string
@@ -24,7 +24,10 @@ type params struct {
 	Text                      *string
 	Destination               *string
 	Dir, Cut                  *bool
-	Refresh                   bool
+	Refresh, ExternalFallback bool
+	Name, Data, Token         string
+	Offset                    int64
+	Abort, Final              bool
 }
 
 // encoding/json replaces unpaired UTF-16 surrogates with U+FFFD. Reject
@@ -123,6 +126,10 @@ func handle(workspace string, line []byte, in *bufio.Scanner, out io.Writer) []b
 		reply["result"] = result
 	}
 	b, err := json.Marshal(reply)
+	if err == nil && len(b) >= maxMessage && req.Method == "files.read" && p.ExternalFallback {
+		reply["result"] = map[string]bool{"external": true}
+		b, err = json.Marshal(reply)
+	}
 	if err != nil || len(b) >= maxMessage {
 		return fail(-32000, "结果编码后超过 1 MiB，无法完整返回。")
 	}

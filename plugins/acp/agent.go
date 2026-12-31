@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,8 @@ type event struct {
 	image      []byte     // Only between ACP decoding and the SQLite transaction.
 	ParentID   string     `json:"parentId,omitempty"`
 	configured bool
+	QueueID    int             `json:"queueId,omitempty"`
+	Revision   int             `json:"revision,omitempty"`
 	Detail     string          `json:"detail,omitempty"`
 	Entries    []planEntry     `json:"entries,omitempty"`
 	Config     []sessionOption `json:"config,omitempty"`
@@ -95,6 +98,32 @@ type acpMessage struct {
 	Error *struct{ Message string }
 }
 
+const maxAgentLine = 16 << 20
+
+// Keep the reader small across turns. Only a line spanning multiple reads
+// needs temporary storage. Its final fragment may arrive with the exit error.
+func readAgentLine(r *bufio.Reader) ([]byte, error) {
+	var large bytes.Buffer
+	for {
+		part, err := r.ReadSlice('\n')
+		// Match Scanner's limit, which includes the newline when present.
+		n := large.Len() + len(part)
+		if n > maxAgentLine || n == maxAgentLine && err != nil {
+			return nil, bufio.ErrTooLong
+		}
+		if err == bufio.ErrBufferFull {
+			large.Write(part)
+			continue
+		}
+		if large.Len() != 0 {
+			large.Write(part)
+			part = large.Bytes()
+		}
+		_, line, _ := bufio.ScanLines(part, true)
+		return line, err
+	}
+}
+
 // runAgent owns the process. Keep both pipes off the session loop so a blocked
 // write (including a large prompt) cannot prevent cancellation or shutdown.
 func runAgent(ctx context.Context, cmd *exec.Cmd, actions <-chan agentAction, emit func(event), resume *agentResume) error {
@@ -159,17 +188,22 @@ func runAgent(ctx context.Context, cmd *exec.Cmd, actions <-chan agentAction, em
 	outgoing := make(chan map[string]any, 32)
 	failures := make(chan error, 2)
 	workers.Go(func() {
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(nil, 16<<20)
-		for scanner.Scan() {
+		reader := bufio.NewReader(stdout)
+		var readErr error
+		for readErr == nil {
+			var line []byte
+			line, readErr = readAgentLine(reader)
+			if line == nil {
+				break
+			}
 			var msg acpMessage
-			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			if err := json.Unmarshal(line, &msg); err != nil {
 				failures <- fmt.Errorf("ACP 消息无效: %w", err)
 				return
 			}
 			if msg.ID != nil && (strings.HasPrefix(msg.Method, "fs/") || strings.HasPrefix(msg.Method, "terminal/")) {
 				var raw struct{ Params json.RawMessage }
-				if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
+				if err := json.Unmarshal(line, &raw); err != nil {
 					failures <- err
 					return
 				}
@@ -181,7 +215,10 @@ func runAgent(ctx context.Context, cmd *exec.Cmd, actions <-chan agentAction, em
 				return
 			}
 		}
-		failures <- scanner.Err()
+		if readErr == io.EOF {
+			readErr = nil
+		}
+		failures <- readErr
 	})
 	workers.Go(func() {
 		enc := json.NewEncoder(stdin)

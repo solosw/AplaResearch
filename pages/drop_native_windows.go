@@ -2,11 +2,13 @@ package pages
 
 import (
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
 	"gioui.org/app"
-	"github.com/wailsapp/go-webview2/pkg/combridge"
 	"golang.org/x/sys/windows"
 )
 
@@ -17,12 +19,11 @@ var (
 	registerDragDrop = dropOLE.NewProc("RegisterDragDrop")
 	revokeDragDrop   = dropOLE.NewProc("RevokeDragDrop")
 	releaseMedium    = dropOLE.NewProc("ReleaseStgMedium")
-	dropClientPoint  = edgeUser32.NewProc("ScreenToClient")
+	dropClientPoint  = windows.NewLazySystemDLL("user32.dll").NewProc("ScreenToClient")
 	dragQueryFile    = windows.NewLazySystemDLL("shell32.dll").NewProc("DragQueryFileW")
 )
 
-// Gio sends a zero HWND before DestroyEvent. Pair OLE calls on its STA,
-// registering only the parent HWND so WebView2 keeps its own drop targets.
+// Gio sends a zero HWND before DestroyEvent. Register and revoke on its STA.
 type nativeDrop struct {
 	host   *app.Window
 	target *shellDrop
@@ -43,9 +44,9 @@ func (n *nativeDrop) event(host *app.Window, e app.ViewEvent, emit func(phase st
 			return
 		}
 		target := &shellDrop{hwnd: win.HWND, emit: emit}
-		obj := combridge.New(shellDropRef{target})
-		defer obj.Close() // RegisterDragDrop owns a reference until RevokeDragDrop.
-		hr, _, _ = registerDragDrop.Call(win.HWND, obj.Ref())
+		ref := target.newRef()
+		hr, _, _ = registerDragDrop.Call(win.HWND, uintptr(unsafe.Pointer(ref)))
+		ref.release() // Successful registration holds its own reference until RevokeDragDrop.
 		if int32(hr) < 0 {
 			oleUninitialize.Call()
 			return
@@ -57,8 +58,7 @@ func (n *nativeDrop) event(host *app.Window, e app.ViewEvent, emit func(phase st
 func (n *nativeDrop) close() {
 	if t := n.target; t != nil {
 		n.host.Run(func() {
-			t.end("cancel")
-			t.emit = nil
+			t.detach()
 			revokeDragDrop.Call(t.hwnd)
 			oleUninitialize.Call()
 		})
@@ -67,51 +67,129 @@ func (n *nativeDrop) close() {
 }
 
 type shellDrop struct {
+	pin    runtime.Pinner
 	hwnd   uintptr
 	emit   func(string, int, int, []string)
 	active bool
 }
 
-type shellDropRef struct{ *shellDrop }
+// OLE may retain IDropTarget after the window closes. Pin only the COM header
+// and keep the Go callback in the registry until the last Release.
+type shellDropRef struct {
+	vtbl *[7]uintptr
+	refs atomic.Uint32
+}
 
-// IDropTarget receives POINTL by value in one 64-bit register on both
-// Windows targets. Only accept a copy effect, never tell Explorer to move.
-func init() {
-	combridge.RegisterVTable[combridge.IUnknown, shellDropRef]("{00000122-0000-0000-C000-000000000046}",
-		func(this uintptr, data *shellDataObject, keys, point uintptr, effect *uint32) uintptr {
-			t := combridge.Resolve[shellDropRef](this)
-			t.end("cancel")
-			if data != nil && *effect&1 != 0 && data.hasFiles() {
-				t.send("enter", point, effect, nil)
-			} else {
-				*effect = 0
-			}
-			return 0
-		},
-		func(this, keys, point uintptr, effect *uint32) uintptr {
-			t := combridge.Resolve[shellDropRef](this)
-			t.send("over", point, effect, nil)
-			return 0
-		},
-		func(this uintptr) uintptr {
-			combridge.Resolve[shellDropRef](this).end("leave")
-			return 0
-		},
-		func(this uintptr, data *shellDataObject, keys, point uintptr, effect *uint32) uintptr {
-			t := combridge.Resolve[shellDropRef](this)
-			var paths []string
-			if t.active && data != nil && *effect&1 != 0 {
-				paths = data.files()
-			}
-			if len(paths) == 0 {
-				*effect = 0
-				t.end("cancel")
-			} else {
-				t.send("drop", point, effect, paths)
-			}
-			return 0
-		},
-	)
+var shellDrops sync.Map // *shellDropRef -> *shellDrop
+
+// IDropTarget receives POINTL by value in one register on amd64 and arm64.
+var shellDropVtbl = [7]uintptr{
+	windows.NewCallback((*shellDropRef).queryInterface),
+	windows.NewCallback((*shellDropRef).addRef),
+	windows.NewCallback((*shellDropRef).release),
+	windows.NewCallback((*shellDropRef).dragEnter),
+	windows.NewCallback((*shellDropRef).dragOver),
+	windows.NewCallback((*shellDropRef).dragLeave),
+	windows.NewCallback((*shellDropRef).drop),
+}
+
+func (t *shellDrop) newRef() *shellDropRef {
+	r := &shellDropRef{vtbl: &shellDropVtbl}
+	r.refs.Store(1)
+	t.pin.Pin(r)
+	shellDrops.Store(r, t)
+	return r
+}
+
+func (r *shellDropRef) target() *shellDrop {
+	t, _ := shellDrops.Load(r)
+	return t.(*shellDrop)
+}
+
+func (r *shellDropRef) queryInterface(iid *windows.GUID, out **shellDropRef) uintptr {
+	if out == nil {
+		return uintptr(windows.E_POINTER)
+	}
+	*out = nil
+	if iid == nil {
+		return uintptr(windows.E_POINTER)
+	}
+	// IID_IUnknown and IID_IDropTarget share the same interface pointer.
+	switch *iid {
+	case windows.GUID{Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}},
+		windows.GUID{Data1: 0x122, Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}}:
+		r.addRef()
+		*out = r
+		return 0
+	}
+	return uintptr(windows.E_NOINTERFACE)
+}
+
+func (r *shellDropRef) addRef() uintptr {
+	return uintptr(r.refs.Add(1))
+}
+
+func (r *shellDropRef) release() uintptr {
+	remaining := r.refs.Add(^uint32(0))
+	if remaining == 0 {
+		t, _ := shellDrops.LoadAndDelete(r)
+		t.(*shellDrop).pin.Unpin()
+	}
+	return uintptr(remaining)
+}
+
+// Never advertise a move to Explorer.
+const dropEffectCopy = 1
+
+func (r *shellDropRef) dragEnter(data *shellDataObject, keys, point uintptr, effect *uint32) uintptr {
+	t := r.target()
+	t.end("cancel")
+	if effect == nil {
+		return uintptr(windows.E_POINTER)
+	}
+	if t.emit != nil && data != nil && *effect&dropEffectCopy != 0 && data.hasFiles() {
+		t.send("enter", point, effect, nil)
+	} else {
+		*effect = 0
+	}
+	return 0
+}
+
+func (r *shellDropRef) dragOver(keys, point uintptr, effect *uint32) uintptr {
+	if effect == nil {
+		return uintptr(windows.E_POINTER)
+	}
+	r.target().send("over", point, effect, nil)
+	return 0
+}
+
+func (r *shellDropRef) dragLeave() uintptr {
+	r.target().end("leave")
+	return 0
+}
+
+func (r *shellDropRef) drop(data *shellDataObject, keys, point uintptr, effect *uint32) uintptr {
+	t := r.target()
+	if effect == nil {
+		t.end("cancel")
+		return uintptr(windows.E_POINTER)
+	}
+	var paths []string
+	if t.active && data != nil && *effect&dropEffectCopy != 0 {
+		paths = data.files()
+	}
+	if len(paths) == 0 {
+		*effect = 0
+		t.end("cancel")
+	} else {
+		t.send("drop", point, effect, paths)
+	}
+	return 0
+}
+
+func (t *shellDrop) detach() {
+	t.end("cancel")
+	t.emit = nil
 }
 
 func (t *shellDrop) end(phase string) {
@@ -122,7 +200,7 @@ func (t *shellDrop) end(phase string) {
 }
 
 func (t *shellDrop) send(phase string, point uintptr, effect *uint32, paths []string) {
-	*effect &= 1
+	*effect &= dropEffectCopy
 	if t.emit == nil || phase != "enter" && !t.active {
 		*effect = 0
 		return
@@ -139,10 +217,18 @@ func (t *shellDrop) send(phase string, point uintptr, effect *uint32, paths []st
 
 // IDataObject, FORMATETC and STGMEDIUM as defined by objidl.h.
 type shellDataObject struct {
-	vtbl *struct {
-		combridge.IUnknownVtbl
-		getData, getDataHere, queryGetData uintptr
-	}
+	vtbl *shellDataVtbl
+}
+
+type shellDataVtbl struct {
+	unknown                            [3]uintptr // IUnknown
+	getData, getDataHere, queryGetData uintptr
+}
+
+type shellMedium struct {
+	typeID uint32
+	handle uintptr
+	owner  uintptr
 }
 
 type shellFormat struct {
@@ -165,11 +251,7 @@ func (d *shellDataObject) hasFiles() bool {
 
 func (d *shellDataObject) files() []string {
 	format := fileDropFormat()
-	var medium struct {
-		typeID uint32
-		handle uintptr
-		owner  uintptr
-	}
+	var medium shellMedium
 	hr, _, _ := syscall.SyscallN(d.vtbl.getData, uintptr(unsafe.Pointer(d)), uintptr(unsafe.Pointer(&format)), uintptr(unsafe.Pointer(&medium)))
 	if hr != 0 {
 		return nil

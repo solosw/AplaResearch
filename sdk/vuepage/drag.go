@@ -15,8 +15,13 @@ type dragFeed struct {
 	events chan []byte
 }
 
-// DragURL is the private navigation address for the embedded WebView only.
-func (p *Page) DragURL() string { return p.url + "embed-" + p.drag.key }
+// DragURL is a private endpoint for host drag events.
+func (p *Page) DragURL() string {
+	if p.native != nil {
+		return ""
+	}
+	return p.url + "embed-" + p.drag.key
+}
 
 // SetDragRegion supplies the local coordinate space before loading the view.
 func (p *Page) SetDragRegion(region string) {
@@ -61,7 +66,7 @@ func (p *Page) HasDragHandler() bool {
 	return p.drag.events != nil
 }
 
-// SendDrag queues one event without waiting for the WebView. Reserve capacity
+// SendDrag queues one event without waiting for the page. Reserve capacity
 // for terminal events even while a slow reader is flooded with pointer moves.
 // A false result means the event could not be delivered to a subscriber.
 func (p *Page) SendDrag(event any) bool {

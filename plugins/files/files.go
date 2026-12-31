@@ -107,6 +107,10 @@ func execute(root *os.Root, method string, p params) (any, error) {
 	switch {
 	case err == nil:
 		switch method {
+		case "files.upload":
+			if p.Final && !p.Abort {
+				invalidateGit()
+			}
 		case "files.create", "files.write", "files.copy", "files.paste", "files.rename", "files.delete":
 			invalidateGit()
 		}
@@ -123,6 +127,9 @@ func execute(root *os.Root, method string, p params) (any, error) {
 }
 
 func operate(root *os.Root, method string, p params) (any, error) {
+	if method == "files.upload" {
+		return upload(root, p)
+	}
 	if method == "files.identify" {
 		return identify(root, p.Paths)
 	}
@@ -177,7 +184,11 @@ func operate(root *os.Root, method string, p params) (any, error) {
 	}
 	switch method {
 	case "files.read":
-		return readText(dir, name, info)
+		doc, err := readText(dir, name, info)
+		if p.ExternalFallback && (errors.Is(err, errLarge) || errors.Is(err, errBinary)) {
+			return map[string]bool{"external": true}, nil
+		}
+		return doc, err
 	case "files.write":
 		return save(dir, name, info, p)
 	case "files.copy", "files.rename", "files.paste":
@@ -344,6 +355,7 @@ func list(root, dir *os.Root, path string) (any, error) {
 	result := map[string]any{"entries": entries}
 	if path == "" {
 		result["changes"] = true
+		result["upload"] = true
 	}
 	names := make([]string, len(entries))
 	for i, e := range entries {

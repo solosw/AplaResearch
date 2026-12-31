@@ -121,6 +121,20 @@ func (srv *server) dispatch(ctx context.Context, stream net.Conn, req link.Reque
 	case link.ArchiveOp:
 		err = srv.receiveArchive(ctx, stream, req)
 	case "list":
+	case "workspace.create":
+		var name string
+		if err := json.Unmarshal(req.Params, &name); err != nil {
+			return err
+		}
+		path, err := s.CreateWorkspaceFolder(req.Path, name)
+		if err != nil {
+			return err
+		}
+		result, err := json.Marshal(path)
+		if err != nil {
+			return err
+		}
+		return link.Write(stream, link.Reply{Result: result})
 	case "workspace.browse":
 		path, folders, err := s.Browse(req.Path)
 		if err != nil {

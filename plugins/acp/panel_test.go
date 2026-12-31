@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,10 +54,12 @@ func TestPanelRegistration(t *testing.T) {
 	sidebar := params{Kind: "button", ID: "chat", Folder: workspace}
 	var first string
 	seen := map[string]bool{}
-	for _, region := range []string{"shortcut", "right", "bottom", "tab", "right", "bottom", "tab", "shortcut"} {
+	for _, region := range []string{"shortcut", "right", "bottom", "tab", "", "right", "bottom", "tab", "", "shortcut"} {
 		ack := `{"jsonrpc":"2.0","id":"open-page","result":{"ok":true}}`
 		method, p := "chat.open", params{Region: region}
-		if region == "shortcut" {
+		if region == "" {
+			region = "tab" // New window uses a fresh host page on every platform.
+		} else if region == "shortcut" {
 			method, p, region = "sidebar.activate", sidebar, "right"
 		}
 		out := run(method, p, ack)
@@ -82,6 +85,9 @@ func TestPanelRegistration(t *testing.T) {
 		}
 		if !page.Background || (method == "sidebar.activate") != (page.TitleEn == "AI chat") {
 			t.Fatal("missing page capabilities", page.ID)
+		}
+		if slices.Contains(page.Methods, "workspace.editorBridge") || !slices.Contains(page.Methods, "workspace.openEditor") || !slices.Contains(page.Methods, "workspace.openURL") {
+			t.Fatal("unexpected workspace permissions", page.Methods)
 		}
 		if err := vuepage.Validate(page.Source, page.Methods); err != nil {
 			t.Fatal(err)
@@ -110,21 +116,6 @@ func TestPanelRegistration(t *testing.T) {
 	}
 	if out := run("chat.open", params{Region: "status"}, ""); !strings.Contains(out, "-32602") {
 		t.Fatal("invalid position accepted")
-	}
-	if !nativeWindow {
-		// Without an acknowledgement the first output is still the registration.
-		// Do not launch a real window on systems with native support.
-		newTab := func() string {
-			var req struct{ Params struct{ ID, Region string } }
-			line, _, _ := strings.Cut(run("chat.open", params{}, ""), "\n")
-			if json.Unmarshal([]byte(line), &req) != nil || !strings.HasPrefix(req.Params.ID, "chat-") || req.Params.Region != "tab" {
-				t.Fatal("expected standalone tab")
-			}
-			return req.Params.ID
-		}
-		if newTab() == newTab() {
-			t.Fatal("new windows reused a tab")
-		}
 	}
 }
 
@@ -169,24 +160,14 @@ observer.observe(document.body,{childList:true,subtree:true,characterData:true})
 			page, err := vuepage.Open(source("acp-workbench-chat-right", "right")+exercise, append(methods, "test.check"), func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 				switch m {
 				case "chat.info":
-					return json.RawMessage(`{"workspace":"/demo","agents":[{"name":"Demo"}],"native":true}`), nil
-				case "workspace.editorBridge":
-					return json.RawMessage(`"test-route"`), nil
+					return json.RawMessage(`{"workspace":"/demo","agents":[{"name":"Demo"}]}`), nil
 				case "chat.open":
 					var p params
 					if err := json.Unmarshal(raw, &p); err != nil {
 						return nil, err
 					}
-					if p.Region == "" {
-						if p.EditorBridge != "test-route" {
-							t.Error("missing window editor route")
-						}
-						want := vuepage.NewTheme("vs-dark", map[string]string{"editor.background": "#131415", "editor.foreground": "#abcdef"}).WithFont(vuepage.Font{Family: "Go Mono", Size: 22, Style: "bold-italic"})
-						if got := windowTheme(bytes.NewReader(p.Theme)); got != want {
-							t.Errorf("window theme: %s", p.Theme)
-						}
-					} else if p.Theme != nil || p.EditorBridge != "" {
-						t.Error("embedded page sent a theme snapshot")
+					if bytes.Contains(raw, []byte(`"editorBridge"`)) || bytes.Contains(raw, []byte(`"theme"`)) {
+						t.Error("new panel sent a private route or theme snapshot")
 					}
 					calls <- "open:" + p.Region
 				case "test.check":

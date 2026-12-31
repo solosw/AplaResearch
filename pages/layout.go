@@ -25,7 +25,7 @@ func LayoutPlugin() Page {
 	var splitter paneSplitter
 	return Page{ID: "apla.layout", Title: "布局", Description: "插件入口、工作区目录树与三栏布局。", Draw: func(g C, d *Desktop) D {
 		if d.pruneBackground() {
-			// A worker can exit without another event from its hidden WebView.
+			// A worker can exit without another event from its hidden page.
 			g.Execute(op.InvalidateCmd{At: g.Now.Add(2 * time.Second)})
 		}
 		right := d.uiItems(UIRight)
@@ -270,7 +270,8 @@ func (d *Desktop) sidebar(g C) D {
 	muted := d.color("sideBar.foreground", d.colors.Muted)
 	heading := row(0, grow(inset(6, 0, d.treeLabel(d.tr("工作区", "Workspace"), d.color("sideBarTitle.foreground", fg), true))),
 		fixed(d.navButton("refresh", d.tr("刷新工作区子项", "Refresh workspace items"), false, inset(5, 6, glyph(refreshIcon, 16, muted)), d.refreshSidebar)),
-		fixed(d.navButton("open", d.tr("打开文件夹", "Open folder"), false, inset(5, 6, glyph(addFolderIcon, 18, fg)), d.pickFilteredFolder)),
+		fixed(d.navButton("open", d.tr("打开文件夹", "Open folder"), false, inset(5, 6, glyph(toolIcons["apla.workspace"], 18, fg)), d.pickFilteredFolder)),
+		fixed(d.navButton("new-workspace", d.tr("新建工作区", "New workspace"), false, inset(5, 6, glyph(addFolderIcon, 18, fg)), func() { d.pickFilteredWorkspace(true) })),
 		fixed(d.navButton("open-remote", d.tr("选择文件夹所在的主机", "Choose host"), false, inset(4, 6, glyph(downIcon, 18, fg)), d.chooseWorkspaceTarget)))
 	settings := []layout.FlexChild{fixed(glyph(toolIcons["apla.settings"], 17, fg)), grow(d.label(d.tr("设置", "Settings"), 14, fg, false))}
 	if n := d.unread(); n > 0 {

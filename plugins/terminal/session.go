@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/solosw/AplaResearch/sdk/gopage"
 	"github.com/solosw/AplaResearch/sdk/pluginworker"
 )
 
@@ -31,6 +32,8 @@ func validParams(method string, p params) bool {
 		return len(p.Data) > 0 && len(p.Data) <= 32<<10
 	case "terminal.poll":
 		return p.After >= 0
+	case "terminal.panel", "terminal.panel.poll":
+		return p.Panel != nil && p.Panel.Session == p.Session && validPanelEvent(method, *p.Panel)
 	case "terminal.ping", "terminal.close":
 		return true
 	}
@@ -38,13 +41,14 @@ func validParams(method string, p params) bool {
 }
 
 type response struct {
-	Session string `json:"session,omitempty"`
-	Name    string `json:"name,omitempty"`
-	Host    string `json:"host,omitempty"`
-	Data    []byte `json:"data,omitempty"`
-	Done    bool   `json:"done,omitempty"`
-	Status  string `json:"status,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Panel   *gopage.Frame `json:"panel,omitempty"`
+	Session string        `json:"session,omitempty"`
+	Name    string        `json:"name,omitempty"`
+	Host    string        `json:"host,omitempty"`
+	Data    []byte        `json:"data,omitempty"`
+	Done    bool          `json:"done,omitempty"`
+	Status  string        `json:"status,omitempty"`
+	Error   string        `json:"error,omitempty"`
 }
 
 // Only the random session ID travels through the page. Resolve the private
@@ -62,7 +66,7 @@ type request struct {
 
 func launch(p params) (response, error) {
 	var reply response
-	raw, _ := json.Marshal(params{Cols: p.Cols, Rows: p.Rows})
+	raw, _ := json.Marshal(params{Cols: p.Cols, Rows: p.Rows, Panel: p.Panel})
 	if err := pluginworker.Start(nil, raw, &reply, "--shell"); err != nil {
 		return reply, err
 	}
@@ -87,7 +91,11 @@ func forward(workspace, method string, p params) (response, error) {
 		return reply, errors.New("终端进程已断开")
 	}
 	req := request{method, addr.Secret, os.Getenv("APLA_OWNER"), p}
-	if err = pluginworker.Exchange(conn, req, &reply, 256<<10); err != nil {
+	limit := int64(256 << 10)
+	if p.Panel != nil {
+		limit = 768 << 10
+	}
+	if err = pluginworker.Exchange(conn, req, &reply, limit); err != nil {
 		return reply, err
 	}
 	if reply.Error != "" {
@@ -220,10 +228,19 @@ func serveShell(w *pluginworker.Worker, workspace string) error {
 		return fail(err)
 	}
 	host, _ := os.Hostname()
-	if err = pluginworker.Ready(response{Session: id, Name: sh.Name(), Host: host}); err != nil {
+	ready := response{Session: id, Name: sh.Name(), Host: host}
+	var native *panel
+	if p.Panel != nil {
+		native = newPanel(ready, sh)
+		defer native.v.Close()
+		ready.Panel = native.frame()
+		ready.Panel.Badge = &gopage.Badge{State: "running", Reset: true}
+	}
+	if err = pluginworker.Ready(ready); err != nil {
 		return err
 	}
 	defer context.AfterFunc(w.Context(), func() { listener.Close() })()
+	var retire sync.Once
 	slots := make(chan struct{}, 8)
 	for {
 		conn, err := listener.Accept()
@@ -248,6 +265,11 @@ func serveShell(w *pluginworker.Worker, workspace string) error {
 				req.Params.Session != id || !validParams(req.Method, req.Params) {
 				return
 			}
+			isPanel := req.Method == panelConfig.Method || req.Method == panelConfig.Poll
+			if req.Method != "terminal.close" && req.Method != "terminal.ping" && (native != nil) != isPanel {
+				json.NewEncoder(conn).Encode(response{Error: "终端会话类型不匹配"})
+				return
+			}
 			if !w.Accept(req.Owner, req.Method == "terminal.close") {
 				json.NewEncoder(conn).Encode(response{Error: "终端已由其他连接接管或正在关闭"})
 				return
@@ -255,6 +277,10 @@ func serveShell(w *pluginworker.Worker, workspace string) error {
 			var reply response
 			p := req.Params
 			switch req.Method {
+			case "terminal.panel.poll":
+				reply = native.poll(o, p.Panel.After)
+			case "terminal.panel":
+				reply = native.action(*p.Panel)
 			case "terminal.poll":
 				reply = o.poll(p.After)
 			case "terminal.input":
@@ -266,15 +292,18 @@ func serveShell(w *pluginworker.Worker, workspace string) error {
 					reply.Error = err.Error()
 				}
 			case "terminal.ping":
-				// The desktop renews the lease even while the webview is suspended.
+				// The desktop renews the lease even when the page is hidden.
 			case "terminal.close":
 				reply.Done = true
 			default:
 				return
 			}
 			err := json.NewEncoder(conn).Encode(reply)
-			if req.Method == "terminal.close" || err == nil && reply.Done {
+			if req.Method == "terminal.close" || err == nil && reply.Done || req.Method == panelConfig.Method && p.Panel.ID == stopID {
 				listener.Close()
+			} else if reply.Panel != nil && reply.Panel.Done {
+				// Allow a dropped final poll to be repeated after the PTY exits.
+				retire.Do(func() { time.AfterFunc(10*time.Second, func() { listener.Close() }) })
 			}
 		}()
 	}

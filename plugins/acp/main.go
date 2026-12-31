@@ -1,30 +1,21 @@
-// Command acp registers Vue chat panels and can also open standalone windows.
+// Command acp registers chat panels and runs their isolated Agent sessions.
 package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
-	"time"
-
-	"github.com/solosw/AplaResearch/sdk/pluginworker"
-	"github.com/solosw/AplaResearch/sdk/vuepage"
-	"github.com/solosw/AplaResearch/sdk/workdocument"
 )
 
 //go:embed markdown/markdown.min.js
@@ -42,11 +33,20 @@ var attachmentJS string
 //go:embed transcript.js
 var transcriptJS string
 
+//go:embed editing.js
+var editingJS string
+
+//go:embed tool_groups.js
+var toolGroupsJS string
+
 //go:embed transcript.css
 var transcriptCSS string
 
 //go:embed attachments.css
 var attachmentCSS string
+
+//go:embed agent_removal.js
+var agentRemovalJS string
 
 //go:embed settings.js
 var settingsJS string
@@ -54,13 +54,13 @@ var settingsJS string
 //go:embed settings.css
 var settingsCSS string
 
-var rpcMethods = []string{"chat.info", "chat.save", "chat.history", "chat.read", "chat.state", "chat.action", "chat.open", "chat.connect", "chat.configure", "chat.extensions", "chat.saveExtensions", "chat.changes", "chat.reviewChange", "chat.references", "chat.media", "chat.path", "chat.send", "chat.poll", "chat.ping", "chat.cancel", "chat.permission", "chat.reset"}
+var rpcMethods = []string{"chat.info", "chat.save", "chat.deleteAgents", "chat.history", "chat.read", "chat.state", "chat.action", "chat.open", "chat.connect", "chat.configure", "chat.extensions", "chat.saveExtensions", "chat.gateway", "chat.saveGateway", "chat.gatewayModels", "chat.changes", "chat.reviewChange", "chat.references", "chat.media", "chat.path", "chat.send", "chat.queue", "chat.poll", "chat.ping", "chat.cancel", "chat.permission", "chat.reset"}
 
-var methods = append(slices.Clone(rpcMethods), "workspace.openEditor", "workspace.editorBridge", "workspace.openURL")
+var methods = append(slices.Clone(rpcMethods), "workspace.openEditor", "workspace.openURL")
 
 func source(id, region string) string {
 	css, _ := json.Marshal(style + "\n" + attachmentCSS + "\n" + transcriptCSS)
-	return fmt.Sprintf("const windowID = %q, region = %q, css = %s\n", id, region, css) + markdownJS + "\n" + attachmentJS + "\n" + transcriptJS + "\n" + pageJS
+	return fmt.Sprintf("const windowID = %q, region = %q, css = %s\n", id, region, css) + markdownJS + "\n" + attachmentJS + "\n" + transcriptJS + "\n" + editingJS + "\n" + agentRemovalJS + "\n" + pageJS + "\n" + toolGroupsJS
 }
 
 func settingsPage(language string) map[string]any {
@@ -71,164 +71,22 @@ func settingsPage(language string) map[string]any {
 	css, _ := json.Marshal(settingsCSS)
 	return map[string]any{
 		"id": "preferences", "title": title, "region": "settings", "entry": "settings.js",
-		"source":  fmt.Sprintf("const language = %q, css = %s\n", language, css) + settingsJS,
-		"methods": []string{"chat.info", "chat.save"},
+		"source":  fmt.Sprintf("const language = %q, css = %s\n", language, css) + agentRemovalJS + "\n" + settingsJS,
+		"methods": []string{"chat.info", "chat.save", "chat.deleteAgents"},
 	}
 }
 
-func init() { runtime.LockOSThread() }
-
 func main() {
 	var err error
-	switch {
-	case len(os.Args) == 2 && os.Args[1] == "--window":
-		err = window()
-	case len(os.Args) == 3 && os.Args[1] == "--session":
-		runtime.UnlockOSThread()
+	if len(os.Args) == 3 && os.Args[1] == "--session" {
 		err = serveSession(os.Args[2])
-	default:
-		runtime.UnlockOSThread()
+	} else {
 		err = serve(os.Stdin, os.Stdout)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-const maxWindowTheme = 128 << 10
-
-// The child receives the theme and a single-purpose editor route over stdin.
-// Neither is inherited by the Agent or stored in conversation history.
-type windowInput struct {
-	Theme  json.RawMessage
-	Editor string
-}
-
-func startWindow(theme json.RawMessage, editor string) error {
-	if editor != "" && !editorRoute.MatchString(editor) {
-		return errors.New("无效的编辑器窗口地址")
-	}
-	if len(theme) > maxWindowTheme {
-		theme = nil
-	}
-	input, err := json.Marshal(windowInput{theme, editor})
-	if err != nil {
-		return err
-	}
-	var ready bool
-	return pluginworker.Start(agentEnv(""), input, &ready, "--window")
-}
-
-var editorRoute = regexp.MustCompile(`^http://127[.]0[.]0[.]1:[1-9][0-9]{3,4}/editor-[A-Z2-7]{26}$`)
-
-func windowEditor(ctx context.Context, addr string, raw json.RawMessage) (json.RawMessage, error) {
-	unavailable := errors.New("无法连接文件编辑器，请从原工作区重新打开对话窗口")
-	if !editorRoute.MatchString(addr) {
-		return nil, unavailable
-	}
-	body, err := json.Marshal(map[string]any{"method": "workspace.openEditor", "params": raw})
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, addr, bytes.NewReader(body))
-	if err != nil {
-		return nil, unavailable
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "http://"+req.URL.Host)
-	client := http.Client{
-		Timeout:       10 * time.Second,
-		Transport:     &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, unavailable
-	}
-	defer resp.Body.Close()
-	var reply struct {
-		Result struct{ OK bool }
-		Error  string
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply) != nil {
-		return nil, unavailable
-	}
-	if reply.Error != "" {
-		return nil, errors.New(reply.Error)
-	}
-	if resp.StatusCode != http.StatusOK || !reply.Result.OK {
-		return nil, unavailable
-	}
-	return json.RawMessage(`{"ok":true}`), nil
-}
-
-func windowTheme(r io.Reader) vuepage.Theme {
-	var snapshot struct {
-		Kind   string
-		Colors map[string]string
-		Font   vuepage.Font
-	}
-	if json.NewDecoder(io.LimitReader(r, maxWindowTheme)).Decode(&snapshot) != nil || len(snapshot.Colors) == 0 {
-		return vuepage.Theme{}
-	}
-	return vuepage.NewTheme(snapshot.Kind, snapshot.Colors).WithFont(snapshot.Font)
-}
-
-func window() error {
-	c := &chat{workspace: os.Getenv("APLA_WORKSPACE")}
-	return pluginworker.Run("acp", "window", pluginworker.Lease{Busy: c.busy}, c.show)
-}
-
-func (c *chat) show(w *pluginworker.Worker) error {
-	c.worker = w
-	defer c.close()
-	var input windowInput
-	if err := json.NewDecoder(io.LimitReader(os.Stdin, maxWindowTheme+1024)).Decode(&input); err != nil {
-		return err
-	}
-	page, err := vuepage.Open(source(rand.Text(), ""), methods, func(ctx context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
-		if !w.Accept("", false) {
-			return nil, context.Canceled
-		}
-		var p params
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
-		var result any
-		var err error
-		switch method {
-		case "chat.open":
-			err = startWindow(p.Theme, input.Editor)
-		case "workspace.openURL":
-			var link struct{ URL string }
-			if err := json.Unmarshal(raw, &link); err != nil {
-				return nil, err
-			}
-			err = workdocument.OpenURL(ctx, "acp", link.URL, func() bool { return w.Context().Err() == nil })
-			result = map[string]bool{"ok": err == nil}
-		case "workspace.openEditor":
-			return windowEditor(ctx, input.Editor, raw)
-		case "chat.path":
-			result, err = readPath(c.workspace, p.Value, p.Action)
-		default:
-			result, err = c.call(ctx, method, p)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return json.Marshal(result)
-	})
-	if err != nil {
-		return err
-	}
-	defer page.Close()
-	page.SetTheme(windowTheme(bytes.NewReader(input.Theme)))
-	if err = pluginworker.Ready(true); err != nil {
-		return err
-	}
-	defer context.AfterFunc(w.Context(), closeWindow)()
-	return showWindow(page.URL())
 }
 
 // Keep workspace and worker ownership metadata out of the Agent environment.
@@ -241,12 +99,12 @@ func agentEnv(bin string) []string {
 	}
 	if u != nil {
 		env = append(env, "HOME="+u.HomeDir, "USER="+u.Username)
-		for _, sub := range []string{".local/bin", ".opencode/bin", ".bun/bin"} {
+		for _, sub := range []string{".local/bin", ".solcode/bin", ".bun/bin"} {
 			dirs = append(dirs, filepath.Join(u.HomeDir, sub))
 		}
 		if runtime.GOOS == "windows" {
 			env = append(env, "USERPROFILE="+u.HomeDir, "APPDATA="+filepath.Join(u.HomeDir, "AppData", "Roaming"), "LOCALAPPDATA="+filepath.Join(u.HomeDir, "AppData", "Local"))
-			dirs = append(dirs, filepath.Join(u.HomeDir, "AppData", "Roaming", "npm"))
+			dirs = append(dirs, filepath.Join(u.HomeDir, "AppData", "Local", "solcode", "bin"), filepath.Join(u.HomeDir, "AppData", "Roaming", "npm"))
 		}
 	}
 	if runtime.GOOS == "windows" {
@@ -259,9 +117,6 @@ func agentEnv(bin string) []string {
 
 func openPage(in *bufio.Scanner, out *json.Encoder, workspace string, p params) error {
 	region, selection := p.Region, p.ID
-	if selection == "" && region == "" && nativeWindow {
-		return startWindow(p.Theme, p.EditorBridge)
-	}
 	if selection == "" || selection == "new" || selection == "history" {
 		if region == "" {
 			region = "tab"
@@ -467,7 +322,7 @@ func serve(r io.Reader, w io.Writer) error {
 		case !slices.Contains(rpcMethods, req.Method):
 			code = -32601
 			err = errors.New("未知方法")
-		case req.Method == "chat.connect" || req.Method == "chat.configure" || req.Method == "chat.send" || req.Method == "chat.poll" || req.Method == "chat.ping" || req.Method == "chat.permission" || req.Method == "chat.reset" || req.Method == "chat.cancel":
+		case req.Method == "chat.connect" || req.Method == "chat.configure" || req.Method == "chat.send" || req.Method == "chat.queue" || req.Method == "chat.poll" || req.Method == "chat.ping" || req.Method == "chat.permission" || req.Method == "chat.reset" || req.Method == "chat.cancel":
 			result, err = relay(workspace, req.Method, p)
 			if err == nil && p.Refresh && (req.Method == "chat.send" || req.Method == "chat.poll" && pollFinished(result)) {
 				if req.Method == "chat.send" && p.Thread == "" && p.Draft != "" {

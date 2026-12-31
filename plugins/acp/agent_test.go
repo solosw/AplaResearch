@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"reflect"
@@ -13,6 +14,42 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAgentLines(t *testing.T) {
+	large := strings.Repeat("x", 5<<20)
+	r := bufio.NewReader(strings.NewReader("one\n" + large + "\r\ntwo\n\nlast\r"))
+	initial := r.Size()
+	for i, want := range []string{"one", large, "two", "", "last"} {
+		line, err := readAgentLine(r)
+		if line == nil || string(line) != want || (i < 4 && err != nil) || (i == 4 && err != io.EOF) {
+			t.Fatalf("line %d: got %d bytes, error %v", i, len(line), err)
+		}
+		if r.Size() != initial || i > 1 && cap(line) > initial {
+			t.Fatal("retained oversized read buffer")
+		}
+	}
+	if line, err := readAgentLine(r); line != nil || err != io.EOF {
+		t.Fatalf("expected EOF, got %d bytes, error %v", len(line), err)
+	}
+}
+
+func TestAgentLineLimit(t *testing.T) {
+	input := strings.Repeat("x", maxAgentLine)
+	for _, tc := range []struct {
+		n      int
+		suffix string
+		want   error
+	}{
+		{maxAgentLine - 1, "\n", nil}, {maxAgentLine - 1, "", io.EOF},
+		{maxAgentLine, "\n", bufio.ErrTooLong}, {maxAgentLine, "", bufio.ErrTooLong},
+	} {
+		r := bufio.NewReader(io.MultiReader(strings.NewReader(input[:tc.n]), strings.NewReader(tc.suffix)))
+		line, err := readAgentLine(r)
+		if err != tc.want || err == bufio.ErrTooLong && line != nil || err != bufio.ErrTooLong && len(line) != tc.n {
+			t.Fatalf("length %d suffix %q: got %d bytes, error %v", tc.n, tc.suffix, len(line), err)
+		}
+	}
+}
 
 // Run the test executable as a separate ACP peer. Check the wire format
 // independently of the client's decoder, including the type of each ID.

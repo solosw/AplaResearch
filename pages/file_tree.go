@@ -31,7 +31,6 @@ var (
 	treeDoneIcon    = navIcon(icons.NavigationCheck)
 	treeCodeIcon    = navIcon(icons.ActionCode)
 	treeImageIcon   = navIcon(icons.ImagePhoto)
-	treeInfoIcon    = navIcon(icons.ActionInfo)
 	treeBuildIcon   = navIcon(icons.ActionBuild)
 	treeConfigIcon  = navIcon(icons.ActionSettings)
 	treeLicenseIcon = navIcon(icons.ActionCopyright)
@@ -100,7 +99,7 @@ type fileTree struct {
 	focus                 bool
 	searched              string
 	hits                  treeMatches
-	changes               bool
+	changes, upload       bool
 	changedAt             time.Time
 	decorating            chan func()
 }
@@ -237,9 +236,9 @@ func (t *fileTree) syncDirs(request treeRequest, dirs []*fileNode) {
 
 func (t *fileTree) listDir(request treeRequest, dir *fileNode, done func()) {
 	var result struct {
-		Entries     []treeEntry
-		Changes     bool
-		Decorations map[string]treeDecoration
+		Entries         []treeEntry
+		Changes, Upload bool
+		Decorations     map[string]treeDecoration
 	}
 	var params any = map[string]string{"path": dir.rel()}
 	if dir == t.root && t.changes {
@@ -248,7 +247,7 @@ func (t *fileTree) listDir(request treeRequest, dir *fileNode, done func()) {
 	started := time.Now()
 	request("list", params, &result, func() {
 		if dir == t.root {
-			t.changes = result.Changes
+			t.changes, t.upload = result.Changes, result.Upload
 		}
 		t.replace(dir, result.Entries)
 		dir.listed = started
@@ -308,7 +307,7 @@ func (t *fileTree) refreshDecorations(g C, p *codePage) {
 func (t *fileTree) selectNode(p *codePage, n *fileNode) {
 	t.selected = n
 	if !n.Dir {
-		p.openFile(n.rel(), 0, 0)
+		p.openTreeFile(n.rel())
 		return
 	}
 	n.expanded = !n.expanded
@@ -535,24 +534,29 @@ func (n *fileNode) icon(d *Desktop, muted color.NRGBA) (*widget.Icon, color.NRGB
 	switch name {
 	case "license", "license.md":
 		return treeLicenseIcon, d.color("charts.orange", rgb(0xe37d42))
-	case "makefile", "dockerfile", ".gitignore":
+	case "makefile", "dockerfile":
 		return treeBuildIcon, d.color("charts.red", rgb(0xd96556))
-	case "go.mod", "go.sum":
-		return treeCodeIcon, d.color("charts.purple", rgb(0xc9568e))
 	}
-	switch path.Ext(name) {
-	case ".go", ".ts", ".tsx", ".py":
-		return treeCodeIcon, d.color("charts.blue", rgb(0x189dbf))
-	case ".js", ".jsx", ".html", ".rs":
+	key := name
+	if _, ok := setiIcons[key]; !ok {
+		key = path.Ext(name)
+	}
+	if icon, ok := setiIcons[key]; ok {
+		bg := d.color("sideBar.background", d.colors.Surface)
+		if int(bg.R)+int(bg.G)+int(bg.B) >= 384 {
+			return icon.icon, rgb(icon.light)
+		}
+		return icon.icon, rgb(icon.dark)
+	}
+	switch key {
+	case ".rs":
 		return treeCodeIcon, d.color("charts.orange", rgb(0xda8632))
-	case ".vue", ".css", ".scss", ".sh":
+	case ".sh":
 		return treeCodeIcon, d.color("charts.green", rgb(0x389d78))
-	case ".json", ".yaml", ".yml", ".toml", ".ini":
+	case ".yaml", ".yml", ".toml", ".ini":
 		return treeConfigIcon, d.color("charts.yellow", rgb(0xc89a36))
 	case ".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif":
 		return treeImageIcon, d.color("charts.purple", rgb(0xa378c9))
-	case ".md", ".mdx":
-		return treeInfoIcon, d.color("charts.blue", rgb(0x448fd2))
 	}
 	return treeFileIcon, muted
 }
@@ -794,7 +798,10 @@ func (t *fileTree) draw(g C, d *Desktop, p *codePage) D {
 				if create && i > edit {
 					i--
 				}
-				return t.node(g, d, p, nodes[i])
+				dims := t.node(g, d, p, nodes[i])
+				defer clip.Rect{Max: dims.Size}.Push(g.Ops).Pop()
+				semantic.LabelOp(treeRowLabel + strconv.Itoa(i)).Add(g.Ops)
+				return dims
 			})
 		}
 		return col(0, fixed(header), fixed(d.rule), grow(inset(3, 2, list)))(g)
@@ -802,6 +809,9 @@ func (t *fileTree) draw(g C, d *Desktop, p *codePage) D {
 	t.pressed = nil
 	dims := box(d.color("sideBar.background", d.colors.Surface), 0, body)(g)
 	if t.mode == "" && !p.busy && t.root != nil {
+		area := clip.Rect{Max: dims.Size}.Push(g.Ops)
+		semantic.LabelOp(treeDragLabel).Add(g.Ops)
+		area.Pop()
 		if pos, ok := secondaryPress(g, t, dims.Size); ok {
 			t.selected = t.pressed
 			if t.selected == nil {

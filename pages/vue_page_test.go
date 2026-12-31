@@ -18,6 +18,7 @@ func TestVueNativeAddress(t *testing.T) {
 }
 
 func TestVueThemeFollowsWindow(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	setTestHome(t, t.TempDir())
 	d := newDesktop(t.Context(), func() {})
 	defer d.Close()

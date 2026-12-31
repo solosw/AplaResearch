@@ -25,13 +25,11 @@ const until = async condition => {
  for (let i=0; i<300; i++) { if (condition()) return; await new Promise(r => setTimeout(r,20)) }
  throw Error(document.body.innerText)
 }
+if (!sessionStorage.getItem('reopened')) currentRecord('demo')
 const input = text => { const box=el('textarea'); box.value=text; box.dispatchEvent(new Event('input')) }
 ;(async()=>{
  await until(()=>el('.model')?.title.includes('Demo') && !el('[title="对话历史"]').disabled)
  if (!sessionStorage.getItem('reopened')) {
-  input('保留草稿');el('[title="对话历史"]').click()
-  await until(()=>el('.record'))
-  el('.record').click()
   await until(()=>el('article.text')?.textContent.includes('这是回复'))
   if(el('textarea').value || el('.permission')) throw Error('crossed draft or permissions')
   await until(()=>el('.usage').title.includes('0 / 200')&&!el('.model').disabled)
@@ -43,23 +41,25 @@ const input = text => { const box=el('textarea'); box.value=text; box.dispatchEv
   sessionStorage.setItem('reopened','true'); location.reload();return
  }
  await until(()=>el('article.text')?.textContent.includes('这是回复'))
- el('[title="新对话"]').click();await until(()=>el('.dialog .primary'));el('.dialog .primary').click()
- await until(()=>el('.empty') && !el('[title="对话历史"]').disabled)
- input('原始草稿'); el('[title="对话历史"]').click();await until(()=>el('.record')); el('.record').click()
- await until(()=>el('article.text')&&!el('[title="新对话"]').disabled)
- el('[title="新对话"]').click();await until(()=>el('.dialog .primary'));el('.dialog .primary').click()
- await until(()=>el('.empty') && el('textarea').value==='原始草稿')
+ input('原始草稿')
+ await until(()=>!el('[title="新对话"]').disabled)
+ el('[title="新对话"]').click()
+ await until(()=>!el('[title="新对话"]').disabled)
+ if (!el('article.text') || el('textarea').value!=='原始草稿' || el('.dialog')) throw Error('new chat replaced current session')
  await apla.call('test.done',{ok:true})
 })().catch(err=>apla.call('test.done',{error:String(err)}))
 `
-	runChatBrowser(t, browser, "340,620", source("standalone-window", "")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
+	runChatBrowser(t, browser, "340,620", source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 		var p params
 		json.Unmarshal(raw, &p)
 		switch m {
 		case "chat.info":
 			return json.RawMessage(`{"workspace":"/work","agents":[{"name":"Demo"}]}`), nil
-		case "chat.history":
-			return json.RawMessage(`[{"id":"demo","title":"原问题","agent":"Demo","updated":1700000000000}]`), nil
+		case "chat.open":
+			if p.Region != "right" || p.ID != "" || p.Thread != "demo" {
+				t.Error("wrong new chat target", p)
+			}
+			return json.RawMessage("true"), nil
 		case "chat.read":
 			if p.Thread != "demo" {
 				t.Error("wrong record", p.Thread)

@@ -90,6 +90,38 @@ async function run() {
   host.messages.at(-1).text=''; await host.$nextTick()
   for(const char of details) {host.receive({kind:'text',text:char});await host.$nextTick()}
   check(el('.md-details strong')?.textContent==='核对','streaming details mismatch')
+
+  host.thread='folding'
+  const answer=text=>({kind:'text',text}), done=text=>({kind:'tool',text,status:'completed',detail:'详情'})
+  host.messages=[answer('之前'),done('读文件'),{kind:'thought',text:'分析'},done('检查'),answer('之后'),
+    done('单次'),answer('最后'),{kind:'tool',text:'处理中',status:'in_progress'}]
+  await host.$nextTick()
+  const visible=selector=>all(selector).filter(node=>node.offsetHeight)
+  check(all('.step-group').length===2 && visible('article.text').length===3,'answer boundaries')
+  check(visible('article.tool').length===1 && !visible('article.thought').length,'tool visibility')
+  el('.step-group').click(); await host.$nextTick()
+  check(visible('article.tool').length===3 && visible('article.thought').length===1,'independent groups')
+  el('article.tool summary').click(); await host.$nextTick()
+  check(el('article.tool details').open,'inner disclosure')
+  el('.step-group').click(); await host.$nextTick()
+  check(visible('article.tool').length===1,'collapse again')
+  host.messages.at(-1).status='completed'; await host.$nextTick()
+  check(all('.step-group').length===3 && !visible('article.tool').length,'live completion')
+
+  const input=host.$refs.input
+  input.focus(); input.select()
+  let reads=0, copied=''
+  const clipboard={writeText:async value=>copied=value,read:async()=>{throw Error('text only')},
+    readText:async()=>{reads++;return copied}}
+  Object.defineProperty(navigator,'clipboard',{value:clipboard})
+  await copyChatText('来自系统'); check(!reads,'copy must not read clipboard')
+  await host.pasteChat(input,()=>true)
+  check(reads===1 && host.draft==='来自系统','plain text fallback')
+  clipboard.read=async()=>[{types:['image/png','text/plain'],getType:async type=>{
+    check(type==='text/plain','prefer text'); return new Blob(['混合内容'])
+  }}]
+  input.select(); await host.pasteChat(input,()=>true)
+  check(host.draft==='混合内容','mixed clipboard')
 }
 setTimeout(()=>run().then(()=>apla.call('test.done',{ok:true})).catch(e=>apla.call('test.done',{error:String(e)})))
 `

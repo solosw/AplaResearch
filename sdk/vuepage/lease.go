@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -27,7 +28,7 @@ type cleanupKey struct{}
 func IsCleanup(ctx context.Context) bool { return ctx.Value(cleanupKey{}) == true }
 
 // SetPin attaches the owning core. Replacing it wakes every active lease
-// to pin the new connection and ping immediately, even with hidden webviews.
+// to pin the new connection and ping immediately, even with hidden pages.
 func (p *Page) SetPin(pin func(context.Context) (io.Closer, error)) {
 	p.leases.mu.Lock()
 	p.leases.pin = pin
@@ -61,30 +62,40 @@ func (h *handler) lease(w http.ResponseWriter, body []byte) {
 		fail(w, http.StatusBadRequest, "无效的保活请求")
 		return
 	}
-	l := &h.leases
 	if req.Release != "" {
-		l.mu.Lock()
-		if stop := l.active[req.Release]; stop != nil {
-			delete(l.active, req.Release)
-			stop()
-		}
-		l.mu.Unlock()
+		h.leases.release(req.Release)
 		json.NewEncoder(w).Encode(map[string]bool{"result": true})
 		return
 	}
-	if !h.allowed[req.Method] || !h.allowed[req.Close] {
-		fail(w, http.StatusForbidden, "页面未注册保活或关闭方法")
+	id, status, err := h.registerLease(context.Background(), req.Method, req.Params, req.Close)
+	if err != nil {
+		fail(w, status, err.Error())
 		return
 	}
-	if len(req.Params) == 0 || req.Params[0] != '{' {
-		fail(w, http.StatusBadRequest, "保活参数必须为对象")
-		return
+	json.NewEncoder(w).Encode(map[string]string{"result": id})
+}
+
+func (l *pageLeases) release(id string) {
+	l.mu.Lock()
+	if stop := l.active[id]; stop != nil {
+		delete(l.active, id)
+		stop()
 	}
+	l.mu.Unlock()
+}
+
+func (h *handler) registerLease(wait context.Context, method string, params json.RawMessage, cleanup string) (string, int, error) {
+	if !h.allowed[method] || !h.allowed[cleanup] {
+		return "", http.StatusForbidden, errors.New("页面未注册保活或关闭方法")
+	}
+	if len(params) == 0 || params[0] != '{' {
+		return "", http.StatusBadRequest, errors.New("保活参数必须为对象")
+	}
+	l := &h.leases
 	l.mu.Lock()
 	if len(l.active) >= cap(h.slots) || l.ctx.Err() != nil {
 		l.mu.Unlock()
-		fail(w, http.StatusTooManyRequests, "页面保活任务过多或已关闭")
-		return
+		return "", http.StatusTooManyRequests, errors.New("页面保活任务过多或已关闭")
 	}
 	id := rand.Text()
 	ctx, stop := context.WithCancel(l.ctx)
@@ -95,22 +106,28 @@ func (h *handler) lease(w http.ResponseWriter, body []byte) {
 	var hold io.Closer
 	if pin != nil {
 		var err error
+		// Only the initial pin belongs to the request. After registration the
+		// lease must survive its caller and follow the page across reconnects.
+		detach := context.AfterFunc(wait, stop)
 		hold, err = pin(ctx)
+		detach()
+		if wait.Err() != nil {
+			if err == nil && hold != nil {
+				hold.Close()
+			}
+			err = wait.Err()
+		}
 		if err != nil {
-			stop()
-			l.mu.Lock()
-			delete(l.active, id)
-			l.mu.Unlock()
+			l.release(id)
 			l.workers.Done()
-			fail(w, http.StatusConflict, err.Error())
-			return
+			return "", http.StatusConflict, err
 		}
 	}
 	go func() {
 		defer l.workers.Done()
-		h.keepAlive(ctx, id, req.Method, req.Close, req.Params, hold, renew)
+		h.keepAlive(ctx, id, method, cleanup, params, hold, renew)
 	}()
-	json.NewEncoder(w).Encode(map[string]string{"result": id})
+	return id, http.StatusOK, nil
 }
 
 func (h *handler) keepAlive(ctx context.Context, id, method, closeMethod string, params json.RawMessage, hold io.Closer, renew <-chan struct{}) {

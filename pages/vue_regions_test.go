@@ -140,6 +140,7 @@ func TestVueSettingsValidation(t *testing.T) {
 }
 
 func TestVueSettingsPage(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	setTestHome(t, t.TempDir())
 	d := newDesktop(t.Context(), func() {})
 	defer d.Close()
@@ -271,6 +272,7 @@ func TestWorkspaceChatPeer(t *testing.T) {
 
 // Use real plugin binaries, core, page bridge and Gio frames.
 func TestEmbeddedACP(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	if testing.Short() {
 		t.Skip("builds the files and acp plugins")
 	}
@@ -413,7 +415,7 @@ func TestEmbeddedACP(t *testing.T) {
 	click("plugin.pick:acp")
 	await(func() bool { return d.pluginSettingsPage != nil && d.pluginSettingsPage.page.server != nil })
 	settings := d.pluginSettingsPage
-	if settings.key != "rpc:acp:preferences" || settings.settingsLanguage != "zh-CN" || strings.Join(settings.page.registration.Methods, ",") != "chat.info,chat.save" {
+	if settings.key != "rpc:acp:preferences" || settings.settingsLanguage != "zh-CN" || strings.Join(settings.page.registration.Methods, ",") != "chat.info,chat.save,chat.deleteAgents" {
 		t.Fatal("unexpected settings registration", settings.key)
 	}
 	for _, size = range []image.Point{image.Pt(920, 530), image.Pt(1240, 760)} {

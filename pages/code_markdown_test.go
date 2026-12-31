@@ -1,23 +1,21 @@
 package pages
 
 import (
-	"context"
-	"encoding/json"
 	"image"
-	"net/http"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"gioui.org/f32"
 	"gioui.org/io/input"
+	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/unit"
-	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 func TestMarkdownContent(t *testing.T) {
@@ -31,8 +29,7 @@ func TestMarkdownContent(t *testing.T) {
 			t.Errorf("unexpected preview for %s", name)
 		}
 	}
-	links := markdownLinks{document: "docs/index.md"}
-	data, err := links.markdownHTML(`# 说明
+	m := parseMarkdown("docs/index.md", `# 说明
 
 **强调** and ~~old~~
 
@@ -59,25 +56,49 @@ x < y
 <script>alert(1)</script>
 
 <img src="https://invalid.invalid" onerror="alert(2)">
-`, "")
-	var result struct{ HTML string }
-	if err != nil || json.Unmarshal(data, &result) != nil {
-		t.Fatalf("render: %s, %v", data, err)
-	}
-	wantLinks := []markdownTarget{{web: "https://example.org"}, {file: "main.go"}, {web: "https://example.org/a?x=1&y=2"}}
-	if !slices.Equal(links.targets, wantLinks) {
-		t.Fatalf("links: %+v", links.targets)
-	}
-	body := result.HTML
-	for _, want := range []string{"data-jump='1'", "data-jump='2'", "data-anchor='说明'", "<h1>说明</h1>", "<strong>强调</strong>", "<del>old</del>", "<blockquote>", "checkbox", "<table>", "<pre><code", "x &lt; y", "label", "alt", "https://example.org"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("missing %q in %s", want, body)
+`)
+	var links []markdownTarget
+	var body strings.Builder
+	for _, block := range m.blocks {
+		for _, run := range block.runs {
+			body.WriteString(run.text)
+			if run.link != nil {
+				links = append(links, run.link.target)
+			}
 		}
 	}
-	for _, unwanted := range []string{"<script", "<img", "href=", "src=", "javascript:", "file:///", "invalid.invalid", "onerror="} {
-		if strings.Contains(body, unwanted) {
-			t.Errorf("unsafe %q in %s", unwanted, body)
+	want := []markdownTarget{{web: "https://example.org"}, {file: "main.go"}, {file: "docs/index.md", anchor: "说明"}, {web: "https://example.org/a?x=1&y=2"}}
+	if !slices.Equal(links, want) {
+		t.Fatalf("links %+v", links)
+	}
+	b := m.blocks
+	if b[0].heading != 1 || !b[1].runs[0].bold || !b[1].runs[2].strike || !b[2].quote || b[3].indent != 1 || len(b[4].table) != 2 || b[4].table[1][0][0].text != "1" || !b[5].pre {
+		t.Fatal("lost formatting", b)
+	}
+	for _, want := range []string{"说明", "强调", "old", "quote", "☑", "x < y", "label", "alt", "https://example.org"} {
+		if !strings.Contains(body.String(), want) {
+			t.Errorf("missing %q in %s", want, body.String())
 		}
+	}
+	for _, bad := range []string{"<script", "<img", "javascript:", "file:///", "invalid.invalid", "onerror="} {
+		if strings.Contains(body.String(), bad) {
+			t.Errorf("unsafe %q in %s", bad, body.String())
+		}
+	}
+}
+
+func waitMarkdown(t *testing.T, m *markdownPreview) {
+	t.Helper()
+	if m == nil {
+		t.Fatal("missing preview")
+	}
+	if m.content != nil {
+		return
+	}
+	select {
+	case m.content = <-m.ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing parsed Markdown")
 	}
 }
 
@@ -127,84 +148,39 @@ func TestMarkdownPreview(t *testing.T) {
 		frame()
 	}
 	frame()
-	if p.page.server != nil || p.page.view != nil {
-		t.Fatal("native editor initialized a WebView before preview")
+	if p.page.server != nil || p.markdown != nil {
+		t.Fatal("unexpected preview")
 	}
 	original, saveAt := doc.ed, doc.saveAt
 	click()
-	if !doc.preview || p.page.server == nil || p.page.view == nil {
-		t.Fatal("preview failed", p.page.err)
-	}
-	url := p.page.server.URL()
-	call := func(method string) (int, string) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url+"call", strings.NewReader(`{"method":"`+method+`"}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Origin", "http://"+req.URL.Host)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var reply struct{ Result struct{ HTML string } }
-		if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
-			t.Fatal(err)
-		}
-		return resp.StatusCode, reply.Result.HTML
-	}
-	if code, body := call("markdown.preview"); code != http.StatusOK || !strings.Contains(body, "<h1>草稿</h1>") {
-		t.Fatalf("missing unsaved draft: %d %q", code, body)
-	}
-	if code, _ := call("reader.read"); code != http.StatusForbidden {
-		t.Fatal("preview exposed reader.read", code)
+	m := p.markdown
+	waitMarkdown(t, m)
+	frame()
+	if !doc.preview || p.page.server != nil || m.content.blocks[0].runs[0].text != "草稿" {
+		t.Fatal("missing native draft preview")
 	}
 	click()
-	if doc.preview || p.page.server != nil || p.page.view != nil || doc.ed != original || !doc.dirty || !doc.saveAt.Equal(saveAt) || doc.ed.Text() != "# 草稿" {
+	if doc.preview || p.markdown != nil || m.bound.Err() == nil || doc.ed != original || !doc.dirty || !doc.saveAt.Equal(saveAt) || doc.ed.Text() != "# 草稿" {
 		t.Fatal("preview changed editor state or failed to close")
 	}
 	click()
 	p.selectDoc(p.docs[1], 0, 0)
-	if p.active.preview || p.page.server != nil || !doc.preview {
+	if p.active.preview || p.markdown != nil || !doc.preview {
 		t.Fatal("preview leaked across documents")
 	}
 	p.selectDoc(doc, 0, 0)
 	frame()
-	if !doc.preview || p.page.server == nil || p.page.server.URL() == url {
+	if !doc.preview || p.markdown == nil || m == p.markdown {
 		t.Fatal("returning to the document did not recreate its private preview")
 	}
 	p.selectDoc(doc, 1, 2)
-	if doc.preview || p.page.server != nil || !doc.focus {
+	if doc.preview || p.markdown != nil || !doc.focus {
 		t.Fatal("search result did not return to source")
 	}
 }
 
-func clickMarkdownLink(t *testing.T, p *codePage, body string, want int) {
-	t.Helper()
-	if p.page.server == nil {
-		t.Fatal("missing preview", p.page.err)
-	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, p.page.server.URL()+"call", strings.NewReader(`{"method":"markdown.open","params":`+body+"}"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Origin", "http://"+req.URL.Host)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != want {
-		t.Fatalf("open %s: %d", body, resp.StatusCode)
-	}
-}
-
-func TestMarkdownPreviewJump(t *testing.T) {
+func markdownFixture(t *testing.T) *codePage {
 	p := codeTabsFixture("docs/readme.md", "chapter.md", "main.go")
-	defer p.page.close()
 	w := p.page.session
 	p.page.owner, p.page.editor = "files", p
 	w.ctx = t.Context()
@@ -212,110 +188,162 @@ func TestMarkdownPreviewJump(t *testing.T) {
 	w.ui = []*uiEntry{{region: UITab, key: "rpc:editor", owner: "files", page: p.page}}
 	p.d.sessions = []*workspaceSession{w}
 	p.d.active, p.d.tool = w, w.ui[0].key
+	p.active.preview = true
+	t.Cleanup(p.closePreview)
+	return p
+}
+
+func TestMarkdownPreviewJump(t *testing.T) {
+	p := markdownFixture(t)
+	w := p.page.session
 	origin := p.active
-	origin.preview = true
 	origin.ed.SetText("[chapter](../chapter.md#标题) [code](../main.go)")
-	p.startMarkdown(origin)
-	open := func(body string, want int) {
-		t.Helper()
-		clickMarkdownLink(t, p, body, want)
+	click := func(index int) {
+		p.startMarkdown(origin)
+		waitMarkdown(t, p.markdown)
+		p.markdown.clicked = p.markdown.content.blocks[0].runs[index].link
 	}
-	open(`{"url":"https://example.org"}`, http.StatusBadGateway)
-	open(`{"index":3}`, http.StatusBadGateway)
-	open(`{"index":1}`, http.StatusOK)
-	if p.active != origin {
-		t.Fatal("HTTP callback changed the layout directly")
-	}
+	click(0)
 	p.d.pollCodePages(C{})
-	if doc := p.active; doc != p.docs[1] || !doc.preview || doc.previewAnchor != "标题" || p.page.server != nil {
+	if doc := p.active; doc != p.docs[1] || !doc.preview || doc.previewAnchor != "标题" || p.markdown != nil {
 		t.Fatal("failed to select the linked markdown heading")
 	}
 	p.selectDoc(origin, 0, 0)
-	p.startMarkdown(origin)
-	open(`{"index":2}`, http.StatusOK)
+	click(2)
 	w.uiSources.Store(&uiSources{"files": {Version: "2"}})
 	p.d.pollCodePages(C{})
 	if p.active != origin {
 		t.Fatal("queued click crossed an installation change")
 	}
-	open(`{"index":2}`, http.StatusBadGateway)
 	p.renamed("docs", "manual")
-	if p.page.server != nil || !origin.preview {
-		t.Fatal("relative links kept the old directory after rename")
+	if p.markdown != nil || !origin.preview {
+		t.Fatal("relative links kept old directory after rename")
 	}
-	p.startMarkdown(origin)
-	open(`{"index":2}`, http.StatusOK)
+	click(2)
 	p.d.pollCodePages(C{})
-	if p.active != p.docs[2] || p.active.preview || p.page.server != nil {
+	if p.active != p.docs[2] || p.active.preview || p.markdown != nil {
 		t.Fatal("failed to open linked source file")
 	}
 }
 
-func TestMarkdownPreviewBrowser(t *testing.T) {
-	browser := os.Getenv("APLA_VUE_BROWSER")
-	if browser == "" {
-		t.Skip("set APLA_VUE_BROWSER to run the headless browser check")
+func TestMarkdownNativeLinks(t *testing.T) {
+	p := markdownFixture(t)
+	doc := p.active
+	doc.ed.SetText("[Jump](#标题-hello-1) [source](../main.go)\n\n## 标题 Hello\n\n> Quote **bold** and ~~strike~~\n\n- [x] done\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n~~~go\n" + strings.Repeat("var x = 0; ", 40) + "\n~~~\n\n" + strings.Repeat("paragraph\n\n", 40) + "## 标题 Hello\n\n" + strings.Repeat("after\n\n", 20))
+	p.startMarkdown(doc)
+	m := p.markdown
+	waitMarkdown(t, m)
+	var router input.Router
+	var ops op.Ops
+	frame := func() {
+		ops.Reset()
+		g := C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(490, 350))}
+		p.pollMarkdown(g)
+		if p.active == doc {
+			p.drawMarkdown(g, doc)
+		}
+		router.Frame(&ops)
 	}
-	links := markdownLinks{document: "readme.md"}
-	markup, err := links.markdownHTML("[jump](#标题-hello-1) [go](main.go) <https://example.org> [bad](javascript:alert) ![alt](https://example.org/a.jpg)\n\n## 标题 Hello\n\n"+strings.Repeat("paragraph\n\n", 40)+"## 标题 Hello\n", "")
-	if err != nil {
-		t.Fatal(err)
+	frame()
+	frame()
+	if p.page.server != nil || m.content.blocks[4].horizontal == nil || m.content.blocks[5].horizontal.Position.Length < 490 {
+		t.Fatal("missing native table or horizontal scrolling")
 	}
-	const observe = `const observer = new MutationObserver(() => {
-		const h = document.querySelectorAll('article h2'); if (h.length !== 2) return
-		observer.disconnect()
-		const links = document.querySelectorAll('article [role=link]')
-		if (links.length !== 3 || document.querySelector('article [href], article [src], article img')) return apla.call('failed')
-		links[0].dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}))
-		if (document.activeElement !== h[1] || scrollY <= 0) return apla.call('failed')
-		links[1].click()
-		const clickWeb = () => {
-			if (document.querySelector('.notice')) links[2].click()
-			else requestAnimationFrame(clickWeb)
+	var pos f32.Point
+	for _, node := range router.AppendSemantics(nil) {
+		if node.Desc.Label == "Jump" && node.Desc.Bounds.Dx() < 490 {
+			r := node.Desc.Bounds
+			pos = f32.Pt(float32(r.Min.X+r.Dx()/2), float32(r.Min.Y+r.Dy()/2))
+			break
 		}
-		requestAnimationFrame(clickWeb)
-	})
-	observer.observe(document.body, { childList:true,subtree:true })
-	`
-	report := make(chan string, 1)
-	server, err := vuepage.Open(observe+markdownModule, []string{"markdown.preview", "markdown.open", "failed"}, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		if method == "markdown.preview" {
-			return markup, nil
-		}
-		select {
-		case report <- method + string(params):
-		case <-ctx.Done():
-		}
-		if string(params) == `{"index":1}` {
-			return nil, context.Canceled
-		}
-		return json.RawMessage("true"), nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, browser, "--headless", "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", server.URL())
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+	if pos == (f32.Point{}) {
+		t.Fatal("no clickable link")
 	}
-	defer func() {
-		if cmd.Process.Signal(os.Interrupt) != nil {
-			cancel()
-		}
-		cmd.Wait()
-	}()
-	for _, want := range []string{`markdown.open{"index":1}`, `markdown.open{"index":2}`} {
-		select {
-		case got := <-report:
-			if got != want {
-				t.Fatalf("unexpected browser result %s, want %s", got, want)
+	router.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: pos}, pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: pos})
+	frame()
+	frame()
+	if m.list.Position.First != m.content.headings["标题-hello-1"] || m.list.Position.First == 0 {
+		t.Fatalf("missing duplicate heading jump: %+v %+v", m.list.Position, m.content.headings)
+	}
+	p.jumpMarkdown(m, "missing")
+	if p.message == "" {
+		t.Fatal("missing heading not reported")
+	}
+	p.jumpMarkdown(m, "")
+	frame()
+	btn := &m.content.blocks[0].runs[2].link.button
+	g := C{Source: router.Source(), Ops: &ops}
+	g.Execute(key.FocusCmd{Tag: btn})
+	frame()
+	router.Queue(key.Event{Name: key.NameReturn, State: key.Press}, key.Event{Name: key.NameReturn, State: key.Release})
+	frame()
+	frame()
+	if p.active != p.docs[2] {
+		t.Fatal("Enter did not activate focused file link")
+	}
+}
+
+func TestMarkdownWrapping(t *testing.T) {
+	p := markdownFixture(t)
+	g := C{Ops: new(op.Ops), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(84, 260))}
+	for _, value := range []string{"hello 世界 and more words", "说明\n", "abc\nline two", "{ <script> }", "école", "e\u0301😊"} {
+		l := markdownRun{text: value}.label(p.d, 15, false)
+		for _, x := range []int{0, 30, 83} {
+			ends := markdownBreaks(g, l, x)
+			n := 0
+			for _, end := range ends {
+				if end <= n || end > len(value) || !utf8.ValidString(value[n:end]) {
+					t.Fatalf("invalid boundaries for %q: %v", value, ends)
+				}
+				n = end
 			}
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+			if n != len(value) {
+				t.Fatalf("truncated %q at %d", value, n)
+			}
 		}
+	}
+}
+
+func TestMarkdownClosingRevokesLink(t *testing.T) {
+	p := markdownFixture(t)
+	p.active.ed.SetText("[local](../chapter.md) [web](https://example.org)")
+	p.startMarkdown(p.active)
+	m := p.markdown
+	waitMarkdown(t, m)
+	if !documentSource(m.bound, p.page.session, p.page.owner) {
+		t.Fatal("no initial binding")
+	}
+	m.clicked = m.content.blocks[0].runs[0].link
+	p.closePreview()
+	p.pollMarkdown(C{})
+	if documentSource(m.bound, p.page.session, p.page.owner) || p.active != m.doc {
+		t.Fatal("stale preview can still follow links")
+	}
+}
+
+func TestReleaseIdleMarkdownPreview(t *testing.T) {
+	p := markdownFixture(t)
+	doc := p.active
+	doc.ed.SetText("# Unsaved")
+	doc.changed()
+	p.startMarkdown(doc)
+	g := C{Ops: new(op.Ops), Now: time.Now()}
+	p.d.settings = true
+	p.pollMarkdown(g)
+	g.Now = g.Now.Add(45 * time.Second)
+	p.d.settings = false
+	p.pollMarkdown(g)
+	p.d.settings = true
+	g.Now = g.Now.Add(20 * time.Second)
+	p.pollMarkdown(g)
+	if p.markdown == nil {
+		t.Fatal("discarded recently visible preview")
+	}
+	g.Now = g.Now.Add(time.Minute)
+	p.pollMarkdown(g)
+	if p.markdown != nil || !doc.preview || !doc.dirty || doc.ed.Text() != "# Unsaved" {
+		t.Fatal("failed to release inactive preview")
 	}
 }
 
@@ -334,11 +362,11 @@ func TestMarkdownRenameAndClose(t *testing.T) {
 	g := C{Ops: &ops, Source: router.Source(), Now: time.Now(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(640, 360))}
 	p.drawMarkdown(g, doc)
 	defer p.page.close()
-	if p.page.server == nil {
+	if p.markdown == nil {
 		t.Fatal(p.page.err)
 	}
 	p.removeDoc(doc)
-	if p.page.server != nil || p.active != nil {
+	if p.markdown != nil || p.active != nil {
 		t.Fatal("closing the last document kept the preview alive")
 	}
 }

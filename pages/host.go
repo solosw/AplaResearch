@@ -259,10 +259,15 @@ func (d *Desktop) dispatchHost(call hostCall) (json.RawMessage, error) {
 	case "apla.workspace.current":
 		return json.Marshal(map[string]string{"path": path})
 	case "apla.layout.get":
-		return json.Marshal(map[string]any{
+		layout := map[string]any{
 			"leftVisible": !d.prefs.HideLeft, "centerVisible": !d.prefs.HideCenter, "rightVisible": !d.prefs.HideRight && len(d.uiItems(UIRight)) != 0,
 			"leftWidth": d.prefs.LeftWidth, "rightWidth": d.prefs.RightWidth, "pairRatio": d.prefs.PairRatio,
-		})
+		}
+		if nativePagesEnabled() {
+			layout["goPage"] = true
+			layout["cellGrid"] = true
+		}
+		return json.Marshal(layout)
 	case "apla.settings.get":
 		return json.Marshal(map[string]bool{"mute": d.prefs.Mute, "startOnDesktop": d.prefs.StartOnDesktop})
 	case "apla.plugins.list":

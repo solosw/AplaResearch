@@ -18,8 +18,7 @@ static char dropKey;
 @implementation AplaFileDrag
 @end
 
-// Gio v0.10.3 has no file drop destination. Register the existing content view
-// so WKWebView children retain their own drag handling and mouse routing.
+// Gio v0.10.3 has no file drop destination. Register its content view directly.
 @interface GioView : NSView
 @end
 

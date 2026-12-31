@@ -1,4 +1,4 @@
-// Package nativeprompt serializes native permission prompts across all WebViews.
+// Package nativeprompt serializes native permission prompts across all pages.
 package nativeprompt
 
 import (

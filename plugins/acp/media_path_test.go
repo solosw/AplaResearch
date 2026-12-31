@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"image"
@@ -11,10 +10,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-
-	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 func write(t *testing.T, dir, name string, data []byte) string {
@@ -38,36 +34,6 @@ func TestPathRPCDoesNotExposeDocumentCopy(t *testing.T) {
 		if raw, err := settingsRPC(method, json.RawMessage(`{"action":"copy","value":"example.txt","path":"example.txt"}`)); err == nil || raw != nil {
 			t.Fatalf("unexpected document access via %s", method)
 		}
-	}
-}
-
-func TestWindowEditor(t *testing.T) {
-	seen := make(chan string, 1)
-	page, err := vuepage.Open("export default {}", methods, func(_ context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
-		seen <- method + " " + string(raw)
-		return json.RawMessage(`{"ok":true}`), nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer page.Close()
-	params := json.RawMessage(`{"path":"src/example.go","line":3}`)
-	addr := page.EditorURL()
-	for _, invalid := range []string{"", page.URL() + "call", addr + "?other", strings.Replace(addr, "127.0.0.1", "example.invalid", 1)} {
-		if _, err := windowEditor(t.Context(), invalid, params); err == nil {
-			t.Fatal("accepted invalid bridge")
-		}
-	}
-	if _, err := windowEditor(t.Context(), addr, params); err != nil {
-		t.Fatal(err)
-	}
-	received := <-seen
-	if received != "workspace.openEditor "+string(params) {
-		t.Fatal(received)
-	}
-	page.Close()
-	if _, err := windowEditor(t.Context(), addr, params); err == nil || strings.Contains(err.Error(), addr) {
-		t.Fatal("closed or leaked bridge")
 	}
 }
 

@@ -24,8 +24,11 @@ func TestSolCodeSessionOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(t.TempDir())
-	if err := saveProfile(profile{Name: "SolCode", Command: exe, Args: []string{"--acp"}}); err != nil {
-		t.Fatal(err)
+	// Exercise the default launch path when it resolves to the opted-in binary.
+	if path, err := defaultAgent.executable(); err != nil || path != exe {
+		if err := saveProfile(profile{Name: "SolCode", Command: exe, Args: []string{"--acp"}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	c := &chat{workspace: workspace}
 	t.Cleanup(c.close)

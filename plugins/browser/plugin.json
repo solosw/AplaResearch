@@ -1,0 +1,19 @@
+{
+  "id": "browser",
+  "name": "浏览器",
+  "nameEn": "Browser",
+  "version": "0.1.1",
+  "groupMethod": "browser.open",
+  "persistent": true,
+  "description": "在工作台浏览网页，可授权 MCP 读取或控制单个标签。",
+  "descriptionEn": "Browse in a workspace tab and optionally grant MCP access to that tab.",
+  "usage": "首次打开时在当前内核主机下载专用 Chrome for Testing。每个标签使用临时独立资料。点击 MCP 查看 stdio 配置并授权。控制权限允许执行网页操作，包括提交表单。",
+  "entries": {
+    "darwin-amd64": "bin/darwin-amd64/browser",
+    "darwin-arm64": "bin/darwin-arm64/browser",
+    "linux-amd64": "bin/linux-amd64/browser",
+    "linux-arm64": "bin/linux-arm64/browser",
+    "windows-amd64": "bin/windows-amd64/browser.exe",
+    "windows-arm64": "bin/windows-arm64/browser.exe"
+  }
+}

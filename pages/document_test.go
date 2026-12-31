@@ -58,6 +58,7 @@ func TestDocumentCopyPinnedToSSHWorkspace(t *testing.T) {
 }
 
 func TestDocumentVueRejectsUnconfirmedCopy(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	setTestHome(t, t.TempDir())
 	d := newDesktop(t.Context(), func() {})
 	defer d.Close()

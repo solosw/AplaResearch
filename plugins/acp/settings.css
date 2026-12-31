@@ -45,6 +45,12 @@ footer span { flex: 1 1 60px; min-width: 0; font-size: calc(12rem / 14); overflo
 .primary { min-width: 72px; padding-inline: 14px; font-weight: max(550, var(--vscode-font-weight, 400)); background: var(--vscode-button-background, #2766c2); color: var(--vscode-button-foreground, #fff) }
 .primary:hover:not(:disabled) { background: var(--vscode-button-hoverBackground, var(--vscode-button-background, #245cb1)); color: var(--vscode-button-foreground, #fff) }
 .loading { justify-content: center; min-height: 100vh; color: var(--dim); overflow-wrap: anywhere }
+.remove-agent, .clear-agents { color: var(--vscode-errorForeground, #c34242) }
+.clear-agents { font-size: calc(12rem / 14); white-space: normal; text-align: left }
+.agent-removal { width: min(390px, 95%); color: inherit; background: var(--vscode-editor-background, Canvas); border: 1px solid var(--line); border-radius: 12px }
+.agent-removal h2 { margin: 0; font-size: calc(15rem / 14) }
+.agent-removal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px }
+.agent-removal ul { max-height: 30vh; overflow: auto; overflow-wrap: anywhere; padding-left: 20px }
 @media (max-height: 385px) {
   .editor { padding-block: 7px; gap: 7px }
   input, textarea { margin-top: 3px; padding-block: 5px }

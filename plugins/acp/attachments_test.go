@@ -212,7 +212,7 @@ globalThis.apla={...apla,onDrag(fn){
  await apla.call('test.done',{ok:true})
 })().catch(e=>apla.call('test.done',{error:String(e)}))
 `
-	runChatBrowser(t, browser, "340,580", source("standalone-window", "")+exercise, func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+	runChatBrowser(t, browser, "340,580", source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
 		switch method {
 		case "chat.info":
 			return json.RawMessage(`{"workspace":"/work","agents":[{"name":"Demo"}]}`), nil
@@ -291,7 +291,7 @@ attachments.mounted=function(){host=this;bindAttachments.call(this)}
  await apla.call('test.done',{ok:true})
 })().catch(e=>apla.call('test.done',{error:String(e)}))
 `
-	runChatBrowser(t, browser, "340,580", source("standalone-window", "")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
+	runChatBrowser(t, browser, "340,580", source("acp-workbench-chat-right", "right")+exercise, func(_ context.Context, m string, raw json.RawMessage) (json.RawMessage, error) {
 		var p params
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err

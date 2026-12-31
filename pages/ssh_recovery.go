@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"aplaresearch/internal/link"
-	"github.com/solosw/AplaResearch/sdk/vuepage"
 )
 
 // Owned by a single desktop window. Never persist a browser URL, session
@@ -53,7 +52,7 @@ func (d *Desktop) keepOffline(e *desktopEndpoint) {
 		d.display(nil, nil) // save selection and hide native views before moving them
 	}
 	pending := &offlinePages{fingerprint: e.fingerprint, root: s.Root, platform: s.Platform, until: until}
-	var servers []*vuepage.Page
+	var stop []func()
 	for _, w := range d.sessions {
 		if w.client != e.client || w.path == "" {
 			continue
@@ -65,21 +64,24 @@ func (d *Desktop) keepOffline(e *desktopEndpoint) {
 			}
 			p.binding.Store(nil)
 			pending.entries = append(pending.entries, entry)
-			servers = append(servers, p.server)
+			if p.native != nil {
+				stop = append(stop, p.native.Close)
+			}
+			stop = append(stop, p.server.Close)
 			return true
 		})
 	}
-	if len(servers) == 0 {
+	if len(stop) == 0 {
 		return
 	}
 	if d.offline == nil {
 		d.offline = make(map[string]*offlinePages)
 	}
-	// Stop HTTP and heartbeats even if Gio does not draw a frame. Only the
+	// Stop JS workers, HTTP and heartbeats even if Gio does not draw a frame. Only the
 	// window goroutine touches native views and the offline collection.
 	pending.timer = time.AfterFunc(time.Until(pending.until), func() {
-		for _, server := range servers {
-			server.Close()
+		for _, closeMount := range stop {
+			closeMount()
 		}
 		d.invalidate()
 	})

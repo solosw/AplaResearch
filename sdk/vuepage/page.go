@@ -1,5 +1,5 @@
-// Package vuepage serves one plugin's Vue component or HTML page on a private loopback origin.
-// The URL grants access to its source and RPC bridge. Do not log or persist it.
+// Package vuepage binds a plugin's Vue component or HTML page to an RPC bridge.
+// Browser pages have a private loopback URL. Do not log or persist it.
 package vuepage
 
 import (
@@ -40,16 +40,17 @@ var (
 	vue string
 )
 
-// Page owns a single listener. Its URL is valid until Close.
+// Page owns a bridge and, for browser pages, a private listener until Close.
 type Page struct {
 	url, editorURL string
 	theme          *themeFeed
 	drag           *dragFeed
 	leases         *pageLeases
+	native         *handler
 	close          func()
 }
 
-// URL returns the page's absolute URL including its random path and trailing slash.
+// URL returns the private browser URL, or an empty string for a native page.
 func (p *Page) URL() string { return p.url }
 
 // EditorURL grants only workspace.openEditor for a local child window.
@@ -93,33 +94,42 @@ func Open(source string, methods []string, call func(context.Context, string, js
 	return openPage(source, methods, call, nil)
 }
 
-func openPage(source string, methods []string, call func(context.Context, string, json.RawMessage) (json.RawMessage, error), html *htmlPage) (*Page, error) {
+func newBridge(methods []string, call func(context.Context, string, json.RawMessage) (json.RawMessage, error)) (*handler, context.CancelFunc, error) {
 	if len(methods) > 0 && call == nil {
-		return nil, errors.New("页面未提供插件调用接口")
+		return nil, nil, errors.New("页面未提供插件调用接口")
 	}
 	allowed := make(map[string]bool, len(methods))
 	for _, method := range methods {
 		allowed[method] = true
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(context.Background())
+	return &handler{
+		allowed: allowed, call: call, slots: make(chan struct{}, 8),
+		theme:  themeFeed{current: defaultTheme, changed: make(chan struct{})},
+		leases: pageLeases{ctx: ctx, active: make(map[string]context.CancelFunc)},
+	}, cancel, nil
+}
+
+func openPage(source string, methods []string, call func(context.Context, string, json.RawMessage) (json.RawMessage, error), html *htmlPage) (*Page, error) {
+	h, cancel, err := newBridge(methods, call)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	h := &handler{
-		host: listener.Addr().String(), path: "/" + rand.Text() + "/",
-		source: source, html: html, allowed: allowed, call: call, slots: make(chan struct{}, 8),
-		theme:  themeFeed{current: defaultTheme, changed: make(chan struct{})},
-		drag:   dragFeed{key: rand.Text()},
-		leases: pageLeases{ctx: ctx, active: make(map[string]context.CancelFunc)},
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		cancel()
+		return nil, err
 	}
+	h.host, h.path = listener.Addr().String(), "/"+rand.Text()+"/"
+	h.drag.key = rand.Text()
+	h.source, h.html = source, html
 	var editorURL string
-	if allowed["workspace.openEditor"] && allowed["workspace.editorBridge"] {
+	if h.allowed["workspace.openEditor"] && h.allowed["workspace.editorBridge"] {
 		h.editorPath = "/editor-" + rand.Text()
 		editorURL = "http://" + h.host + h.editorPath
 	}
 	srv := &http.Server{
-		Handler: h, BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler: h, BaseContext: func(net.Listener) context.Context { return h.leases.ctx },
 		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
 		WriteTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 	}
@@ -285,11 +295,17 @@ func (h *handler) invoke(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusGatewayTimeout, "插件调用超时")
 	case err != nil:
 		fail(w, http.StatusBadGateway, err.Error())
-	case len(result) > maxBytes || !utf8.Valid(result) || !json.Valid(result):
-		fail(w, http.StatusBadGateway, "插件返回的 JSON 无效或超过 1 MiB")
+	case !validResult(result):
+		fail(w, http.StatusBadGateway, errResult.Error())
 	default:
 		json.NewEncoder(w).Encode(map[string]json.RawMessage{"result": result})
 	}
+}
+
+var errResult = errors.New("插件返回的 JSON 无效或超过 1 MiB")
+
+func validResult(result json.RawMessage) bool {
+	return len(result) <= maxBytes && utf8.Valid(result) && json.Valid(result)
 }
 
 func fail(w http.ResponseWriter, code int, message string) {

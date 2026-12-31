@@ -23,7 +23,18 @@
 .fold-user span { width:6px; height:6px; border:solid currentColor; border-width:0 1px 1px 0; transform:rotate(45deg) }
 .fold-user[aria-expanded=true] span { transform:rotate(225deg) }
 .step-group[aria-expanded=true] .icon:last-child { transform:rotate(180deg) }
-.step-group { margin:6px 0; padding:3px 0 }
+.step-group { margin:6px 0; padding:3px 0; justify-content:flex-start; text-align:left; width:100% }
 .md-details, .resource-text { margin:7px 0; border-left:2px solid var(--thin); padding-left:9px }
 .md-details > summary, .resource-text summary { color:var(--dim); font-size:calc(12rem / 14) }
 .resource-text pre { overflow:auto; max-height:35vh }
+.native-disclosure .fold-label { display:flex; align-items:center; justify-content:flex-start; text-align:left; color:var(--dim); width:100%; padding:3px 0; gap:6px; font-size:calc(12rem / 14) }
+.native-disclosure .fold-label > span { flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.native-disclosure .fold-label .fold-arrow, .step-group .fold-arrow { flex:none; width:14px; font-size:15px; color:var(--dim) }
+.plan .native-disclosure, .subagent .native-disclosure { background:var(--fill); border:1px solid var(--thin); border-radius:8px }
+.plan .fold-label, .subagent .fold-label { padding:6px 9px; color:var(--ink) }
+.subagent .fold-label .icon { color:var(--focus) }
+.subagent .fold-label .lineage { max-width:26%; white-space:nowrap; text-overflow:ellipsis }
+.native-disclosure pre { white-space:pre-wrap; padding:6px 8px; margin:0 }
+.native-disclosure .nested { white-space:normal; color:var(--ink) }
+.answer h2 { align-items:flex-start; justify-content:flex-start; gap:0 }
+.fold-label, .fold-label *, .step-group, .step-group * { user-select:none }

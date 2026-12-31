@@ -39,12 +39,20 @@ func TestSnapshotBrowser(t *testing.T) {
     await apla.call('fixture', {})
     await until(() => get('.details').textContent.includes('new.bin'))
     if (get('.patch') || !document.body.innerText.includes('二进制文件')) throw Error('stale patch')
+    if (document.querySelectorAll('.tab').length !== 2) throw Error('lost queued snapshot or duplicate tab')
+    get('.tab-path[title="old.go"]').click()
+    await until(() => get('.insert')?.textContent.includes('updated'))
+    get('.active .tab-close').click()
+    await until(() => get('.details').textContent.includes('new.bin'))
+    if (document.querySelectorAll('.tab').length !== 1 || get('.patch')) throw Error('close snapshot')
+    get('.tab-close').click()
+    await until(() => !get('.tabs') && !get('.details'))
     await apla.call('report', {})
   } catch (e) { await apla.call('report',{failure:e.message}) }
 })()
 `
 	results := make(chan string, 1)
-	inbox := make(chan json.RawMessage, 1)
+	inbox := make(chan json.RawMessage, 2)
 	inbox <- json.RawMessage(`{"caller":"demo","path":"old.go","diff":"--- a/old.go\n+++ b/old.go\n@@ -10 +10 @@\n-old\n+<img src=x>\n"}`)
 	page, err := vuepage.Open("const snapshotMode = true;\n"+changesJS+drive, []string{"files.take", "fixture", "report"}, func(_ context.Context, method string, raw json.RawMessage) (json.RawMessage, error) {
 		switch method {
@@ -56,6 +64,7 @@ func TestSnapshotBrowser(t *testing.T) {
 				return json.RawMessage("null"), nil
 			}
 		case "fixture":
+			inbox <- json.RawMessage(`{"caller":"demo","path":"old.go","diff":"@@ -1 +1 @@\n-old\n+updated\n"}`)
 			inbox <- json.RawMessage(`{"caller":"demo","path":"new.bin","binary":true,"diff":""}`)
 		case "report":
 			var req struct{ Failure string }
@@ -91,6 +100,9 @@ func testChangesBrowser(t *testing.T, browser, size string) {
   try {
     await until(() => get('.insert'), 'initial diff')
     check(get('.file[aria-current]') === file('new.go') && text().includes('old.go →'), 'rename target')
+    const mask = el => getComputedStyle(el, '::before').maskImage
+    check(mask(file('new.go')).includes('data:image/svg+xml') && mask(file('new.go')) === mask(get('.tab-path')), 'Go file and tab icons')
+    check(mask(file('new.go')) !== mask(file('large.txt')), 'unknown file fallback')
     check(get('.count').textContent === '5+' && text().includes('仅显示部分变更'), 'list truncation')
     check(text().includes('差异已截断') && text().includes('重命名') && text().includes('未跟踪'), 'labels')
     check(get('.details .added').textContent === '+2' && get('.details .deleted').textContent === '−1', 'line counts')
@@ -123,6 +135,15 @@ func testChangesBrowser(t *testing.T, browser, size string) {
     check(get('.lines').children.length === 800, 'initial batch')
     get('.more').click()
     await until(() => !get('.more') && get('.lines').children.length === 902, 'next batch')
+    get('.patch').scrollTop = 320
+    get('.tab-path[title="src/new.go"]').click()
+    await until(() => get('.details')?.textContent.includes('new.go') && get('.insert'), 'switch tab')
+    file('large.txt').click()
+    await until(() => get('.patch')?.scrollTop === 320 && get('.lines').children.length === 902, 'restore expanded diff')
+    check(document.querySelectorAll('.tab-path[title="large.txt"]').length === 1, 'duplicate file tab')
+    get('.tab-path[title="src/new.go"]').nextElementSibling.click()
+    await until(() => !get('.tab-path[title="src/new.go"]'), 'close background tab')
+    check(get('.active .tab-path').title === 'large.txt', 'close changed active tab')
     await apla.call('fixture', {state:'missing'})
     await until(() => text().includes('未找到 missing.go') && !get('.patch'), 'stale target')
     await apla.call('fixture', {state:'error'})

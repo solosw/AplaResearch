@@ -143,7 +143,7 @@ func discoverSkills(workspace string) []skillInfo {
 		if err != nil {
 			continue
 		}
-		for _, provider := range []string{".agents", ".claude", ".codex", ".gemini", ".opencode"} {
+		for _, provider := range []string{".agents", ".solcode", ".claude", ".codex", ".gemini"} {
 			if len(skills) >= 256 {
 				break
 			}

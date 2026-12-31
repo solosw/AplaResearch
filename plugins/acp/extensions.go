@@ -64,26 +64,33 @@ func extensionFile(workspace, agent string) (string, error) {
 
 var mcpCredentialKey = regexp.MustCompile(`(?i)(?:auth|token|password|passwd|secret|credential|signature|session|(?:^|[-_.])(?:key|sig|code|jwt|pwd)$|api[-_]?key)`)
 
-// Never resolve a name to decide whether cleartext transport is acceptable.
-// DNS can change between validating a saved URL and an agent connecting to it.
-func validMCPURL(raw string) bool {
+func parseHTTPURL(raw string) *url.URL {
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "#\\") || strings.IndexFunc(raw, unicode.IsSpace) != -1 || strings.HasSuffix(u.Host, ":") {
-		return false
-	}
-	if u.Scheme != "https" {
-		addr, _ := netip.ParseAddr(u.Hostname())
-		if u.Scheme != "http" || !strings.EqualFold(u.Hostname(), "localhost") && !addr.Unmap().IsLoopback() {
-			return false
-		}
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "#\\") || strings.IndexFunc(raw, unicode.IsSpace) != -1 || strings.HasSuffix(u.Host, ":") {
+		return nil
 	}
 	if port := u.Port(); port != "" {
 		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return false
+			return nil
 		}
 	}
 	if credential.MatchString(raw) || credential.MatchString(u.Path) || strings.IndexFunc(u.Path, unicode.IsControl) != -1 {
+		return nil
+	}
+	return u
+}
+
+func validMCPURL(raw string) bool {
+	u := parseHTTPURL(raw)
+	if u == nil {
 		return false
+	}
+	// DNS can change between validation and the agent connecting to an MCP server.
+	if u.Scheme == "http" {
+		addr, _ := netip.ParseAddr(u.Hostname())
+		if !strings.EqualFold(u.Hostname(), "localhost") && !addr.Unmap().IsLoopback() {
+			return false
+		}
 	}
 	query, err := url.ParseQuery(u.RawQuery)
 	if err != nil {

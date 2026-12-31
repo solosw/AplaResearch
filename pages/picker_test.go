@@ -334,6 +334,35 @@ func TestFolderPicker(t *testing.T) {
 		t.Fatal("cancel submitted a remote directory")
 	}
 
+	click("workspace:open")
+	click("layout:picker:folder:" + project)
+	click("picker:new")
+	d.picker.name.SetText("../invalid")
+	click("picker:create")
+	if d.busy || d.picker.client != remote || d.picker.dir.Path != project {
+		t.Fatal("invalid name left the parent picker")
+	}
+	d.picker.name.SetText("新项目")
+	click("picker:parent")
+	if d.picker.name.Text() != "新项目" {
+		t.Fatal("changing the parent discarded the name")
+	}
+	d.picker.name.SetText(filepath.Base(project))
+	click("picker:create")
+	if d.busy || d.picker.createProblem == "" || d.picker.name.Text() != filepath.Base(project) || d.workspace != project {
+		t.Fatal("an existing directory was opened or the error was lost")
+	}
+	d.picker.name.SetText("新项目")
+	click("picker:create")
+	completeOperation(t, d)
+	created := filepath.Join(desktop, "新项目")
+	if d.workspace != created || d.picker.client != nil || d.sessionFor(remote, project) == nil {
+		t.Fatal("remote workspace was not opened alongside the old one", d.workspace)
+	}
+	if info, err := os.Stat(created); err != nil || !info.IsDir() {
+		t.Fatal(info, err)
+	}
+
 	d.attach("本机", desktopCore(t), &link.Snapshot{Workspace: project, OpenWorkspaces: []string{project}})
 	nativeFolder = func(context.Context) (string, error) { return "", nil }
 	d.show("apla.workspace")
@@ -348,6 +377,24 @@ func TestFolderPicker(t *testing.T) {
 	completeOperation(t, d)
 	if d.workspace != desktop {
 		t.Fatal("native selection was not applied")
+	}
+	d.prefs.Language = "en"
+	frame()
+	click("workspace:create")
+	localParent := d.picker.dir.Path
+	d.picker.name.SetText("Cancelled")
+	click("picker:cancel")
+	if _, err := os.Stat(filepath.Join(localParent, "Cancelled")); !os.IsNotExist(err) || d.workspace != desktop {
+		t.Fatal("cancel created or opened a local workspace")
+	}
+	click("workspace:create")
+	d.picker.address.SetText(desktop)
+	click("picker:go")
+	d.picker.name.SetText("Local project")
+	click("picker:create")
+	completeOperation(t, d)
+	if d.workspace != filepath.Join(desktop, "Local project") || d.client == remote || d.picker.client != nil {
+		t.Fatal("local workspace not opened on the selected core", d.workspace)
 	}
 	for _, reason := range []string{"settings", "switch client"} {
 		d.show("apla.workspace")

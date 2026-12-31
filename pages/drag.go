@@ -5,6 +5,8 @@ import (
 	"image"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -49,7 +51,11 @@ func dragRegion(region UIRegion) string {
 	return ""
 }
 
-const dragLabel = "AplaResearch drag zone "
+const (
+	dragLabel     = "AplaResearch drag zone "
+	treeDragLabel = "AplaResearch file tree"
+	treeRowLabel  = "AplaResearch file row "
+)
 
 func markDragPane(g C, index int) {
 	defer clip.Rect{Max: g.Constraints.Max}.Push(g.Ops).Pop()
@@ -61,6 +67,7 @@ type dragPoint struct {
 	pos           image.Point
 	paths         []string
 	origin        *pluginPage
+	dir           *fileNode
 }
 
 type dragTarget struct {
@@ -81,6 +88,7 @@ type dragState struct {
 	dragging bool
 	target   dragTarget
 	last     DragEvent
+	position image.Point
 	accepted bool
 	pending  chan func()
 }
@@ -261,6 +269,8 @@ func (d *Desktop) finishDrag(g C, toast int) {
 	router.Frame(g.Ops)
 	zones := make(map[UIRegion]image.Rectangle, 3)
 	views := make(map[UIRegion]image.Rectangle, 3)
+	var treeArea image.Rectangle
+	treeRows := make(map[int]image.Rectangle)
 	for _, node := range router.AppendSemantics(nil) {
 		if name, ok := strings.CutPrefix(node.Desc.Label, dragLabel); ok {
 			r := node.Desc.Bounds
@@ -268,7 +278,38 @@ func (d *Desktop) finishDrag(g C, toast int) {
 			zones[UIRegion(name)] = r
 		} else if name, ok := strings.CutPrefix(node.Desc.Label, vueLabel); ok && node.Desc.Description != "" {
 			views[UIRegion(name)] = node.Desc.Bounds
+		} else if node.Desc.Label == treeDragLabel {
+			treeArea = node.Desc.Bounds
+		} else if row, ok := strings.CutPrefix(node.Desc.Label, treeRowLabel); ok {
+			if index, err := strconv.Atoi(row); err == nil {
+				treeRows[index] = node.Desc.Bounds
+			}
 		}
+	}
+	// Use clipped row bounds from this frame, including the scroll offset.
+	treeTarget := func(t dragTarget, pos image.Point) (*fileNode, image.Rectangle) {
+		if t.entry.region != UITab || t.entry.page == nil || !pos.In(treeArea) {
+			return nil, image.Rectangle{}
+		}
+		p := t.entry.page.editor
+		if p == nil || p.busy || p.tree.menu.visible || p.tree.mode != "" || p.editMenu.visible {
+			return nil, image.Rectangle{}
+		}
+		rows := p.tree.rows()
+		for i, r := range treeRows {
+			if i >= 0 && i < len(rows) && pos.In(r) {
+				dir := rows[i].directory()
+				if !rows[i].Dir {
+					if parent := treeRows[slices.Index(rows, dir)]; !parent.Empty() {
+						r = parent
+					} else {
+						r = treeArea
+					}
+				}
+				return dir, r.Intersect(treeArea)
+			}
+		}
+		return p.tree.root, treeArea
 	}
 	for _, pt := range points {
 		if pt.phase == "leave" || pt.phase == "cancel" {
@@ -301,7 +342,7 @@ func (d *Desktop) finishDrag(g C, toast int) {
 		if s.target.entry == nil {
 			e.Phase = "enter"
 		}
-		s.target, s.last = t, e
+		s.target, s.last, s.position = t, e, pt.pos
 		s.accepted = t.send(e)
 		if pt.phase == "drop" {
 			if !s.accepted || d.dragTarget(t.entry.region) != t {
@@ -309,11 +350,15 @@ func (d *Desktop) finishDrag(g C, toast int) {
 				continue
 			}
 			s.target, s.accepted = dragTarget{}, false
+			pt.dir, _ = treeTarget(t, pt.pos)
 			d.identifyDrop(t, e, pt)
 		}
 	}
 	if s.accepted && s.target.server == nil {
 		rect := zones[s.target.entry.region]
+		if dir, area := treeTarget(s.target, s.position); dir != nil {
+			rect = area.Intersect(rect)
+		}
 		paint.FillShape(g.Ops, d.colors.Accent, clip.Stroke{Path: clip.Rect(rect.Inset(g.Dp(2))).Path(), Width: float32(g.Dp(2))}.Op())
 	}
 }
@@ -369,10 +414,6 @@ func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, pt dragPoint) {
 		fail(problem)
 		return
 	}
-	if e.Source == "system" && strings.HasPrefix(w.endpoint, sshPrefix) {
-		fail(d.tr("远程工作区请从工作区文件树拖入", "Drag from the remote workspace tree"))
-		return
-	}
 	if d.drag.pending != nil {
 		fail(d.tr("正在识别上一批文件", "Still identifying the previous drop"))
 		return
@@ -382,16 +423,27 @@ func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, pt dragPoint) {
 		fail(d.tr("请拖入 1 至 64 个文件或目录", "Drop 1 to 64 files or folders"))
 		return
 	}
-	if e.Source == "system" {
-		// Never disclose unrelated absolute paths to an editor provider.
-		paths = make([]string, len(pt.paths))
-		for i, name := range pt.paths {
-			rel, err := filepath.Rel(w.path, name)
-			if err != nil || filepath.Clean(name) != filepath.FromSlash(name) || !filepath.IsLocal(rel) || !treePath(filepath.ToSlash(rel)) {
-				fail(d.tr("只能识别当前工作区内的文件或目录", "Only files or folders inside this workspace are allowed"))
+	if pt.dir != nil && e.Source == "workspace" && pt.origin == t.entry.page && len(paths) == 1 {
+		p := pt.origin.editor
+		for _, src := range p.tree.rows() {
+			if src.rel() == paths[0] {
+				p.tree.paste(p, pt.dir, src)
+				d.invalidate()
 				return
 			}
-			paths[i] = filepath.ToSlash(rel)
+		}
+	}
+	if e.Source == "system" {
+		var upload bool
+		paths, upload, problem = d.systemDropPaths(w, paths, pt.dir != nil && t.entry.page.editor.tree.upload)
+		if problem != "" {
+			fail(problem)
+			return
+		}
+		if upload {
+			t.entry.page.editor.uploadFiles(pt.dir, pt.paths)
+			d.invalidate()
+			return
 		}
 	}
 	ctx := w.bind(w.ctx)
@@ -421,6 +473,38 @@ func (d *Desktop) identifyDrop(t dragTarget, e DragEvent, pt dragPoint) {
 		}
 		d.invalidate()
 	}()
+}
+
+// Only a drop on an upload-capable file tree can import local files. Never
+// pass a local absolute path to identify, including on an SSH workspace.
+func (d *Desktop) systemDropPaths(w *workspaceSession, files []string, canUpload bool) (paths []string, upload bool, problem string) {
+	remote := strings.HasPrefix(w.endpoint, sshPrefix)
+	if remote && !canUpload {
+		return nil, false, d.tr("远程工作区请从工作区文件树拖入", "Drag from the remote workspace tree")
+	}
+	invalid := d.tr("只能识别当前工作区内的文件或目录", "Only files or folders inside this workspace are allowed")
+	for _, name := range files {
+		if !filepath.IsAbs(name) || filepath.Clean(name) != filepath.FromSlash(name) {
+			return nil, false, invalid
+		}
+		rel, err := filepath.Rel(w.path, name)
+		if remote || err != nil || !filepath.IsLocal(rel) {
+			if !canUpload {
+				return nil, false, invalid
+			}
+			upload = true
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if !treePath(rel) {
+			return nil, false, invalid
+		}
+		paths = append(paths, rel)
+	}
+	if upload && len(paths) > 0 {
+		return nil, false, d.tr("请分开拖入工作区内和工作区外的文件", "Drop workspace and external files separately")
+	}
+	return paths, upload, ""
 }
 
 func validateDrop(paths []string, items []DragItem) error {

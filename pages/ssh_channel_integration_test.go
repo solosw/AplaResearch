@@ -79,6 +79,7 @@ func TestSSHInfoScopeAndReconnect(t *testing.T) {
 }
 
 func TestSSHChannelIntegration(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0") // Exercise the external browser bridge.
 	dir := os.Getenv("APLA_PORTS_DIR")
 	if dir == "" {
 		t.Skip("set APLA_PORTS_DIR to run with a packaged ports plugin")

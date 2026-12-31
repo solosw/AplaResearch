@@ -15,64 +15,6 @@ import (
 	"github.com/solosw/AplaResearch/sdk/rpc"
 )
 
-// The opt-in native smoke test creates one real AppKit window with a local
-// test peer. No installed user configuration or external model is used.
-func TestNativeWindowWorker(t *testing.T) {
-	bin := os.Getenv("ACP_TEST_WINDOW")
-	if !nativeWindow || bin == "" {
-		t.Skip("set ACP_TEST_WINDOW to a built macOS ACP binary")
-	}
-	data := t.TempDir()
-	workspace, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	agents, err := json.Marshal([]profile{{"Test", exe, []string{"-test.run=^TestChatPeer$", "--", filepath.Base(workspace)}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(filepath.Join(data, configFile), agents, 0600); err != nil {
-		t.Fatal(err)
-	}
-	launcher, err := rpc.Start(t.Context(), bin, data, filepath.Join(data, "plugin.log"), workspace, "window-owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer launcher.Close()
-	defer pluginworker.StopAll(t.Context(), data)
-	if err = launcher.Call(t.Context(), "chat.open", params{}, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	launcher.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	for {
-		items, err := pluginworker.List(data)
-		if err != nil || len(items) != 1 || items[0].Owner != "window-owner" || items[0].Kind != "window" || !items[0].ExitedAt.IsZero() {
-			t.Fatal(items, err)
-		}
-		if items[0].ChildPID > 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("window did not start the isolated test peer", items)
-		case <-time.After(80 * time.Millisecond):
-		}
-	}
-	if err = pluginworker.StopOwner(ctx, data, "window-owner"); err != nil {
-		t.Fatal(err)
-	}
-	items, err := pluginworker.List(data)
-	if err != nil || len(items) != 1 || items[0].State != "exited" || items[0].ExitedAt.IsZero() {
-		t.Fatal(items, err)
-	}
-}
-
 // Exercise the packaged entry with the same stripped RPC environment as the host.
 func TestPackage(t *testing.T) {
 	if os.Getenv("ACP_TEST_PACKAGE") == "" {
@@ -127,7 +69,9 @@ func TestPackage(t *testing.T) {
 	for _, region := range []string{"right", "bottom", "tab", "right"} {
 		method := "chat.open"
 		args := params{Region: region}
-		if region == "right" {
+		if region == "tab" {
+			args = params{} // Exercise the New window action in the packaged binary.
+		} else if region == "right" {
 			method = "sidebar.activate"
 			args = params{Kind: "button", ID: "chat", Folder: workspace}
 		}

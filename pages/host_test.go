@@ -22,6 +22,7 @@ import (
 
 // Switch cores before processing any of the outer plugin request’s callbacks.
 func TestHostPluginCalls(t *testing.T) {
+	t.Setenv("APLA_NATIVE_VUE", "0")
 	home := t.TempDir()
 	setTestHome(t, home)
 	client := desktopCore(t)

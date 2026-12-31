@@ -142,15 +142,61 @@ if err := registerNotes(desktop); err != nil {
 
 本机与 SSH 远端使用同一协议。所有文件方法都要求已打开工作目录。插件以所在内核提供的 `APLA_WORKSPACE` 为根，`path` 和 `to` 只传用 `/` 分隔的相对路径。搜索结果的行、列从 1 开始，列按 Unicode 码点计数。`truncated:true` 表示只返回部分结果。[文本和搜索限制](external-plugins.md#快捷键与使用范围)同样适用于远端。
 
+新版桌面通过目标内核的 `workspace.create` 在选定父目录创建单个新目录，成功后按正常流程打开工作区。该请求需要配套内核，无需启用文件编辑器，插件页面无权直接调用。
+
+编辑器在根目录的列表响应中返回 `upload: true` 才会启用上传入口。用户确认后，桌面调用 `<插件ID>.upload`，只发送目标目录 `destination`（工作区相对路径，根目录用空串）、文件名 `name`、从零开始的字节偏移 `offset`、Base64 编码的 `data`（每块原始数据最多 384 KiB）及末块标记 `final`。非末块返回 `token`，后续请求携带同一令牌。末块返回新文件相对路径 `path`。中止时可发送 `destination`、`name`、`token` 和 `abort: true`。提供方需核对工作区、连接、目标和偏移，禁止覆盖已有文件。文件树内拖动移动沿用编辑器的剪切粘贴接口。
+
+用户直接点击文件树时，桌面可以在读取请求中传入 `externalFallback: true`。提供方确认是无法编辑的内容或大小时可返回 `{"external":true}`。桌面仍需核对文件类型、路径、当前工作区及用户确认。权限或路径错误直接返回失败。
+
 文件树的 `entries` 只表示名称和类型。可选的 `decorations` 按当前目录直属子项名称索引。`tone` 可取 `added`、`modified`、`deleted`、`conflict` 或 `ignored`。可选 `badge` 为 `A`、`M`、`D`、`R`、`U` 或 `!`。目录状态由提供方汇总。缺少装饰时清除旧颜色，保留选择和折叠状态。
 
 根目录返回 `changes:true` 表示实现了 `<插件ID>.openChanges`，桌面才显示树顶入口和有标记且未忽略文件的右键入口。该提供方应接受根目录 `list` 的可选 `refresh:true` 以绕过缓存。桌面在保存后及文件树可见时约每 15 秒按需重读可见行的目录标记。所有调用绑定当前工作区、提供方和版本。旧提供方仍可只返回 `entries`。跨插件打开页面须走[固定标签公开注册](external-plugins.md#固定中间标签与公开注册)。
 
 表中的 `…` 代表实际版本值。写入已有文件时传完整正文和最近一次读取或保存返回的 `revision`。示例插件按原始字节（含 BOM）计算 SHA-256，提交前再次核对版本。遇到冲突先保留编辑内容，重新读取并合并，再用新版本保存。
 
+### 注册纯 Go 控件页
+
+复杂交互可以由外部插件的 Go 进程维护状态，返回 [gopage 控件树](../sdk/gopage/page.go)，由桌面用 Gio 绘制。该页面不运行 Vue 或 JavaScript，不开 HTTP 端口。参见[终端注册](../plugins/terminal/main.go)和[事件与画面处理](../plugins/terminal/panel.go)。
+
+先升级桌面（默认使用[原生模式](#原生-vue-渲染)），再在工作区所在主机更新插件。每次打开都查询 `apla.layout.get`。响应包含 `"goPage":true` 时，可用下面的参数调用 `apla.layout.registerPage`。使用字符网格的页面还需检查 `"cellGrid":true`。终端 1.7.0 仅在这两个字段都为真时注册原生页面。使用浏览器兼容模式、桌面缺少任一能力或旧桌面未实现查询方法时，终端沿用 xterm 网页入口。
+
+~~~json
+{
+  "id": "preview", "title": "示例", "region": "tab", "open": true,
+  "kind": "go", "background": true,
+  "methods": ["demo.panel", "demo.panel.poll", "demo.ping", "demo.close"],
+  "goPage": {"method": "demo.panel", "poll": "demo.panel.poll", "ping": "demo.ping", "close": "demo.close"}
+}
+~~~
+
+- 只支持允许后台运行的中间标签。四个方法须互不相同、属于注册插件，并列入 `methods`。轮询方法以 `.poll` 结尾。分组标签可另加 `<插件ID>.badge`。禁止附加 `source`、`entry`、`data`、`sshMethod` 或其他方法。`goPage.css` 上限 128 KiB，沿用原生页面的样式子集。
+- 桌面向 `method` 发送 `{"type":"open"}`。插件返回带独立 `session` 和 `root` 的完整画面。输入框和按钮使用稳定、不重复的正整数 ID。按钮点击和输入框回车分别发送 `click`、`keydown`，`fields` 按输入框 ID 携带当前值。成功后可用 `clear` 返回应重置的输入框 ID 列表。
+- 每个会话允许一次轮询与用户操作并行。`after` 表示已处理的输出位置。轮询超时后可用同一位置重试，用户动作不会自动重放。更新控件树时递增 `revision`，防止迟到的旧画面覆盖新状态。单次响应最多 768 KiB，最多 4096 个控件。文本按字面显示，不能附带脚本事件。
+- 保活和关闭方法都接收 `{"session":"…"}`。隐藏的后台页面继续轮询，销毁页面时清理活动会话。插件完成清理后可返回带最终画面的 `done:true`，桌面停止轮询和保活。点击带 `data-restart` 的按钮会发起新的 `open`，不会沿用旧输入。
+
+#### 字符网格
+
+[网格控件](../internal/nativevue/grid.go)适用于按字符定位、需要逐键输入的页面。插件发送 `tag:"grid"`、稳定且唯一的正整数 `id` 和 `grid`，不附加 `text` 或子节点。需要初次聚焦时可在 `attr` 设置 `autofocus`。
+
+~~~json
+{"id":6,"tag":"grid","attr":{"aria-label":"预览"},"grid":{"cols":8,"rows":2,"lines":[[{"t":"Go ","w":1},{"t":"界","w":2,"b":true}]],"cursor":{"x":5,"y":0,"shape":"bar"}}}
+~~~
+
+- `cols` 为 2 至 320，`rows` 为 1 至 140。`lines` 按行排列，每行由若干文字片段组成，总宽不得超过列数。`t` 是文本。`w:1` 的每个 Unicode 码点占一格，`w:2` 用于单个双格字素，省略 `w` 或传 0 表示一个单格字素。`fg`、`bg` 指定前景和背景，`b`、`i`、`u`、`s` 分别开启粗体、斜体、下划线和删除线。
+- 左上角坐标为 `(0,0)`。省略 `cursor` 隐藏光标。光标的 `shape` 可用 `block`、`bar` 或 `underline`。桌面根据字体和可用区域计算行列，插件收到尺寸变化后更新画面。
+- 网格请求带 `session` 和 `id`，无需读取输入框的 `fields`。插件在自己的会话中处理事件和维护滚动历史。桌面负责聚焦、输入法预编辑、选择和复制。
+
+| 请求 `type` | 载荷与处理方式 |
+| --- | --- |
+| `resize` | `x` 为可用列数，`y` 为行数。首次布局和尺寸变化时发送。 |
+| `text`、`paste` | `value` 是已提交的文本或用户主动粘贴的内容。单次粘贴只接受不超过 8 KiB 的 UTF-8 文本。 |
+| `key` | `key` 是 Gio 按键名称，`mods` 是修饰键字符串。处理方向键、回车、Tab、功能键和组合键，普通文字走 `text`。 |
+| `scroll` | `y` 为滚动行数，向下为正，向上为负。 |
+| `mouse` | 启用 `grid.mouse` 后，`x`、`y` 表示列和行，`key` 是 `press`、`move` 或 `release`，`value` 是 `left`、`middle`、`right`、`wheelUp` 或 `wheelDown`。滚轮以 `press` 上报。按住 Shift 可使用本地选择和滚动。 |
+
 ### 加载编译后的 HTML 页面
 
-Vue、其他前端框架和纯 HTML 可以共用 `kind: "html"`。桌面只在网页首次显示时启动该页的本地服务和 WebView。安装、启用、注册未显示的页面，以及只使用 Go 原生控件、设置表单和编辑器都不会启动网页。编辑器中的 Markdown 预览会在打开时使用 WebView，返回源码后释放。预览只接受当前草稿生成的链接编号。工作区相对路径交给同一编辑器的文件提供方，网页通过 `workdocument.OpenURL` 在本机逐次确认。HTML 和 Vue 页面可声明并调用 [`workspace.openURL`](external-plugins.md#申请工作区文档和-ssh-通道)。该方法仅由桌面处理，关闭页面、替换插件或工作区绑定失效后旧授权不可复用。
+Vue、其他前端框架和纯 HTML 可以共用 `kind: "html"`。首次显示时桌面为该页启动本机回环服务。用户点击「在浏览器中打开」后使用系统浏览器，保留对应的工作台标签即可保持页面连接。编辑器 Markdown 预览由 Go 解析并通过 Gio 绘制，无需启动页面服务。图片只显示替代文字。工作区相对路径交给同一编辑器的文件提供方，网页通过 `workdocument.OpenURL` 在本机逐次确认。HTML 和 Vue 页面可声明并调用 [`workspace.openURL`](external-plugins.md#申请工作区文档和-ssh-通道)。该方法仅由桌面处理，关闭页面、替换插件或工作区绑定失效后旧授权不可复用。
 
 系统打开文档的接口无法选中编辑器标签、定位行列或展开目录。页面可通过 [`workspace.openEditor`](external-plugins.md#申请工作区文档和-ssh-通道) 在活动工作区内定位。桌面按绑定和版本异步调用唯一编辑器的 `identify`，回到窗口线程复核页面、工作区和编辑器，再复用原标签及草稿。独立窗口可通过本机页面的 `workspace.editorBridge` 获取限于定位的地址。两个方法只供声明过的页面调用，不属于内核 RPC。原有 `workspace.openDocument` 仍保留系统确认。
 
@@ -191,12 +237,55 @@ JSON-RPC 插件在处理侧栏点击等请求时发送以下一行，然后等�
 
 - `open:true` 会立即选中当前工作区的目标页面。省略时只注册。同一区域也可以开多个页面，每个页面使用不同的 `id`。例如用 `counter-right-2` 再发一次上例，会出现第二个独立计数器。重用相同区域和 ID 时，保持入口、源码、类型、方法列表、`background` 和 `sshMethod` 不变即可复用已挂载的页面。
 - Vue 模块的 `entry` 是以 `.js` 结尾的文件名。桌面执行的是 `source` 里的模块内容。需要调用插件时，在 `methods` 数组列出允许的方法名，在页面中用 `await apla.call('chat.info', {})` 这样的形式调用本插件。此例的计数器只使用 Vue 本地状态。
-- 长时间运行的进程可以用 `const release = await apla.keepAlive?.('terminal.ping', {session}, 'terminal.close')` 注册保活。两个方法都要列入 `methods`，每页最多 8 项，整个请求不超过 8 KiB。桌面每 30 秒在页面原属工作区调用一次心跳，即使 WebView 暂停了计时器。心跳应只检查并续期已有会话，不读取输出或重建进程。返回布尔值 `false` 会结束保活，临时错误会在下次重试。
+- 长时间运行的进程可以用 `const release = await apla.keepAlive?.('terminal.ping', {session}, 'terminal.close')` 注册保活。两个方法都要列入 `methods`，每页最多 8 项，整个请求不超过 8 KiB。桌面每 30 秒在页面原属工作区调用一次心跳，即使页面已隐藏。心跳应只检查并续期已有会话，不读取输出或重建进程。返回布尔值 `false` 会结束保活，临时错误会在下次重试。
 - JSON-RPC 插件通过清单 `"groupMethod":"<插件ID>.open"` 声明分组标签，不能同时声明 `editor:true`。首次打开或点「＋」时，桌面用 `{}` 调用该方法。插件用不同 ID 注册 `region:"tab"` 页面，桌面按插件和工作区分组，恢复上次选中的子标签。
 - 子标签在 `methods` 中声明 `<插件ID>.badge` 后，可通过 `apla.call` 上报 `increment`（0 到 100）、`state`（`running`、`done` 或 `failed`）或 `reset:true`。例如[终端](../plugins/terminal/page.js)自己统计输出换行并判断退出状态。
 - HTML 或 Vue 页面注册时声明 `background:true` 且有活动保活时，关闭中间、右侧或底部标签会转入工作区的「后台任务」，继续保留原视图和保活。用户选择「结束」或页面被销毁时，宿主会尝试调用关闭方法，并传入相同的参数。插件自行结束进程后可执行 `await release?.()` 注销保活，此时宿主不再发送关闭请求。进程仍需实现失联后的超时清理。
-- macOS 使用 WKWebView，Windows 使用 WebView2。嵌入视图禁用浏览器默认右键菜单，页面仍可通过 `contextmenu` 事件实现自己的菜单。每个页面都有独立视图，切换同一工作区的标签或折叠底部面板不会清空计数。Windows 缺少运行时或初始化失败时可用浏览器打开。切换工作区会保留各自的页面实例。关闭普通标签或工作区、停用插件或注销页面会断开相应页面服务，需要持久化的内容请提前保存。后台页面的 SSH 重连条件见[插件生命周期](external-plugins.md#插件生命周期)。
+- 每个页面独立运行。切换同一工作区的标签或折叠底部面板不会清空计数。切换工作区会保留各自的页面实例。关闭普通标签或工作区、停用插件或注销页面会断开相应页面服务，需要持久化的内容请提前保存。后台页面的 SSH 重连条件见[插件生命周期](external-plugins.md#插件生命周期)。
 - 只改已有页面的标题时，调用 `apla.layout.updatePage`，传 `{"id":"counter-right","title":"第二轮计数"}`。该接口仅操作本插件在当前工作区的页面，返回 `{"ok":true}`。页面不存在时不会新建，已打开的页面保留当前选中状态和内容。
+
+### 原生 Vue 渲染
+
+桌面默认使用原生渲染。需要浏览器兼容模式时，退出桌面，在应用所在目录按下列命令启动。此设置对该进程中的全部工作区生效，包括 SSH 工作区。选择「在浏览器中打开」后，请保留页面所属的工作台标签。退出并按通常方式启动即可恢复原生渲染。
+
+macOS 在终端运行
+
+~~~sh
+APLA_NATIVE_VUE=0 ./AplaResearch.app/Contents/MacOS/AplaResearch
+~~~
+
+Windows 在解压目录用 PowerShell 运行
+
+~~~powershell
+$env:APLA_NATIVE_VUE = '0'
+.\AplaResearch.exe
+Remove-Item Env:APLA_NATIVE_VUE
+~~~
+
+**只启用可信插件。** 源码型 Vue 页面通过 Goja 在桌面进程中执行脚本，每个挂载实例有独立的 JavaScript 环境。纯 Go 控件页无需脚本环境。页面仍需声明允许调用的方法，SSH 通道仍需用户授权。独立环境不提供进程级安全隔离。启动失败可以重试，切换渲染模式需重启桌面。
+
+| 页面 | 原生模式可用范围 |
+| --- | --- |
+| 端口映射 | 打开表单、选择方向与 SSH 连接、输入端口并提交，沿用桌面授权与保活。 |
+| 文件 | 文件树、代码编辑器、Markdown 预览、变更列表、差异和只读快照。 |
+| AI 对话 1.27.3 | 支持工作台聊天、在指定位置新建对话、切换 Agent、设置和模型网关。首次配置网关时默认启用，保存后 SolCode 启动时自动接入。原生面板恢复了历史操作菜单、模型选择和授权弹窗，子代理与工具组可分别折叠。「新窗口」会在工作台中间创建独立标签。图片选择与粘贴、右键编辑菜单及精确滚动定位等操作请使用浏览器兼容模式。 |
+| 终端 1.7.0 | 插件用 CVT 处理 PTY 输出，桌面用[字符网格](#字符网格)显示。支持直接按键、输入法、粘贴、选择、滚动和全屏交互。随窗口调整，最多 320 列、140 行，保留 2000 行滚动历史。 |
+| 浏览器 | 地址导航、点击画面、输入与翻页。插件仍使用工作区主机上的独立 Chrome 访问网页。 |
+| GitForge 1.3.0 | 切换仓库、筛选历史、查看差异、按文件暂存、提交、分支管理和远程操作。高级界面使用系统浏览器，可逐行暂存、查看逐行归属及执行合并等操作。 |
+
+#### 编写源码型页面
+
+沿用上一节的计数器示例和 `apla.layout.registerPage`，无需新增清单项。入口使用自包含的 `export default` 组件。宿主加载 SDK 自带的 Vue 3，使用 `Vue.createRenderer` 生成原生控件树，由 Gio 绘制。源码页不监听本地 HTTP 端口，也不提供子窗口使用的编辑器 URL。主题、拖放、方法白名单、保活和关闭清理由 SDK 管理。
+
+- 可用 `apla.native === true` 选择原生模板。在浏览器兼容模式中该字段可能不存在。在组件方法或模块顶层读取它。模板里需要该标志时，建议通过组件状态传入。
+- 支持响应式数据、计算属性、组件、条件、循环、常见表单的 `v-model`、点击与提交。连续输出可以用 `data-scroll-to-end`，内容未满时从顶部排列，溢出后跟随末尾。用户向上滚动回看时暂停跟随。
+- 样式支持主题变量、常用属性与结构选择器、悬停和焦点状态、输入框的 `::placeholder` 颜色和透明度、字体及行高、圆角、单边边框和简单阴影。可用 `calc()`、`min()`、`max()`、`clamp()` 计算长度，并用 `color-mix(in srgb, …)` 混合颜色。
+- 布局支持横向和纵向 Flex、固定宽度与 `fr` 混合网格、常用间距和尺寸约束、宽高媒体查询。将绝对定位的弹出菜单放到对应容器内，设置 `bottom: 100%` 可以让菜单在容器上方展开。复杂浮动排版、任意层叠顺序和动画没有完整的浏览器语义。
+- 原生模式需要在组件内实现折叠状态。可用按钮切换详情的显示，未展开时不挂载正文，参见 [AI 对话的折叠组件](../plugins/acp/transcript.js)。
+- 纯文本段落可混排粗体、斜体、行内代码及不同颜色的文字，选择范围限于单个文本片段。简单列表支持项目符号和序号。表格每行最多按 64 列等宽布局，暂不支持合并单元格。高亮代码块超过行内排版预算时保留缩进，以纯文本显示。
+- 按钮可用空内容的 `::before` 和单路径 SVG 数据地址作为单色 `mask` 图标。内联 SVG 可在 `svg` 下直接放置 `path`、`circle`、`ellipse` 或 `rect`，支持 `viewBox`、`currentColor` 和平滑三次曲线。每个图标最多 32 个直接子节点，路径命令预算共 256 次。外部引用、滤镜及复杂变换不受支持。给图标按钮设置简短的 `title` 和 `aria-label`，图形无法绘制时可显示文字。
+- 页面应避免导入其他模块、直接操作浏览器 DOM、Canvas、文件选择器及浏览器网络接口。图片支持 PNG、JPEG 数据地址。原生输入框支持系统剪贴板快捷键，页面脚本只能在点击处理中请求一次纯文本复制，不能读取剪贴板。
+- 输入事件和定时器在各自的工作线程执行，Gio 读取最新快照。单次脚本执行预算为 4 秒，快照最多 30000 个节点、深度 120、序列化后 12 MiB。长日志和大列表应分页。引擎实现见 [internal/nativevue](../internal/nativevue/)，真实组件交互测试见[工作台插件](../pages/vue_native_plugins_test.go)和 [ACP](../pages/vue_native_acp_test.go)。
 
 ### 为左中右三栏注册拖拽事件
 
@@ -222,7 +311,7 @@ export default {
 - `phase` 包括 `enter`、`over`、`leave`、`drop` 和 `cancel`。跨栏时先离开旧页面，再进入新页面。移动事件可能合并。在离开、取消或放下时清理高亮。坐标 `x`、`y` 相对于页面左上角。
 - 从文件树或编辑器文件标签拖出时，`source` 为 `workspace`。原生区域接收系统文件时为 `system`。宿主等到放下才调用编辑器所属插件的 `<插件ID>.identify`，成功后通过 `items` 投递元数据。系统拖入优先使用目标编辑器，缺少明确目标时要求工作区只有一个可用提供方。插件按需使用相对路径。识别失败或等待期间目标已切换时取消投递。浏览器单独打开的页面收不到宿主的工作区拖拽。
 - `files.identify` 按输入顺序识别 1 至 64 个工作区相对路径或内核本机的工作区内绝对路径。遇到越界路径、符号链接或特殊文件会拒绝整批。识别只查元数据，MIME 根据扩展名推断。目录返回 `kind: "directory"` 和 `mime: "inode/directory"`。SSH 工作区请从远端文件树拖出，宿主不会把本机系统路径发到远端。
-- WebView 的原生 DOM 拖放使用 `source: "browser"`。可检查 `types`、`dataTransfer`，放下时读取 `files` 中的浏览器 File 对象，不依赖本机绝对路径。同步返回 `true` 表示接收浏览器事件。宿主投递为异步通知，Vue 处理函数自行过滤不需要的内容。
+- 系统浏览器的 DOM 拖放使用 `source: "browser"`。可检查 `types`、`dataTransfer`，放下时读取 `files` 中的浏览器 File 对象，不依赖本机绝对路径。同步返回 `true` 表示接收浏览器事件。宿主投递为异步通知，Vue 处理函数自行过滤不需要的内容。
 - Go 内置插件在 `pages.UILeft`、`pages.UITab` 或 `pages.UIRight` 注册 `UIItem.OnDrag func(pages.DragEvent) bool`。在进入和移动时返回 `true` 允许放下，在 `drop` 处理 `Items`。回调在窗口线程运行，请将耗时操作移到后台。
 
 ### 提供插件设置页
@@ -255,7 +344,7 @@ export default {
 
 页面正文、按钮和输入框默认继承工作台的字体、字号和字形。用 `rem` 表示相对于界面字号的大小，默认 `1rem` 是 14px。需要自定义排版时，可读取 `--vscode-font-family`、`--vscode-font-size`、`--vscode-font-weight`、`--apla-font-style`。代码块和终端使用 `--vscode-editor-font-family`、`--vscode-editor-font-size`、`--vscode-editor-font-weight`，保证列宽一致。仅切换字体也会触发 `apla-theme-change`。终端等自行测量文字的组件应重新计算尺寸，不需要重建会话。
 
-调用 `apla.theme()` 可以取得当前 `{kind, colors, font}` 快照。`font` 包含 `family`、`size`、`style`，空字体名表示系统默认，字号范围为 12–22，字形为空字符串、`bold`、`italic` 或 `bold-italic`。`kind` 取值为 `vs`、`vs-dark`、`hc-black` 或 `hc-light`。`colors` 中的键省略 `--vscode-` 前缀，例如 `editor-background`。ACP 的独立 macOS 窗口在启动时使用这份快照，工作台内嵌页面则实时跟随编辑器。
+调用 `apla.theme()` 可以取得当前 `{kind, colors, font}` 快照。`font` 包含 `family`、`size`、`style`，空字体名表示系统默认，字号范围为 12–22，字形为空字符串、`bold`、`italic` 或 `bold-italic`。`kind` 取值为 `vs`、`vs-dark`、`hc-black` 或 `hc-light`。`colors` 中的键省略 `--vscode-` 前缀，例如 `editor-background`。工作台内的原生页面实时跟随编辑器。
 
 ### 工作目录操作与子项
 

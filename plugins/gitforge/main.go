@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -23,7 +24,22 @@ func main() {
 	}
 }
 
+//go:embed page.js
+var pageJS string
+
 var pageMethods = []string{"gitforge.repositories", "gitforge.call", "gitforge.result", "gitforge.cancel"}
+var nativeMethods = append(pageMethods, "gitforge.advanced")
+
+func registerPage(host *sdk.Host, page map[string]any) (any, error) {
+	var ack struct{ OK bool }
+	if err := host.Call("apla.layout.registerPage", page, &ack); err != nil {
+		return nil, err
+	}
+	if !ack.OK {
+		return nil, failure("工作台未打开 Git 页面")
+	}
+	return map[string]string{"title": "Git", "text": "已打开 GitForge"}, nil
+}
 
 func failure(message string) error { return &sdk.Error{Code: -32000, Message: message} }
 
@@ -34,15 +50,20 @@ func methods(jobs *jobs, workspace string) sdk.Methods {
 			if json.Unmarshal(raw, &p) != nil || p.Kind != "button" || p.ID != "gitforge" || !filepath.IsAbs(workspace) || p.Folder != workspace {
 				return nil, failure("请先打开工作区文件夹")
 			}
-			page := map[string]any{"id": "gitforge", "title": "Git", "region": "tab", "kind": "html", "open": true, "entry": "static/index.html", "methods": pageMethods}
-			var ack struct{ OK bool }
-			if err := host.Call("apla.layout.registerPage", page, &ack); err != nil {
-				return nil, err
+			return registerPage(host, map[string]any{
+				"id": "gitforge", "title": "Git", "region": "tab", "kind": "vue", "open": true,
+				"entry": "page.js", "source": pageJS, "methods": nativeMethods,
+			})
+		},
+		"gitforge.advanced": func(host *sdk.Host, raw json.RawMessage) (any, error) {
+			var params map[string]json.RawMessage
+			if !filepath.IsAbs(workspace) || json.Unmarshal(raw, &params) != nil || params == nil || len(params) != 0 {
+				return nil, failure("高级界面仅可打开当前工作区")
 			}
-			if !ack.OK {
-				return nil, failure("工作台未打开 Git 页面")
-			}
-			return map[string]string{"title": "Git", "text": "已打开 GitForge"}, nil
+			return registerPage(host, map[string]any{
+				"id": "gitforge-advanced", "title": "Git 高级界面", "titleEn": "Git Advanced", "region": "tab", "kind": "html", "open": true,
+				"entry": "static/index.html", "methods": pageMethods,
+			})
 		},
 		"gitforge.repositories": func(_ *sdk.Host, raw json.RawMessage) (any, error) {
 			var params map[string]json.RawMessage

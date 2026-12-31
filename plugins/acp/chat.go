@@ -23,12 +23,11 @@ type profile struct {
 }
 
 type params struct {
-	EditorBridge                                     string          `json:"editorBridge,omitempty"`
-	Theme                                            json.RawMessage `json:"theme,omitempty"`
 	Kind, ID, Folder, Window, Text, Region, Instance string
 	Action, Value, Draft, Token                      string
 	AutoApprove                                      bool
 	Agent                                            profile
+	Agents                                           []profile
 	Skills                                           []string
 	References                                       []string
 	Images                                           []imageAttachment
@@ -36,7 +35,7 @@ type params struct {
 	NativePrompt                                     bool `json:"-"`
 	After                                            int
 	Thread                                           string
-	Revision, Offset                                 int
+	Revision, Offset, QueueID                        int
 	Archived                                         bool
 	Before                                           int64
 	Refresh                                          bool
@@ -44,17 +43,18 @@ type params struct {
 
 const configFile = "agents.json"
 
-var defaultAgent = profile{"OpenCode", "opencode", []string{"acp"}}
+var defaultAgent = profile{"SolCode", "solcode", []string{"--acp"}}
 
 func (p profile) matches(other profile) bool {
 	return p.Name == other.Name && p.Command == other.Command && slices.Equal(p.Args, other.Args)
 }
 
 func (p profile) executable() (string, error) {
-	if p.matches(defaultAgent) {
-		return openCodePath()
+	path, err := agentPath(p.Command)
+	if err != nil && p.matches(defaultAgent) {
+		return solCodePath()
 	}
-	return agentPath(p.Command)
+	return path, err
 }
 
 func profiles() ([]profile, error) {
@@ -78,7 +78,19 @@ func profiles() ([]profile, error) {
 				updated = append(updated, list[i])
 			}
 		}
-		return append(updated, list[4:]...), nil
+		list = append(updated, list[4:]...)
+	}
+	// Preserve names used by history. Only migrate the exact built-in profile,
+	// and reuse an existing SolCode profile without changing its command.
+	if list[0].matches(profile{"OpenCode", "opencode", []string{"acp"}}) {
+		list[0] = defaultAgent
+		for i := 1; i < len(list); i++ {
+			if list[i].Name == defaultAgent.Name {
+				list[0] = list[i]
+				list = slices.Delete(list, i, i+1)
+				break
+			}
+		}
 	}
 	return list, nil
 }
@@ -97,6 +109,52 @@ func saveProfile(p profile) error {
 	if p.Name == "" || len(p.Name) > 120 || p.Command == "" || (!filepath.IsAbs(p.Command) && (strings.ContainsAny(p.Command, "/\\:") || p.Command == "." || p.Command == "..")) {
 		return errors.New("请填写 Agent 名称和程序绝对路径或命令名")
 	}
+	return updateProfiles(func(list []profile) ([]profile, error) {
+		for i := range list {
+			if list[i].Name == p.Name {
+				list[i] = p
+				return list, nil
+			}
+		}
+		return append(list, p), nil
+	})
+}
+
+func deleteProfiles(targets []profile) error {
+	if len(targets) == 0 {
+		return errors.New("请选择要删除的 Agent 配置")
+	}
+	return updateProfiles(func(list []profile) ([]profile, error) {
+		// Only remove the exact profiles shown in the confirmation dialog.
+		pending := make(map[string]profile, len(targets))
+		for _, target := range targets {
+			if target.Name == defaultAgent.Name {
+				return nil, errors.New("默认 Agent 不可删除")
+			}
+			if _, exists := pending[target.Name]; exists || target.Name == "" {
+				return nil, errors.New("删除列表无效")
+			}
+			pending[target.Name] = target
+		}
+		kept := list[:0]
+		for _, p := range list {
+			if target, ok := pending[p.Name]; ok && p.matches(target) {
+				delete(pending, p.Name)
+			} else {
+				kept = append(kept, p)
+			}
+		}
+		if len(pending) != 0 {
+			return nil, errors.New("Agent 配置已变更，请重新打开设置后再试")
+		}
+		if len(kept) == 0 {
+			kept = []profile{defaultAgent}
+		}
+		return kept, nil
+	})
+}
+
+func updateProfiles(update func([]profile) ([]profile, error)) error {
 	// The open file holds an OS lock across the entire read-modify-write.
 	lock, err := os.OpenFile("agents.lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -110,14 +168,9 @@ func saveProfile(p profile) error {
 	if err != nil {
 		return err
 	}
-	i := 0
-	for i < len(list) && list[i].Name != p.Name {
-		i++
-	}
-	if i == len(list) {
-		list = append(list, p)
-	} else {
-		list[i] = p
+	list, err = update(list)
+	if err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
@@ -226,6 +279,9 @@ type session struct {
 	busy, dead   bool
 	ended        time.Time
 	stopping     bool
+	queue        []params
+	queueFrom    int // first revision in the current uninterrupted chain of prompts
+	lastQueueID  int
 	changed      chan struct{}
 }
 
@@ -233,6 +289,9 @@ func (c *chat) close() {
 	c.mu.Lock()
 	s := c.running
 	c.running = nil
+	if s != nil {
+		s.queue = nil
+	}
 	c.mu.Unlock()
 	if s != nil {
 		s.cancel()
@@ -324,6 +383,9 @@ func (s *session) add(e event) {
 		}
 	}
 	if e.Kind == "done" || e.Kind == "error" || s.log == nil && (e.Kind == "ready" || e.configured) {
+		if e.Kind == "error" || s.stopping || e.Kind == "done" && e.Text != "end_turn" {
+			s.queue, s.queueFrom = nil, 0
+		}
 		s.endNegotiation()
 		s.busy, s.stopping = false, false
 	}
@@ -357,6 +419,11 @@ func (c *chat) submit(p params) (any, error) {
 func (c *chat) start(p params, connect bool) (any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	p.QueueID = 0
+	return c.startLocked(p, connect)
+}
+
+func (c *chat) startLocked(p params, connect bool) (any, error) {
 	s := c.running
 	if connect && (s != nil || p.After != 0 || p.Thread == "" && p.Revision != 0) {
 		return nil, errors.New("请重新打开对话后连接 Agent")
@@ -409,6 +476,9 @@ func (c *chat) start(p params, connect bool) (any, error) {
 		p.imagesChecked = true // beginTurn verified the exact payload stored in history.
 		s.thread, s.revision, s.log = log.id, log.revision, log
 		s.sent = true
+		if p.QueueID == 0 {
+			s.queueFrom = s.revision
+		}
 		log.usage, s.pendingUsage = s.pendingUsage, contextUsage{}
 		s.changes, err = beginChanges(c.workspace, log.id, log.revision)
 		if err != nil {
@@ -432,10 +502,62 @@ func (c *chat) start(p params, connect bool) (any, error) {
 	}
 	select {
 	case s.actions <- agentAction{Kind: "prompt", Text: p.Text, Prompt: &p}:
+		if p.QueueID != 0 {
+			// The page already has the text and references. Only return the
+			// committed turn identity and image handles, never the payload.
+			s.add(event{Kind: "queued", QueueID: p.QueueID, Revision: s.revision, sentAttachments: sentAttachments{Images: s.log.images}})
+			return true, nil
+		}
 		return map[string]any{"thread": s.thread, "revision": s.revision, "after": p.After, "title": s.log.title, "images": s.log.images}, nil
 	default:
 		s.add(event{Kind: "error", Text: "请求繁忙，请稍后重试"})
 		return nil, errors.New("请求繁忙，请稍后重试")
+	}
+}
+
+// Queue writes and end_turn run under the same lock. If the last prompt
+// finishes while the RPC is in transit, start immediately on that session.
+// An explicit send, cancellation, failure or reconnect ends the old chain.
+func (c *chat) changeQueue(p params) (any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.running
+	if s == nil || s.dead || s.stopping || s.queueFrom == 0 || p.Thread != s.thread || p.Revision < s.queueFrom || p.Revision > s.revision || p.QueueID <= 0 {
+		return nil, errors.New("对话已更新或队列已暂停，请确认待发送消息")
+	}
+	if p.Action == "remove" {
+		for i, q := range s.queue {
+			if q.QueueID == p.QueueID {
+				s.queue = slices.Delete(s.queue, i, i+1)
+				return true, nil
+			}
+		}
+		return nil, errors.New("消息已开始发送或已移除")
+	}
+	if p.Action != "add" || p.Agent.Name != s.profile.Name || p.QueueID <= s.lastQueueID {
+		return nil, errors.New("请勿重复加入队列")
+	}
+	if len(s.queue) >= 16 || strings.TrimSpace(p.Text) == "" || len(p.Text) > 96<<10 {
+		return nil, errors.New("队列最多 16 条，每条消息正文须在 96 KiB 以内")
+	}
+	s.lastQueueID = p.QueueID
+	s.queue = append(s.queue, params{QueueID: p.QueueID, Text: p.Text, Skills: p.Skills, References: p.References, Images: p.Images, AutoApprove: p.AutoApprove})
+	c.advanceQueue(s)
+	return true, nil
+}
+
+// Only the session worker advances the queue. Polls can be suspended or
+// repeated without sending prompts. No additional worker or timer is needed.
+func (c *chat) advanceQueue(s *session) {
+	if s.busy || s.dead || len(s.queue) == 0 || c.worker != nil && c.worker.Context().Err() != nil {
+		return
+	}
+	p := s.queue[0]
+	s.queue = slices.Delete(s.queue, 0, 1)
+	p.Thread, p.Revision, p.Agent, p.After = s.thread, s.revision, s.profile, s.base+len(s.events)
+	if _, err := c.startLocked(p, false); err != nil {
+		s.queue, s.queueFrom = nil, 0
+		s.add(event{Kind: "config_error", Text: "队列已暂停。" + err.Error()})
 	}
 }
 
@@ -484,6 +606,7 @@ func (c *chat) configure(p params) (any, error) {
 	select {
 	case s.actions <- agentAction{Kind: "configure", ID: p.ID, Text: p.Value}:
 		s.busy = true
+		s.queueFrom = 0
 		return true, nil
 	default:
 		s.endNegotiation()
@@ -514,6 +637,9 @@ func (c *chat) run(ctx context.Context, s *session, cmd *exec.Cmd, resume *agent
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		s.add(e)
+		if e.Kind == "done" && c.running == s && ctx.Err() == nil {
+			c.advanceQueue(s)
+		}
 		if s.sent && s.pendingUsage.size > 0 && s.usageTimer == nil {
 			s.usageTimer = time.AfterFunc(time.Second, func() {
 				c.mu.Lock()
@@ -539,10 +665,16 @@ func (c *chat) run(ctx context.Context, s *session, cmd *exec.Cmd, resume *agent
 	}
 	var err error
 	if s.profile.matches(defaultAgent) {
-		err = ensureOpenCode(ctx, func(text string) { emit(event{Kind: "install", Text: text}) })
+		err = ensureSolCode(ctx, cmd.Path, func(text string) { emit(event{Kind: "install", Text: text}) })
 		if err == nil {
-			emit(event{Kind: "install", Text: "正在连接 OpenCode…"})
-			cmd.Env = append(cmd.Env, "OPENCODE_DISABLE_AUTOUPDATE=1")
+			emit(event{Kind: "install", Text: "正在连接 SolCode…"})
+		}
+	}
+	if err == nil && solCodeACP(s.profile) {
+		var gateway *runningGateway
+		gateway, err = startGateway(cmd)
+		if gateway != nil {
+			defer gateway.Close()
 		}
 	}
 	if err == nil {
@@ -577,8 +709,13 @@ func (c *chat) poll(ctx context.Context, after int) (any, error) {
 	for _, e := range s.events[:n] {
 		s.bytes -= eventSize(e)
 	}
-	clear(s.events[:n])
-	s.events = s.events[n:]
+	if n == len(s.events) {
+		// A zero-length tail still pins the whole backlog after acknowledgement.
+		s.events = nil
+	} else {
+		clear(s.events[:n])
+		s.events = s.events[n:]
+	}
 	s.base = after
 	s.delivered = max(s.delivered, after)
 	if len(s.events) == 0 && s.busy {
@@ -609,6 +746,10 @@ func (c *chat) poll(ctx context.Context, after int) (any, error) {
 
 func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 	switch method {
+	case "chat.gatewayModels":
+		return gatewayModels(ctx, c.workspace, p)
+	case "chat.gateway", "chat.saveGateway":
+		return gatewaySettings(c.workspace, p, method == "chat.saveGateway")
 	case "chat.extensions", "chat.saveExtensions":
 		return extensions(c.workspace, p, method == "chat.saveExtensions")
 	case "chat.references":
@@ -620,8 +761,15 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 			return conversationChanges(c.workspace, p)
 		}
 		return readChanges(c.workspace, p)
-	case "chat.info", "chat.save":
-		if method == "chat.save" {
+	case "chat.info", "chat.save", "chat.deleteAgents":
+		if method == "chat.deleteAgents" {
+			if p.Folder != c.workspace || c.workspace == "" {
+				return nil, errors.New("工作区不匹配")
+			}
+			if err := deleteProfiles(p.Agents); err != nil {
+				return nil, err
+			}
+		} else if method == "chat.save" {
 			if err := saveProfile(p.Agent); err != nil {
 				return nil, err
 			}
@@ -635,23 +783,27 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 			profile
 			Problem string `json:"problem,omitempty"`
 			Managed bool   `json:"managed,omitempty"`
+			Builtin bool   `json:"builtin,omitempty"`
 		}
 		agents := make([]checkedProfile, len(list))
 		var preferred string
 		for i, a := range list {
 			agents[i].profile = a
 			agents[i].Managed = a.matches(defaultAgent)
+			agents[i].Builtin = a.Name == defaultAgent.Name
 			if _, err := a.executable(); err != nil {
 				agents[i].Problem = err.Error()
 			} else if preferred == "" {
 				preferred = a.Name
 			}
 		}
-		return map[string]any{"agents": agents, "preferred": preferred, "workspace": c.workspace, "native": nativeWindow}, nil
+		return map[string]any{"agents": agents, "preferred": preferred, "workspace": c.workspace}, nil
 	case "chat.connect":
 		return c.start(p, true)
 	case "chat.configure":
 		return c.configure(p)
+	case "chat.queue":
+		return c.changeQueue(p)
 	case "chat.send":
 		return c.submit(p)
 	case "chat.action":
@@ -692,6 +844,9 @@ func (c *chat) call(ctx context.Context, method string, p params) (any, error) {
 		select {
 		case s.actions <- agentAction{Kind: strings.TrimPrefix(method, "chat."), ID: p.ID, Text: p.Text}:
 			s.stopping = method == "chat.cancel"
+			if s.stopping {
+				s.queue, s.queueFrom = nil, 0
+			}
 			return true, nil
 		default:
 			return nil, errors.New("请求繁忙，请稍后重试")

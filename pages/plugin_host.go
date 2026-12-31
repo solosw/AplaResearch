@@ -77,6 +77,21 @@ func decodeUIRequest(method string, params json.RawMessage) (*uiRequest, error) 
 		if page.Data != nil && (page.Region != UITab || page.Kind == "editor" || len(page.Data) > 128<<10 || page.Data[0] != '{') {
 			return nil, invalid
 		}
+		if cfg := page.GoPage; cfg != nil {
+			if !nativePagesEnabled() || page.Kind != "go" || page.Region != UITab || !page.Background || page.SSHMethod != "" || page.Data != nil || page.Entry != "" || page.Source != "" || len(cfg.CSS) > 128<<10 || !strings.HasSuffix(cfg.Poll, ".poll") || vuepage.ValidateMethods(page.Methods) != nil {
+				return nil, invalid
+			}
+			handlers := []string{cfg.Method, cfg.Poll, cfg.Ping, cfg.Close}
+			if vuepage.ValidateMethods(handlers) != nil {
+				return nil, invalid
+			}
+			for _, handler := range handlers {
+				if !slices.Contains(page.Methods, handler) {
+					return nil, invalid
+				}
+			}
+			return &uiRequest{UIItem: UIItem{ID: page.ID, Title: page.Title}, page: &page}, nil
+		}
 		if page.Kind == "editor" {
 			if page.Region != UITab || page.Entry != "" || page.Source != "" || page.Methods != nil {
 				return nil, errors.New("原生编辑器只支持中间标签页，由插件二进制提供文件操作")
@@ -111,7 +126,7 @@ func decodeUIRequest(method string, params json.RawMessage) (*uiRequest, error) 
 				return nil, err
 			}
 		default:
-			return nil, errors.New("页面类型必须为 vue、html 或 editor")
+			return nil, errors.New("页面类型必须为 vue、html、editor 或带 goPage 的 go")
 		}
 		return &uiRequest{UIItem: UIItem{ID: page.ID, Title: page.Title}, page: &page}, nil
 	}
@@ -160,6 +175,19 @@ func (d *Desktop) handleUI(w *workspaceSession, owner, method string, req *uiReq
 		region := uiRegistrations[method]
 		if req.page != nil {
 			region = req.page.Region
+			if cfg := req.page.GoPage; cfg != nil {
+				allowed := []string{cfg.Method, cfg.Poll, cfg.Ping, cfg.Close}
+				for _, m := range req.page.Methods {
+					if m != owner+".badge" && !slices.Contains(allowed, m) {
+						return nil, errors.New("原生控件页面包含额外的方法")
+					}
+				}
+				for _, handler := range allowed {
+					if !strings.HasPrefix(handler, owner+".") || strings.HasPrefix(handler, "workspace.") || handler == owner+".badge" || handler == owner+".take" {
+						return nil, errors.New("原生控件页面的方法必须属于当前插件")
+					}
+				}
+			}
 			if method := req.page.SSHMethod; method != "" && (!strings.HasPrefix(method, owner+".") || method == owner+".badge" || method == owner+".take") {
 				return nil, errors.New("SSH 授权方法必须属于当前插件")
 			}
